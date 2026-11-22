@@ -51,7 +51,12 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
 }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
+    const size_t bytes = h.size() * sizeof(T) + 16;
+    const cudaError_t err = cudaMalloc(&p, bytes);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "cudaMalloc(%zu bytes) failed: %s\n", bytes, cudaGetErrorString(err));
+        std::exit(1);
+    }
     cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
     return p;
 }
@@ -62,8 +67,13 @@ template <class T> std::vector<T> host(const T* d, size_t n) {
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 16);
-    cudaMemset(p, 0, n * sizeof(T) + 16);
+    const size_t bytes = n * sizeof(T) + 16;
+    const cudaError_t err = cudaMalloc(&p, bytes);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "cudaMalloc(%zu bytes) failed: %s\n", bytes, cudaGetErrorString(err));
+        std::exit(1);
+    }
+    cudaMemset(p, 0, bytes);
     return p;
 }
 // max |a - b| over max |b|, a and b over the same entries
@@ -368,6 +378,15 @@ void test_router() {
     failures += differ > R / 100;
     const double us = time_us([&] { bk::f32_rows_dot(dx, dg, lg_b, R, NE, E, S); });
     std::printf("  f32_rows_dot %d x %d x %d: %.1f us (%.1f TFLOP/s)\n", R, NE, E, us, 2.0 * R * NE * E / us / 1e6);
+    cudaFree(dx);
+    cudaFree(dg);
+    cudaFree(db);
+    cudaFree(lg_a);
+    cudaFree(lg_b);
+    cudaFree(wa);
+    cudaFree(wb);
+    cudaFree(ia);
+    cudaFree(ib);
 }
 
 // ---- the experts' sort -----------------------------------------------------------------------------------------------------
@@ -402,6 +421,12 @@ void test_sort() {
     failures += !ok;
     const double us = time_us([&] { moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
     std::printf("  moe_sort 2,048 rows x 8: %.1f us\n", us);
+    cudaFree(dids);
+    cudaFree(bounds);
+    cudaFree(tok);
+    cudaFree(dst);
+    cudaFree(ex);
+    cudaFree(scr);
 }
 
 // ---- the softcapped SwiGLU of the MMQ path ---------------------------------------------------------------------------------
@@ -434,6 +459,10 @@ void test_swiglu() {
         }
     }
     report("mmq::swiglu softcapped, tail by row", got, ref, 5e-5);   // the mmq library builds with -use_fast_math
+    cudaFree(dgu);
+    cudaFree(dt);
+    cudaFree(h);
+    cudaFree(dre);
 }
 
 // ---- the routed experts ------------------------------------------------------------------------------------------------------
@@ -483,7 +512,26 @@ struct Experts {
 };
 
 void test_experts(int type) {
-    const int NE = 128, K = 8, F = 1152, R = 256, P = R * K;
+    const int K = 8, F = 1152, R = 256, P = R * K;
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    int NE = 128;
+    if (free_b < (1600ull << 20)) {
+        const bk::NativeExpertLayout L0 = bk::native_expert_layout(type, type, E, F);
+        const size_t unit = type == 40 ? 144 : 272;
+        const size_t stride_est = (L0.bytes + unit - 1) / unit * unit;
+        NE = 32;
+        for (const int cand : {128, 96, 64, 48, 32}) {
+            if ((size_t) cand * stride_est + (112ull << 20) <= free_b * 80 / 100) {
+                NE = cand;
+                break;
+            }
+        }
+        if (NE < 128) {
+            std::printf("  [note: low free VRAM (%.0f MiB); running test_experts(%s) correctness with NE=%d]\n",
+                        free_b / 1048576.0, type == 40 ? "NVFP4" : "Q8_0", NE);
+        }
+    }
     Experts ex;
     ex.make(type, NE, F);
     std::vector<int32_t> ids((size_t) P);
@@ -611,9 +659,40 @@ void test_experts(int type) {
     const bool same = std::memcmp(g2.data(), got.data(), g2.size() * 4) == 0;
     std::printf("%-44s %s\n", "  rows 0..99 as a chunk of their own", same ? "bitwise" : "differ (MMQ's split of K follows the chunk)");
     if (!same) report("    the difference", g2, std::vector<float>(got.begin(), got.begin() + 100 * E), 1e-5);
-    // timing at a 2,048-row chunk's shape: 16,384 pairs over the 128 experts
+    // free correctness buffers before entering the timing block so timing sees maximum free VRAM
+    cudaFree(dids);
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(bounds);
+    cudaFree(tok);
+    cudaFree(dst);
+    cudaFree(rexp);
+    cudaFree(ident);
+    cudaFree(scr);
+    cudaFree(xq);
+    cudaFree(gu);
+    cudaFree(h);
+    cudaFree(y);
+    cudaFree(y2);
+    // timing at a 2,048-row chunk's shape (scaled if free VRAM is constrained): RR * 8 pairs over NE experts
     {
-        const int RR = 2048, PP = RR * K;
+        size_t tfree_b = 0, ttotal_b = 0;
+        cudaMemGetInfo(&tfree_b, &ttotal_b);
+        int RR = 2048;
+        if (tfree_b < (420ull << 20)) {
+            RR = 256;
+            for (const int cand : {2048, 1024, 512, 256}) {
+                if ((size_t) cand * 150 * 1024 <= tfree_b * 75 / 100) {
+                    RR = cand;
+                    break;
+                }
+            }
+            if (RR < 2048) {
+                std::printf("  [note: low free VRAM (%.0f MiB); running test_experts(%s) timing with RR=%d rows]\n",
+                            tfree_b / 1048576.0, type == 40 ? "NVFP4" : "Q8_0", RR);
+            }
+        }
+        const int PP = RR * K;
         std::vector<int32_t> big((size_t) PP);
         for (int r = 0; r < RR; ++r) {
             std::shuffle(perm.begin(), perm.end(), rng);
@@ -652,8 +731,8 @@ void test_experts(int type) {
         mmq::quantize(bh, nullptr, bxq, type, F, F, PP, S);
         const double us_d = time_us([&] { ctx.run(d, S); }, 10);
         const double fl = 2.0 * PP * 2 * F * E, fd = 2.0 * PP * F * E;
-        std::printf("  MMQ %s experts, 2,048 rows: gate/up %.0f us (%.0f TOP/s), down %.0f us (%.0f TOP/s)\n", type == 40 ? "NVFP4" : "Q8_0",
-                    us_gu, fl / us_gu / 1e6, us_d, fd / us_d / 1e6);
+        std::printf("  MMQ %s experts, %d rows: gate/up %.0f us (%.0f TOP/s), down %.0f us (%.0f TOP/s)\n", type == 40 ? "NVFP4" : "Q8_0",
+                    RR, us_gu, fl / us_gu / 1e6, us_d, fd / us_d / 1e6);
         cudaFree(bids);
         cudaFree(bb);
         cudaFree(bt);
@@ -667,20 +746,6 @@ void test_experts(int type) {
         cudaFree(bx);
     }
     cudaFree(blobs);
-    cudaFree(dids);
-    cudaFree(dw);
-    cudaFree(dx);
-    cudaFree(bounds);
-    cudaFree(tok);
-    cudaFree(dst);
-    cudaFree(rexp);
-    cudaFree(ident);
-    cudaFree(scr);
-    cudaFree(xq);
-    cudaFree(gu);
-    cudaFree(h);
-    cudaFree(y);
-    cudaFree(y2);
 }
 
 // ---- the NVFP4 experts on the FP4 tensor cores (moe_fp4) ------------------------------------------------------------------------------------
@@ -985,7 +1050,11 @@ int main() {
     test_sort();
     test_swiglu();
     test_experts(40);
+#if defined(BASALT_HIP)
+    std::printf("experts FP4 (moe_fp4): skipped on HIP (requires SM120 FP4 tensor cores)\n");
+#else
     test_experts_fp4();
+#endif
     test_experts(8);
     std::printf("inkling2_prompt_parity: %d failures\n", failures);
     return failures ? 1 : 0;

@@ -19,13 +19,13 @@ void gqa_decode_attn(const float* /*q*/, const uint16_t* /*k_cache*/, const uint
                      int /*n_head*/, int /*n_kv*/, int64_t /*pos0*/, int /*T*/, float* /*scratch*/,
                      int64_t /*max_cells*/, float* /*out*/, void* /*stream*/, const int32_t* /*pos_dev*/,
                      KvInt8 /*q8*/, const float* /*gate_q*/, uint16_t* /*gated16*/, KvFar /*far_kv*/) {
-    throw std::runtime_error("gqa_decode_attn not ported in HIP Phase 1 (use inkling2_kernels)");
+    throw std::runtime_error("gqa_decode_attn not ported in HIP yet");
 }
 
 void gqa_decode_attn_segs(const float* /*q*/, int /*n_head*/, int /*n_kv*/, const GqaSeg* /*segs*/,
                           int /*n_seg*/, float* /*scratch*/, int64_t /*max_cells*/, float* /*out*/,
                           void* /*stream*/, const float* /*gate_q*/, uint16_t* /*gated16*/) {
-    throw std::runtime_error("gqa_decode_attn_segs not ported in HIP Phase 1 (use inkling2_kernels)");
+    throw std::runtime_error("gqa_decode_attn_segs not ported in HIP yet");
 }
 
 void gqa_window_attn(const float* /*q*/, const uint16_t* /*k_cache*/, const uint16_t* /*v_cache*/,

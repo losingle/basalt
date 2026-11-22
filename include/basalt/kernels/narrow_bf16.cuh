@@ -8,6 +8,12 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cstdint>
+#endif
 
 #if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
@@ -18,8 +24,34 @@
 
 namespace basalt::kernels {
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned pack_bf16x2(const __hip_bfloat162 b) {
+    return __builtin_bit_cast(unsigned, static_cast<__hip_bfloat162_raw>(b));
+}
+__device__ __forceinline__ __hip_bfloat162 unpack_bf16x2(const unsigned u) {
+    return __hip_bfloat162(__builtin_bit_cast(__hip_bfloat162_raw, u));
+}
+#endif
+
+/// packed bf16x2 multiply (nearest-even)
+__device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const float2 fa = __bfloat1622float2(unpack_bf16x2(a));
+    const float2 fb = __bfloat1622float2(unpack_bf16x2(b));
+    return pack_bf16x2(__floats2bfloat162_rn(fa.x * fb.x, fa.y * fb.y));
+#else
+    unsigned d;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#endif
+}
+
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const float2 f2 = __half22float2(__half2(__builtin_bit_cast(__half2_raw, f)));
+    return pack_bf16x2(__floats2bfloat162_rn(f2.x, f2.y));
+#else
     unsigned h;
     asm("{\n"
         ".reg .f16 l, u;\n"
@@ -32,18 +64,36 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
         : "=r"(h)
         : "r"(f));
     return h;
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(x & 0xffffu), __NV_E4M3);
+    return f16x2_bf16x2(__builtin_bit_cast(unsigned, h));
+#else
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__HIP_PLATFORM_AMD__)
+    static constexpr uint16_t kLut[8] = {0x0000u, 0x3f00u, 0x3f80u, 0x3fc0u, 0x4000u, 0x4040u, 0x4080u, 0x40c0u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned byte_v = (w >> (8 * i)) & 0xffu;
+        const unsigned lo = byte_v & 15u;
+        const unsigned hi = byte_v >> 4;
+        const uint32_t b0 = static_cast<uint32_t>(kLut[lo & 7u]) | ((lo & 8u) << 12);
+        const uint32_t b1 = static_cast<uint32_t>(kLut[hi & 7u]) | ((hi & 8u) << 12);
+        h[i] = b0 | (b1 << 16);
+    }
+#else
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +107,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
@@ -94,7 +145,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) h[i] = bf16x2_mul(t[i], sc);
 #endif
 }
 

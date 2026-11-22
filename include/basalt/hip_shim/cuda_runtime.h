@@ -11,6 +11,7 @@
 #undef __noinline__
 #endif
 
+#include <cstdint>
 #include <cstdlib>
 #include <type_traits>
 
@@ -41,6 +42,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDefault hipMemcpyDefault
 
 // Stream / event / allocation / capture / pointer flags
 #define cudaStreamNonBlocking hipStreamNonBlocking
@@ -128,6 +130,12 @@ template <typename F>
 inline cudaError_t cudaFuncSetAttribute(F func, cudaFuncAttribute attr, int value) {
     return hipFuncSetAttribute(reinterpret_cast<const void*>(func), attr, value);
 }
+template <typename F>
+inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, F func, int blockSize,
+                                                                 size_t dynamicSMemSize) {
+    return hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        numBlocks, reinterpret_cast<const void*>(func), blockSize, dynamicSMemSize);
+}
 #define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaDriverGetVersion hipDriverGetVersion
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
@@ -163,6 +171,17 @@ __device__ __forceinline__ int __dp4a(int a, int b, int c) {
 
 template <typename T, typename std::enable_if<!std::is_same<T, __half>::value && !std::is_same<T, __half2>::value, int>::type = 0>
 __device__ __forceinline__ T __ldcg(const T* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (sizeof(T) == 4 && alignof(T) >= 4) {
+        return __builtin_bit_cast(T, __scoped_atomic_load_n(reinterpret_cast<const uint32_t*>(ptr), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+    } else if constexpr (sizeof(T) == 8 && alignof(T) >= 8) {
+        return __builtin_bit_cast(T, __scoped_atomic_load_n(reinterpret_cast<const uint64_t*>(ptr), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+    } else if constexpr (sizeof(T) == 2 && alignof(T) >= 2) {
+        return __builtin_bit_cast(T, __scoped_atomic_load_n(reinterpret_cast<const uint16_t*>(ptr), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+    } else if constexpr (sizeof(T) == 1) {
+        return __builtin_bit_cast(T, __scoped_atomic_load_n(reinterpret_cast<const uint8_t*>(ptr), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+    }
+#endif
     return *ptr;
 }
 
@@ -178,6 +197,12 @@ __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b
         if (((a >> (8 * i)) & 0xffu) != ((b >> (8 * i)) & 0xffu)) res |= 0xffu << (8 * i);
     }
     return res;
+}
+
+__device__ __forceinline__ unsigned int __vadd4(unsigned int a, unsigned int b) {
+    const unsigned int lo = ((a & 0x00ff00ffu) + (b & 0x00ff00ffu)) & 0x00ff00ffu;
+    const unsigned int hi = ((a & 0xff00ff00u) + (b & 0xff00ff00u)) & 0xff00ff00u;
+    return lo | hi;
 }
 
 __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) {

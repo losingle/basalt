@@ -22,6 +22,9 @@ int ggml_cuda_get_device() {
 }
 
 void ggml_cuda_func_load(const void * symbol) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) symbol;
+#else
     using Load = CUresult (CUDAAPI *)(CUfunction);
     static const Load load = [] {
         void * p = nullptr;
@@ -37,6 +40,7 @@ void ggml_cuda_func_load(const void * symbol) {
     CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
     if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
         GGML_ABORT("cannot load a kernel (cuFuncLoad)");
+#endif
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {

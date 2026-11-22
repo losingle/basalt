@@ -47,8 +47,13 @@ float bf16f(uint16_t b) {
 uint16_t bf16_of(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 template <class T> T* up(const std::vector<T>& h) {
     T* d = nullptr;
-    cudaMalloc(&d, h.size() * sizeof(T));
-    cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    const size_t bytes = h.size() * sizeof(T);
+    const cudaError_t err = cudaMalloc(&d, bytes);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "cudaMalloc(%zu bytes) failed: %s\n", bytes, cudaGetErrorString(err));
+        std::exit(1);
+    }
+    cudaMemcpy(d, h.data(), bytes, cudaMemcpyHostToDevice);
     return d;
 }
 template <class T> std::vector<T> down(const T* d, size_t n) {
@@ -124,8 +129,12 @@ void need(const wg::Call& c) {
         cudaFree(ws.tickets);
         ws.partial_floats = std::max(ws.partial_floats, p);
         ws.tickets_n = std::max(ws.tickets_n, t);
-        cudaMalloc(&ws.partial, std::max<size_t>(ws.partial_floats, 1) * 4);
-        cudaMalloc(&ws.tickets, ws.tickets_n * 4);
+        const cudaError_t e1 = cudaMalloc(&ws.partial, std::max<size_t>(ws.partial_floats, 1) * 4);
+        const cudaError_t e2 = cudaMalloc(&ws.tickets, ws.tickets_n * 4);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            std::fprintf(stderr, "cudaMalloc(workspace) failed: %s / %s\n", cudaGetErrorString(e1), cudaGetErrorString(e2));
+            std::exit(1);
+        }
         cudaMemset(ws.tickets, 0, ws.tickets_n * 4);
     }
 }

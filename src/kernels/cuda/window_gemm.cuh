@@ -19,6 +19,9 @@
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "basalt/kernels/hip_wmma.cuh"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -69,6 +72,32 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
     else return 0;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
+    if constexpr (N == 16) *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+    else if constexpr (N == 8) *reinterpret_cast<uint2*>(smem) = *reinterpret_cast<const uint2*>(gmem);
+    else if constexpr (N == 4) *reinterpret_cast<uint32_t*>(smem) = *reinterpret_cast<const uint32_t*>(gmem);
+    else
+        for (int i = 0; i < N; ++i) static_cast<uint8_t*>(smem)[i] = static_cast<const uint8_t*>(gmem)[i];
+}
+__device__ __forceinline__ void cp_commit() {}
+template <int N> __device__ __forceinline__ void cp_wait() {}
+
+__device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                    unsigned b1) {
+    basalt::kernels::hip_wmma::mma_m16n8k16_bf16(d, a0, a1, a2, a3, b0, b1);
+}
+// two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
+__device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
+    const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
+    const float f1 = __int_as_float(0x4B000000 | (((x >> 8) ^ 0x80u) & 0xffu)) - 8388736.0f;
+    return ::basalt::kernels::pack_bf16x2(__floats2bfloat162_rn(f0, f1));
+}
+__device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+    return ::basalt::kernels::bf16x2_mul(a, b);
+}
+__device__ __forceinline__ uint4 ld_nc16(const void* p) { return *reinterpret_cast<const uint4*>(p); }
+#else
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     if constexpr (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
@@ -102,9 +131,10 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
+#endif
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW>
-__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgemm_kernel(const Args a) {
+__global__ void __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads / MW), 1) wgemm_kernel(const Args a) {
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk

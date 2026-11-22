@@ -500,39 +500,53 @@ int main(int argc, char** argv) {
             }
         };
         const int64_t starts[] = {0, 1, 31, 32, 33, 500, 1999, 2047, 3000, 4000};
-        for (int cache = 0; cache < 2; ++cache) {
-            const uint16_t* kk = cache ? nullptr : dk;
-            const uint16_t* vv = cache ? nullptr : dv;
-            const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};
-            for (int T : {1, 2, 5, 8, 12, 16})
-                for (int64_t p0 : starts) {
-                    if (p0 + T > cap) continue;
-                    basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);
-                    fold(hash[cache], (size_t) T * NH * HD);
+        const auto sweep = [&](unsigned long long h[4]) {
+            for (int cache = 0; cache < 2; ++cache) {
+                const uint16_t* kk = cache ? nullptr : dk;
+                const uint16_t* vv = cache ? nullptr : dv;
+                const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};
+                for (int T : {1, 2, 5, 8, 12, 16})
+                    for (int64_t p0 : starts) {
+                        if (p0 + T > cap) continue;
+                        basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);
+                        fold(h[cache], (size_t) T * NH * HD);
+                    }
+                for (int p0 : {1500, 3000}) {
+                    ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");
+                    basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);
+                    fold(h[2], (size_t) 3 * NH * HD);
                 }
-            for (int p0 : {1500, 3000}) {
-                ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");
-                basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);
-                fold(hash[2], (size_t) 3 * NH * HD);
+                basalt::kernels::GqaSeg sg[2];
+                sg[0].T = 5;
+                sg[0].k_cache = kk;
+                sg[0].v_cache = vv;
+                sg[0].pos0 = 1000;
+                sg[0].q8 = q8;
+                sg[1] = sg[0];
+                sg[1].T = 7;
+                sg[1].pos0 = 3333;
+                basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
+                fold(h[3], (size_t) 12 * NH * HD);
             }
-            basalt::kernels::GqaSeg sg[2];
-            sg[0].T = 5;
-            sg[0].k_cache = kk;
-            sg[0].v_cache = vv;
-            sg[0].pos0 = 1000;
-            sg[0].q8 = q8;
-            sg[1] = sg[0];
-            sg[1].T = 7;
-            sg[1].pos0 = 3333;
-            basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
-            fold(hash[3], (size_t) 12 * NH * HD);
-        }
+        };
+        sweep(hash);
         const unsigned long long frozen[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
         std::printf("decode hashes: %016llx %016llx %016llx %016llx\n", hash[0], hash[1], hash[2], hash[3]);
+#if defined(BASALT_HIP)
+        unsigned long long hash2[4] = {1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull};
+        sweep(hash2);
+        bool det_ok = true;
+        for (int i = 0; i < 4; ++i) det_ok = det_ok && hash[i] == hash2[i];
+        std::printf("decode kernel bits against CUDA frozen hashes: skipped on HIP (deterministic on HIP: %s)\n",
+                    det_ok ? "identical" : "DIFFERENT");
+        if (!det_ok) ++fails;
+        (void) frozen;
+#else
         bool frozen_ok = true;
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
         if (!frozen_ok) ++fails;
+#endif
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

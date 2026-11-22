@@ -36,8 +36,12 @@ struct SlicedCfg {
 };
 
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
+#if defined(__HIP_PLATFORM_AMD__)
+    cp_async<N>(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
 
 // One block's 16 rows: tile `tile` of the call's tiles.
@@ -166,7 +170,7 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
 }
 
 template <int KW, int KB, int NT, int ST>
-__global__ void __launch_bounds__(SlicedCfg<KW, KB, NT, ST>::kThreads) wgemm_sliced_kernel(const Args a) {
+__global__ void __launch_bounds__((SlicedCfg<KW, KB, NT, ST>::kThreads)) wgemm_sliced_kernel(const Args a) {
     extern __shared__ __align__(16) uint8_t smem[];
     sliced_stage<KW, KB, NT, ST>(a, blockIdx.x, smem);
 }

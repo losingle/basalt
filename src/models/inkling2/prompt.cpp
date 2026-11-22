@@ -25,21 +25,6 @@
 #include <stdexcept>
 
 namespace basalt::models::inkling2 {
-#if defined(BASALT_HIP_PHASE1)
-std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, const std::vector<VisitCache>& caches,
-                                          DsparkHook& dspark, void* stream, std::string& err) {
-    (void) m;
-    (void) caches;
-    (void) dspark;
-    (void) stream;
-    err.clear();
-    return nullptr;
-}
-
-uint64_t prompt_bytes(const Geometry& /*g*/) {
-    return 0;
-}
-#else
 namespace {
 
 namespace bk = basalt::kernels;
@@ -484,7 +469,13 @@ private:
     // as two FP4 terms (its rounding and the rounding of the rest, E4M3 scales per 16 under one token scale, about 8 bits;
     // one FP4 term costs KLD 0.0025 -> 0.0041), both through each weight fragment on one fp32 chain. Gate/up from the token
     // planes into H as the softcapped SwiGLU, H rounded per expert tile, then down into the pairs' rows.
-    bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
+    bool fp4_shape() const {
+#if defined(BASALT_HIP)
+        return false;
+#else
+        return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024;
+#endif
+    }
     void experts_fp4(const LayerWeights& w, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, n = g_.n_expert, pairs = rows * g_.n_used;
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
@@ -556,6 +547,5 @@ uint64_t prompt_bytes(const Geometry& g) {
     carve(c, b, g);
     return (uint64_t) c.at + kMmqSpare;
 }
-#endif
 
 }  // namespace basalt::models::inkling2

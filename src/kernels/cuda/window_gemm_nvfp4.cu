@@ -5,7 +5,11 @@
 
 namespace basalt::kernels::wgemm::detail {
 namespace {
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 1, MW = 1;
+#else
 constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;
+#endif
 }
 
 const Kernel& nvfp4(int nt) {

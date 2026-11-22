@@ -10,17 +10,9 @@
 // position comes from the chunk's own buffer (a full layer's cache, a sliding-window layer's stage), an earlier one from
 // the cache (a window ring or the full cache).
 #include "basalt/models/inkling2/prompt_kernels.hpp"
-
-#if defined(BASALT_HIP_PHASE1)
-#include <stdexcept>
-
-namespace basalt::models::inkling2 {
-void attention_prompt(const AttnPromptArgs& /*a*/, int rows, float* /*out*/, void* /*stream*/) {
-    if (rows <= 0) return;
-    throw std::runtime_error("inkling2 attention_prompt not ported in HIP Phase 1");
-}
-}  // namespace basalt::models::inkling2
-#else
+#if defined(__HIP_PLATFORM_AMD__)
+#include "basalt/kernels/hip_wmma.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -67,6 +59,24 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x2(r0, r1, p);
+}
+__device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x4(r0, r1, r2, r3, p);
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x4_t(r0, r1, r2, r3, p);
+}
+__device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                         unsigned b1) {
+    basalt::kernels::hip_wmma::mma_m16n8k16_f16(c, a0, a1, a2, a3, b0, b1);
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+    *reinterpret_cast<uint4*>(dst) = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+}
+#else
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
@@ -88,6 +98,7 @@ __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
 }
+#endif
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -103,7 +114,11 @@ __device__ __forceinline__ float quad_sum(float v) {
 // Two E4M3 codes as an fp16 pair (exact).
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint16_t u) {
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) u, __NV_E4M3);
+#if defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(uint32_t, h);
+#else
     return (uint32_t) h.x | ((uint32_t) h.y << 16);
+#endif
 }
 
 // One tile of keys and values into shared memory: key k0 + j at row j, zero outside [lo, hi].  fp16 tiles are requested
@@ -203,6 +218,12 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 
     // a tile is far when no distance of the block's rows to its keys reaches below kExtent: no bias, no band, no exchange
     const auto far = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
+#if defined(__HIP_PLATFORM_AMD__)
+    for (int64_t k0 = lo / kKeys * kKeys; k0 <= hi; k0 += kKeys) {
+        __syncthreads();   // every warp is done with the previous tile
+        load_tile<FP8>(a, sm.t0, kvh, k0, lo, hi, tid);
+        const KvTile& kt = sm.t0;
+#else
     int cur = 0;          // the room the current tile is in (1: the exchange's)
     bool ready = false;   // the current tile was requested during the tile before
     for (int64_t k0 = lo / kKeys * kKeys; k0 <= hi; k0 += kKeys) {
@@ -223,6 +244,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         const KvTile& kt = cur ? sm.u.t1 : sm.t0;
         ready = next;
         if (next) cur ^= 1;
+#endif
         // the bias band: row b holds the table's column d = q0 - k0 - (kKeys - 1) + b, zero outside [0, kExtent)
         if (!far(k0))
             for (int idx = tid; idx < kBand * kRel; idx += kThreads) {
@@ -378,4 +400,3 @@ void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* strea
 }
 
 }  // namespace basalt::models::inkling2
-#endif

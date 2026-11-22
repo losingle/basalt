@@ -1,6 +1,9 @@
 // src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/pdl.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "basalt/kernels/hip_wmma.cuh"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -112,6 +115,33 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
 int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min<int64_t>(kDecSplits, n_chunks)); }
 
 // ---------------------------------------------------------------- prompt: shared helpers
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x2(r0, r1, p);
+}
+__device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x4(r0, r1, r2, r3, p);
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x4_t(r0, r1, r2, r3, p);
+}
+__device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                         unsigned b1) {
+    basalt::kernels::hip_wmma::mma_m16n8k16_f16(c, a0, a1, a2, a3, b0, b1);
+}
+__device__ __forceinline__ void mma16816_h(unsigned (&c)[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                           unsigned b1) {
+    basalt::kernels::hip_wmma::mma_m16n8k16_f16_h(c, a0, a1, a2, a3, b0, b1);
+}
+__device__ __forceinline__ void mma16832_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                            unsigned b1) {
+    basalt::kernels::hip_wmma::mma_m16n8k32_s8(c, static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2),
+                                                static_cast<int>(a3), static_cast<int>(b0), static_cast<int>(b1));
+}
+__device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
+    basalt::kernels::hip_wmma::ldsm_x2_t(r0, r1, p);
+}
+#else
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
@@ -148,6 +178,7 @@ __device__ __forceinline__ void mma16832_s8(int (&c)[4], unsigned a0, unsigned a
 __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
 }
+#endif
 
 // ---------------------------------------------------------------- decode on the tensor cores
 // Block (split b, KV head, 16 query rows): the rows are the window's (row, head) pairs of the KV group, m = t G + h.  Its
@@ -436,6 +467,24 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
     launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                              unsigned b1) {
+    basalt::kernels::hip_wmma::mma_m16n8k32_u8s8(c, a0, a1, a2, a3, b0, b1);
+}
+__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+    *reinterpret_cast<uint4*>(dst) = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+}
+__device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+    *reinterpret_cast<uint2*>(dst) = ok ? *reinterpret_cast<const uint2*>(src) : make_uint2(0u, 0u);
+}
+__device__ __forceinline__ float h2f(uint16_t u) { return __half2float(__ushort_as_half(u)); }
+__device__ __forceinline__ float ex2(float x) { return exp2f(x); }
+#else
 __device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                               unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -458,6 +507,7 @@ __device__ __forceinline__ float ex2(float x) {   // 2^x, -inf -> 0
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
+#endif
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -473,11 +523,15 @@ __device__ __forceinline__ float quad_sum(float v) {
 }
 
 // ---------------------------------------------------------------- prompt, fp16 cache
-// Block (query tile, KV head): its 96 rows are the tile's positions times the KV group's query heads (head fastest), so
+// Block (query tile, KV head): its rows are the tile's positions times the KV group's query heads (head fastest), so
 // a K/V tile is read once for every head of the group.  Warp w owns rows 16 w .. 16 w + 15.  Cells stream in tiles of
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int PNW = 3, PROWS = 16 * PNW, PBN = 32;  // 59,136 B <= 64 KiB LDS; 48 divisible by G in {1,2,3,4,6,8}
+#else
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
+#endif
 constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
 struct PromptSmem16 {
@@ -530,7 +584,9 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             cp16(&sm.k[r][c], (fa ? (const __half*) far_kv.k : kc) + row * HD + c, ok);
             cp16(&sm.v[r][c], (fa ? (const __half*) far_kv.v : vc) + row * HD + c, ok);
         }
+#if !defined(__HIP_PLATFORM_AMD__)
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
 
         // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)
@@ -641,7 +697,11 @@ constexpr int I8BC = 64;                                   // cells per key tile
 constexpr int I8_TILE = I8BC * HD;                         // bytes of one tile's K (or V) codes
 constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <int W> constexpr int i8_smem() { return W * 16 * HD + I8_STAGE; }   // W=4 -> 50,176 B <= 64 KiB LDS
+#else
 template <int W> constexpr int i8_smem() { return W * 16 * HD + 2 * I8_STAGE; }
+#endif
 
 // IO: the queries and the output rows in FP32 or BF16 (the prompt chunk's)
 __device__ __forceinline__ float io_ld(const float* p) { return *p; }
@@ -708,7 +768,11 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
     // a key tile: 256-byte K and V rows per cell (the cache interleaves the KV heads), cells past the block's last
     // visible one zero-filled so masked columns stay finite
     const auto issue_tile = [&](int kb) {
+#if defined(__HIP_PLATFORM_AMD__)
+        unsigned char* base = smem_raw + Br * HD;
+#else
         unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
+#endif
         int8_t* k_s = reinterpret_cast<int8_t*>(base);
         int8_t* v_s = k_s + I8_TILE;
         uint16_t* ks_s = reinterpret_cast<uint16_t*>(v_s + I8_TILE);
@@ -735,7 +799,9 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             if (tid < I8BC) cp8(ks_s + key * G4, c8.ks + src, ok);
             else cp8(vs_s + key * G4, c8.vs + src, ok);
         }
+#if !defined(__HIP_PLATFORM_AMD__)
         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
 
     const int a_mat = lane >> 3, a_rin = lane & 7;
@@ -756,6 +822,16 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
         for (int p = 0; p < 2; ++p) acc[b][p][0] = acc[b][p][1] = acc[b][p][2] = acc[b][p][3] = 0.0f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma unroll 1
+    for (int kb = kb_begin; kb < kb_end; ++kb) {
+        __syncthreads();
+        issue_tile(kb);
+        __syncthreads();
+        const int k0 = kb * I8BC;
+        if (!warp_active || k0 > warp_max_qabs) continue;
+        const unsigned char* base = smem_raw + Br * HD;
+#else
     if (kb_begin < kb_end) issue_tile(kb_begin);
 #pragma unroll 1
     for (int kb = kb_begin; kb < kb_end; ++kb) {
@@ -765,6 +841,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
         const int k0 = kb * I8BC;
         if (!warp_active || k0 > warp_max_qabs) continue;
         const unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
+#endif
         const int8_t* k_s = reinterpret_cast<const int8_t*>(base);
         const int8_t* v_s = k_s + I8_TILE;
         const uint16_t* ks_s = reinterpret_cast<const uint16_t*>(v_s + I8_TILE);
@@ -1011,6 +1088,20 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
     sms = std::max(sms, 1);
     const auto waves = [&](int64_t blocks) { return (double) ((blocks + sms - 1) / sms); };
     const double keys = (double) cells;
+#if defined(__HIP_PLATFORM_AMD__)
+    const int64_t blocks4 = (T + 63) / 64 * n_head;
+    I8Plan best{4, 1};
+    double best_cost = waves(blocks4) * keys;
+    for (int s = 2; s <= kMaxSplits; ++s) {
+        if (gqa_prompt_split_floats(T, n_head, s) > split_floats) break;
+        const double cost = waves(blocks4 * s) * keys / s + 0.5 / 24.0 * (double) T * s * n_head;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best = {4, s};
+        }
+    }
+    return best;
+#else
     I8Plan best{4, 1};
     double best_cost = waves((T + 63) / 64 * n_head) * 0.8 * keys;
     const int64_t blocks = (T + 127) / 128 * n_head;
@@ -1024,6 +1115,7 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
         }
     }
     return best;
+#endif
 }
 
 }  // namespace
@@ -1120,9 +1212,14 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     const __nv_bfloat16* qb = reinterpret_cast<const __nv_bfloat16*>(q);
     __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(out);
     const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (p.splits > 1) launch_prompt_i8<4, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    else launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+#else
     if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
     else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
     else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+#endif
     check("gqa_prompt_attn_bf16");
 }
 
@@ -1137,9 +1234,14 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     const cudaStream_t st = (cudaStream_t) stream;
     if (q8.k) {
         const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (p.splits > 1) launch_prompt_i8<4, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        else launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+#else
         if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+#endif
     } else {
         static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
         const int dev = opt_in_device();

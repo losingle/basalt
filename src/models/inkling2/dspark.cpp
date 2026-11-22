@@ -737,14 +737,7 @@ void dspark_finish_flags(program::CommonOptions& o) {
     const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
     const bool present = kv != nullptr && kv->get("inkling2.dspark.block_count") != nullptr;
     // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it
-#if defined(BASALT_HIP_PHASE1)
-    if (!o.spec_given) {
-        if (present) basalt::log::info("basalt inkling2", "HIP Phase 1: defaulting to --spec 1 (DSpark awaits Phase 2)");
-        o.spec = present ? 1 : 0;
-    }
-#else
     if (!o.spec_given) o.spec = present ? kDsBlock : 0;
-#endif
     if (o.spec >= 2 && !present) {
         basalt::log::warn("basalt inkling2", "--spec %d off: the pack has no drafter", o.spec);
         o.spec = 0;
