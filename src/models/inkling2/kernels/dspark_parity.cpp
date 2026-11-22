@@ -16,6 +16,8 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace basalt::models::inkling2;
@@ -36,8 +38,15 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
 }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
-    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    const size_t bytes = h.size() * sizeof(T) + 16;
+    const cudaError_t e = cudaMalloc(&p, bytes);
+    if (e != cudaSuccess || !p)
+        throw std::runtime_error(std::string("dspark_parity cudaMalloc(") + std::to_string(bytes) + "): " + cudaGetErrorString(e));
+    const cudaError_t c = cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    if (c != cudaSuccess) {
+        cudaFree(p);
+        throw std::runtime_error(std::string("dspark_parity cudaMemcpy: ") + cudaGetErrorString(c));
+    }
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
@@ -48,8 +57,15 @@ template <class T> std::vector<T> host(const T* d, size_t n) {
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 16);
-    cudaMemset(p, 0, n * sizeof(T) + 16);
+    const size_t bytes = n * sizeof(T) + 16;
+    const cudaError_t e = cudaMalloc(&p, bytes);
+    if (e != cudaSuccess || !p)
+        throw std::runtime_error(std::string("dspark_parity cudaMalloc(") + std::to_string(bytes) + "): " + cudaGetErrorString(e));
+    const cudaError_t m = cudaMemset(p, 0, bytes);
+    if (m != cudaSuccess) {
+        cudaFree(p);
+        throw std::runtime_error(std::string("dspark_parity cudaMemset: ") + cudaGetErrorString(m));
+    }
     return p;
 }
 uint16_t to_bf16(float f) {   // round to nearest even
@@ -470,12 +486,28 @@ void test_head() {
     dspark_head_base(h, d_hp, R, d_approx, nullptr);
     us = time_us([&] { dspark_head_pick(h, d_hp, d_lq, d_approx, 0, scr, d_prev, d_ids, d_conf, d_w1, d_w1r, nullptr); });
     timing("head pick, one draft (planted)", us, (double) dspark_screen_bytes(kDsRank, V) + 2.0 * V * 4);
-    d_hq = d_hp;
     us = time_us([&] {
-        dspark_head_base(h, d_hq, R, d_approx, nullptr);
-        for (int i = 0; i < R; ++i) dspark_head_pick(h, d_hq, d_lq + i * lrow, d_approx, i, scr, d_prev, d_ids, d_conf, d_w1, d_w1r, nullptr);
+        dspark_head_base(h, d_hp, R, d_approx, nullptr);
+        for (int i = 0; i < R; ++i) dspark_head_pick(h, d_hp, d_lq + i * lrow, d_approx, i, scr, d_prev, d_ids, d_conf, d_w1, d_w1r, nullptr);
     });
     timing("head, a block of 7 drafts", us, (double) dspark_screen_bytes(E, V) + R * (double) dspark_screen_bytes(kDsRank, V));
+    cudaFree(d_hq);
+    cudaFree(d_hp);
+    cudaFree(d_lq);
+    cudaFree(d_w1r);
+    cudaFree(d_w1);
+    cudaFree(d_conf);
+    cudaFree(d_ids);
+    cudaFree(d_prev);
+    cudaFree(scr);
+    cudaFree(d_logits);
+    cudaFree(d_fbp);
+    cudaFree(d_approx);
+    cudaFree(d_fsc);
+    cudaFree(d_hsc);
+    cudaFree(d_fb);
+    cudaFree(d_fold);
+    cudaFree(d_head);
 }
 
 void test_fold() {
@@ -530,6 +562,11 @@ void test_fold() {
     report("fold bias", got_b, ref_b, 2e-5);
     const double us = time_us([&] { dspark_fold(d_head, V, d_w, d_b, d_fold, d_fb, nullptr); }, 3);
     timing("folds (once at load)", us, (double) head.size() * 2 + (double) fold.size());
+    cudaFree(d_fb);
+    cudaFree(d_fold);
+    cudaFree(d_b);
+    cudaFree(d_w);
+    cudaFree(d_head);
 }
 
 void test_split() {

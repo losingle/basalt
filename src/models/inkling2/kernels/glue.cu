@@ -220,8 +220,10 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         if (pj >= 0) {
             const int w = which == 2 ? kWidth : kKvHeads * kHeadDim;
             const float* ring = which == 0 ? a.ring_k : which == 1 ? a.ring_v : a.ring_a;
+#if !defined(__HIP_PLATFORM_AMD__)
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
                          : "memory");
+#endif
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
@@ -237,7 +239,9 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
         const uint64_t take = min(kPiece, end - start);
+#if !defined(__HIP_PLATFORM_AMD__)
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
+#endif
     }
 }
 
@@ -572,12 +576,14 @@ __global__ void __launch_bounds__(256) moe_finish_kernel(MoeFinish a) {
     float taps[kConv];   // read while the kernel before finishes
 #pragma unroll
     for (int j = 0; j < kConv; ++j) taps[j] = a.taps[c * kConv + (kConv - 1 - j)];
+#if !defined(__HIP_PLATFORM_AMD__)
     if (threadIdx.x < kConv - 1) {   // the block's ring entries of the three positions before this row into L2
         const int pj = a.pos[r] - 1 - (int) threadIdx.x;
         if (pj >= 0)
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a.ring + (size_t) (pj % kConvRing) * kWidth + blockIdx.y * 256),
                          "r"(256u * 4u) : "memory");
     }
+#endif
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     {

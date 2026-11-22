@@ -32,9 +32,13 @@ __device__ __forceinline__ void int2_at(const uint8_t* p, uint32_t& v0, uint32_t
 
 // each byte's top bit over the whole byte (__byte_perm takes 3-bit selectors only)
 __device__ __forceinline__ uint32_t prmt_sign(uint32_t x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return ((x >> 7) & 0x01010101u) * 0xffu;
+#else
     uint32_t r;
     asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(r) : "r"(x));
     return r;
+#endif
 }
 // sign byte s (bit j: value j negative): byte j of m0 all ones for bits 0..3, of m1 for bits 4..7
 __device__ __forceinline__ void masks(uint32_t s, uint32_t& m0, uint32_t& m1) {
@@ -429,7 +433,11 @@ template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG !=
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256)
+#else
 __global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+#endif
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,
@@ -469,7 +477,13 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
 __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) p;
+    (void) bytes;
+    (void) tid;
+#else
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
 }
 
 // swiglu_q8_1_entries_kernel's body after the wait
@@ -491,6 +505,9 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
 
 template<typename... KArgs, typename... Args>
 void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args... args) {
+#if defined(__HIP_PLATFORM_AMD__)
+    kernel<<<grid, dim3(256), 0, s>>>(args...);
+#else
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
@@ -502,4 +519,5 @@ void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args.
     cfg.attrs = at;
     cfg.numAttrs = 1;
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
+#endif
 }

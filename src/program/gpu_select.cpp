@@ -5,6 +5,10 @@
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/process.hpp"
 
+#if defined(BASALT_HIP)
+#include <cuda_runtime.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +69,36 @@ struct NvmlCards {
 
 NvmlCards read_nvml() {
     NvmlCards out;
+#if defined(BASALT_HIP)
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n < 0) {
+        cudaGetLastError();
+        return out;
+    }
+    for (int i = 0; i < n; ++i) {
+        cudaDeviceProp p{};
+        GpuCard c;
+        c.token = std::to_string(i);
+        c.smi = i;
+        std::string id;
+        if (cudaGetDeviceProperties(&p, i) == cudaSuccess) {
+            c.name = p.name;
+            c.vram = static_cast<uint64_t>(p.totalGlobalMem);
+            const bool is_gfx1201 =
+                (std::strncmp(p.gcnArchName, "gfx1201", 7) == 0 && p.multiProcessorCount >= 16);
+            c.cc_major = is_gfx1201 ? 12 : (p.major > 0 ? p.major : 1);
+            c.cc_minor = is_gfx1201 ? 0 : p.minor;
+            if (p.memoryClockRate > 0 && p.memoryBusWidth > 0) {
+                c.mem_gbps = static_cast<double>(p.memoryClockRate) * 2.0 *
+                             static_cast<double>(p.memoryBusWidth) / 8.0 / 1e6;
+            }
+        }
+        out.cards.push_back(c);
+        out.uuids.push_back(id);
+    }
+    out.ok = true;
+    return out;
+#else
     const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
     if (!lib) return out;
     struct MemInfo { unsigned long long total, free, used; };
@@ -108,6 +142,7 @@ NvmlCards read_nvml() {
     }
     if (shut) shut();
     return out;
+#endif
 }
 
 }  // namespace
@@ -303,6 +338,27 @@ std::vector<size_t> tiers_holding(const std::vector<uint64_t>& bytes, const std:
 
 std::vector<GpuCard> visible_gpus(bool& known) {
     const NvmlCards nv = read_nvml();
+#if defined(BASALT_HIP)
+    const char* env = std::getenv("HIP_VISIBLE_DEVICES");
+    if (env == nullptr) env = std::getenv("ROCR_VISIBLE_DEVICES");
+    if (env == nullptr) {
+        known = nv.ok;
+        return nv.cards;
+    }
+    known = true;
+    std::vector<GpuCard> out;
+    size_t ord = 0;
+    for (const std::string& w : split_commas(env)) {
+        if (w.empty() || w == "-1") break;
+        GpuCard c;
+        if (ord < nv.cards.size()) c = nv.cards[ord];
+        c.smi = all_digits(w) ? std::atoi(w.c_str()) : static_cast<int>(ord);
+        c.token = w;
+        out.push_back(c);
+        ++ord;
+    }
+    return out;
+#else
     const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
     if (env == nullptr) {
         known = nv.ok;
@@ -331,6 +387,7 @@ std::vector<GpuCard> visible_gpus(bool& known) {
         out.push_back(c);
     }
     return out;
+#endif
 }
 
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards) {
@@ -339,9 +396,13 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
         if (!list.empty()) list += ',';
         list += (i >= 0 && (size_t) i < visible.size()) ? visible[(size_t) i].token : std::to_string(i);
     }
+#if defined(BASALT_HIP)
+    basalt::platform::set_env("HIP_VISIBLE_DEVICES", list);
+#else
     // numbers are nvidia-smi's, which is the PCI bus order; CUDA's own default order differs
     basalt::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);
+#endif
 }
 
 // a card named only by its index

@@ -178,8 +178,24 @@ int main() {
         CHECK(!pick("auto", none, false).error.empty());
         CHECK_STR(pick("", none, true).error, "gpu: no GPU is visible");
     }
-    // Under CUDA_VISIBLE_DEVICES the numbers count within its list, and the narrowed list keeps its tokens.
+    // Under CUDA_VISIBLE_DEVICES (or HIP_VISIBLE_DEVICES on HIP) the numbers count within its list, and the narrowed list keeps its tokens.
     {
+#if defined(BASALT_HIP)
+        basalt::platform::set_env("ROCR_VISIBLE_DEVICES", "");
+        basalt::platform::set_env("HIP_VISIBLE_DEVICES", "1,0");
+        bool known = false;
+        const std::vector<GpuCard> v = visible_gpus(known);
+        CHECK(known && v.size() == 2);
+        if (v.size() == 2) {
+            CHECK_STR(v[0].token, "1");
+            CHECK_STR(v[1].token, "0");
+            apply_gpus(v, pick("1", v).cards);
+            const char* now = std::getenv("HIP_VISIBLE_DEVICES");
+            CHECK_STR(now ? now : "", "0");
+        }
+        basalt::platform::set_env("HIP_VISIBLE_DEVICES", "-1");
+        CHECK(visible_gpus(known).empty() && known);
+#else
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "1,0");
         bool known = false;
         const std::vector<GpuCard> v = visible_gpus(known);
@@ -195,6 +211,7 @@ int main() {
         }
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
+#endif
     }
     CHECK_STR(gpu_identity(3), "0,1,2");
     // Expert placement over several tiers: equal cards alternate; bandwidth sets the share of the hot experts; a

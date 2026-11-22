@@ -11,6 +11,17 @@
 // the cache (a window ring or the full cache).
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 
+#if defined(BASALT_HIP_PHASE1)
+#include <stdexcept>
+
+namespace basalt::models::inkling2 {
+void attention_prompt(const AttnPromptArgs& /*a*/, int rows, float* /*out*/, void* /*stream*/) {
+    if (rows <= 0) return;
+    throw std::runtime_error("inkling2 attention_prompt not ported in HIP Phase 1");
+}
+}  // namespace basalt::models::inkling2
+#else
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -367,3 +378,4 @@ void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* strea
 }
 
 }  // namespace basalt::models::inkling2
+#endif

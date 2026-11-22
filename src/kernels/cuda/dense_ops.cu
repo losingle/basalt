@@ -4,7 +4,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "philox.cuh"
 
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cooperative_groups.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -12,6 +14,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <stdexcept>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -111,6 +114,7 @@ __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
+#if !defined(__HIP_PLATFORM_AMD__)
 constexpr int RD_T = 16, RD_N = 48;
 __device__ __forceinline__ unsigned tf32_of(float f) {
     unsigned r;
@@ -221,6 +225,26 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
         if (t < T && n < N) y[t * N + n] = acc[i];
     }
 }
+#else
+__global__ void __launch_bounds__(128) bf16_rows_dot_hip_kernel(const float* __restrict__ x,
+                                                                 const uint16_t* __restrict__ w,
+                                                                 float* __restrict__ y, int64_t T, int64_t N,
+                                                                 int64_t K) {
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t t = (int64_t) blockIdx.x;
+    const int64_t n = (int64_t) blockIdx.y * 4 + warp;
+    if (t >= T || n >= N) return;
+    const float* xr = x + t * K;
+    const uint16_t* wr = w + n * K;
+    float acc = 0.0f;
+    for (int64_t k = lane; k < K; k += 32) {
+        acc = fmaf(xr[k], __uint_as_float(static_cast<uint32_t>(wr[k]) << 16), acc);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[t * N + n] = acc;
+}
+#endif
 
 // y[t][n] = sum_k x[t][k] w[n][k] in fp32: a block of 128 threads per 32 rows x 64 outputs, K in steps of 16 through shared
 // memory (both tiles k-major), each thread 4 rows x 4 outputs. Every output sums its products in k order, so a row's result
@@ -282,6 +306,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // of a block read the same weights, so those come from L1.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
+#if !defined(__HIP_PLATFORM_AMD__)
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term)
@@ -391,6 +416,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#endif
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
 __device__ __forceinline__ float ldf(const float* p) { return *p; }
@@ -690,6 +716,12 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) tiles;
+    bf16_rows_dot_hip_kernel<<<dim3((unsigned) T, (unsigned) ((N + 3) / 4)), 128, 0, (cudaStream_t) stream>>>(
+        x, w, y, T, N, K);
+    check("bf16_rows_dot");
+#else
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
         bf16_rows_dot_tiles_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + 8 * RT_W - 1) / (8 * RT_W))), 32 * RT_W, 0,
                                      (cudaStream_t) stream>>>(x, w, y, T, N, K);
@@ -699,6 +731,7 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     bf16_rows_dot_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + RD_N - 1) / RD_N)), 32, 0,
                            (cudaStream_t) stream>>>(x, w, y, T, N, K);
     check("bf16_rows_dot");
+#endif
 }
 
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
@@ -711,6 +744,11 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta;
+    (void) T; (void) HV; (void) K; (void) stream;
+    throw std::runtime_error("gdn_gating_proj not ported in HIP Phase 1");
+#else
     if (T <= 0) return;
     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
@@ -719,9 +757,15 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
     gdn_gating_proj_kernel<float><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
         x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#endif
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta;
+    (void) T; (void) HV; (void) K; (void) stream;
+    throw std::runtime_error("gdn_gating_proj not ported in HIP Phase 1");
+#else
     if (T <= 0) return;
     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
@@ -730,6 +774,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     gdn_gating_proj_kernel<__nv_bfloat16><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#endif
 }
 
 namespace {

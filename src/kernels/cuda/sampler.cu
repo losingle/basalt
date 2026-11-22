@@ -27,7 +27,9 @@
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cub/device/device_radix_sort.cuh>
+#endif
 #include <cuda_runtime.h>
 
 #include <climits>
@@ -884,9 +886,11 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
     return c[0];
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 // The two warps of `sampled_tail_pair`, and the 64 threads of its named barrier.
 constexpr int kTailBarrier = 1;
 __device__ __forceinline__ void tail_pair_sync() { asm volatile("bar.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+#endif
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
@@ -998,6 +1002,7 @@ __device__ __forceinline__ void ordered_scan(const double* a, int n, At&& at) {
 ///   the first n_keep is the n_keep-th prefix sum;
 /// - a scan reads its terms ahead of its adds and records where it first crosses, so no compare waits in the chain
 ///   of adds (the few sums past the crossing are never read).
+#if !defined(__HIP_PLATFORM_AMD__)
 __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p, int t, int* __restrict__ out,
                                   const int* query, int nq, float* qprob) {
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
@@ -1063,6 +1068,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         }
     }
 }
+#endif
 
 /// **THE SORTED SPLIT IN ONE LAUNCH.**  Grid (blocks per row, rows), 16 warps.  Each warp finds the first k of its
 /// 256 penalised logits (`warp_first_k`), warp 0 merges the 16 warp lists into the block's and writes it to `cand`
@@ -1146,6 +1152,17 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         wl[warp][lane] = warp_merge_tree(m);
     }
     __syncthreads();
+#if defined(__HIP_PLATFORM_AMD__)
+    if (warp > 0) return;
+    Cand w[kSortWarps];
+#pragma unroll
+    for (int i = 0; i < kSortWarps; ++i) w[i] = wl[i][lane];
+    const Cand r = warp_merge_tree(w);
+    ts.x[lane] = r.v;
+    ts.id[lane] = r.id < n_vocab ? r.id : 0;
+    __syncwarp();
+    sampled_tail_warp(ts.id, ts.x, k, p, t, out, ts.e1, nullptr, query, nq, qprob);
+#else
     if (warp > 1) return;
     if (warp == 0) {
         Cand w[kSortWarps];
@@ -1157,6 +1174,7 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
     }
     tail_pair_sync();
     sampled_tail_pair(ts, k, p, t, out, query, nq, qprob);
+#endif
 }
 
 // A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it
@@ -1445,6 +1463,110 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         qprob[t0 + t] = live && r.qpos < r.n_keep ? (float) (e[(size_t) t * n_vocab + r.qpos] / r.total2) : 0.0f;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256)
+hip_radix_hist_kernel(const unsigned* __restrict__ keys, unsigned* __restrict__ block_hist, int n, int n_blocks,
+                      int shift) {
+    __shared__ unsigned h[16];
+    if (threadIdx.x < 16) h[threadIdx.x] = 0u;
+    __syncthreads();
+    const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (i < n) {
+        const unsigned d = (keys[i] >> shift) & 15u;
+        atomicAdd(&h[d], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) block_hist[(size_t) threadIdx.x * n_blocks + blockIdx.x] = h[threadIdx.x];
+}
+
+__global__ void __launch_bounds__(16)
+hip_radix_scan_kernel(unsigned* __restrict__ block_hist, int n_blocks) {
+    __shared__ unsigned totals[16];
+    const int d = (int) threadIdx.x;
+    unsigned run = 0u;
+    for (int b = 0; b < n_blocks; ++b) {
+        const size_t idx = (size_t) d * n_blocks + b;
+        const unsigned c = block_hist[idx];
+        block_hist[idx] = run;
+        run += c;
+    }
+    totals[d] = run;
+    __syncthreads();
+    if (d == 0) {
+        unsigned base = 0u;
+        for (int j = 0; j < 16; ++j) {
+            const unsigned t = totals[j];
+            totals[j] = base;
+            base += t;
+        }
+    }
+    __syncthreads();
+    const unsigned add = totals[d];
+    for (int b = 0; b < n_blocks; ++b) block_hist[(size_t) d * n_blocks + b] += add;
+}
+
+__global__ void __launch_bounds__(256)
+hip_radix_scatter_kernel(const unsigned* __restrict__ keys_in, const int* __restrict__ vals_in,
+                         unsigned* __restrict__ keys_out, int* __restrict__ vals_out,
+                         const unsigned* __restrict__ block_hist, int n, int n_blocks, int shift) {
+    __shared__ unsigned s_cnt[8][16];
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int i = (int) blockIdx.x * 256 + tid;
+    const bool valid = i < n;
+    const unsigned k = valid ? keys_in[i] : 0u;
+    const int v = valid ? vals_in[i] : 0;
+    const unsigned d = valid ? ((k >> shift) & 15u) : 16u;
+    unsigned my_lane_rank = 0u;
+#pragma unroll
+    for (int b = 0; b < 16; ++b) {
+        const unsigned long long mask = __ballot_sync(0xffffffffu, valid && d == (unsigned) b);
+        if (lane == 0) s_cnt[warp][b] = (unsigned) __popcll(mask);
+        if (valid && d == (unsigned) b) my_lane_rank = (unsigned) __popcll(mask & ((1ULL << lane) - 1ULL));
+    }
+    __syncthreads();
+    if (valid) {
+        unsigned dst = block_hist[(size_t) d * n_blocks + blockIdx.x] + my_lane_rank;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) dst += s_cnt[w][d];
+        }
+        keys_out[dst] = k;
+        vals_out[dst] = v;
+    }
+}
+
+cudaError_t hip_radix_sort_pairs(void* temp, size_t& temp_bytes, const unsigned* keys_in, unsigned* keys_out,
+                                 const int* vals_in, int* vals_out, int n, cudaStream_t s) {
+    const int n_blocks = n > 0 ? (n + 255) / 256 : 1;
+    const size_t k_bytes = ((size_t) n * sizeof(unsigned) + 255) & ~size_t(255);
+    const size_t v_bytes = ((size_t) n * sizeof(int) + 255) & ~size_t(255);
+    const size_t h_bytes = ((size_t) 16 * n_blocks * sizeof(unsigned) + 255) & ~size_t(255);
+    if (temp == nullptr) {
+        temp_bytes = k_bytes + v_bytes + h_bytes;
+        return cudaSuccess;
+    }
+    if (n <= 0) return cudaSuccess;
+    char* p = static_cast<char*>(temp);
+    auto* tmp_k = reinterpret_cast<unsigned*>(p);
+    auto* tmp_v = reinterpret_cast<int*>(p + k_bytes);
+    auto* hist = reinterpret_cast<unsigned*>(p + k_bytes + v_bytes);
+    for (int pass = 0; pass < 8; ++pass) {
+        const int shift = pass * 4;
+        const unsigned* src_k = (pass == 0) ? keys_in : ((pass & 1) ? tmp_k : keys_out);
+        const int* src_v = (pass == 0) ? vals_in : ((pass & 1) ? tmp_v : vals_out);
+        unsigned* dst_k = (pass & 1) ? keys_out : tmp_k;
+        int* dst_v = (pass & 1) ? vals_out : tmp_v;
+        hip_radix_hist_kernel<<<(unsigned) n_blocks, 256, 0, s>>>(src_k, hist, n, n_blocks, shift);
+        hip_radix_scan_kernel<<<1, 16, 0, s>>>(hist, n_blocks);
+        hip_radix_scatter_kernel<<<(unsigned) n_blocks, 256, 0, s>>>(src_k, src_v, dst_k, dst_v, hist, n, n_blocks,
+                                                                     shift);
+    }
+    return cudaGetLastError();
+}
+#endif
+
 // The wide path's buffers, one set per (device, stream) as `split_scratch`, for kWideRows rows of the vocabulary:
 // the keys and ids in, which the passes then reuse as their terms (8 bytes an entry), the sorted keys and ids, the
 // chunk sums and prefixes, the rows' scan state and the sorts' own storage, one per row: the rows' sorts run on streams
@@ -1507,9 +1629,15 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
     const size_t state = ((size_t) kWideRows * sizeof(WideRow) + 255) / 256 * 256;
     if (slot->n_vocab < n_vocab) {
         size_t temp = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (hip_radix_sort_pairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr,
+                                 (const int*) nullptr, (int*) nullptr, n_vocab,
+                                 (cudaStream_t) stream) != cudaSuccess) {
+#else
         if (cub::DeviceRadixSort::SortPairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr,
                                             (const int*) nullptr, (int*) nullptr, n_vocab, 0, 32,
                                             (cudaStream_t) stream) != cudaSuccess) {
+#endif
             (void) cudaGetLastError();
             return false;
         }
@@ -1574,8 +1702,13 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
             const cudaStream_t ss = t == 0 ? cs : w.side[t - 1];
             cudaError_t se = t == 0 ? cudaSuccess : cudaStreamWaitEvent(ss, w.fork, 0);
             if (se == cudaSuccess)
+#if defined(__HIP_PLATFORM_AMD__)
+                se = hip_radix_sort_pairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
+                                          w.ids_in + o, w.ids + o, n_vocab, ss);
+#else
                 se = cub::DeviceRadixSort::SortPairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
                                                      w.ids_in + o, w.ids + o, n_vocab, 0, 32, ss);
+#endif
             if (se == cudaSuccess && t > 0) se = cudaEventRecord(w.join[t - 1], ss);
             if (se != cudaSuccess) {
                 basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));
@@ -1616,6 +1749,12 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) logits;
+    (void) out;
+    (void) stream;
+    return false;
+#else
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
     // for it (an older build's PTX holds a trap: the PTX version says which), and room for one cluster of kAmCtas CTAs.
     static int ok[64] = {};
@@ -1654,12 +1793,21 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         std::exit(1);
     }
     return true;
+#endif
 }
 
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) logits;
+    (void) map;
+    (void) out;
+    (void) probs;
+    (void) stream;
+    return false;
+#else
     // per device, as in sample_greedy_cluster: 1 runs here, 2 does not
     static int ok[64] = {};
     int dev = 0;
@@ -1698,6 +1846,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         std::exit(1);
     }
     return true;
+#endif
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

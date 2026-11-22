@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define ROUTE_LOSSY_HD __host__ __device__
 #else
 #define ROUTE_LOSSY_HD

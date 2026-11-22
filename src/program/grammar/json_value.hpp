@@ -14,27 +14,28 @@
 
 namespace basalt::program::grammar {
 
+struct JsonMember;
+
 struct JsonValue {
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
     bool b = false;
-    std::string s;                                          ///< String text, or the Number's source text
-    std::vector<JsonValue> items;                           ///< Array
-    std::vector<std::pair<std::string, JsonValue>> members; ///< Object, in source order
+    std::string s;                        ///< String text, or the Number's source text
+    std::vector<JsonValue> items;         ///< Array
+    std::vector<JsonMember> members;      ///< Object, in source order
+
+    JsonValue();
+    JsonValue(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(const JsonValue&);
+    JsonValue& operator=(JsonValue&&) noexcept;
+    ~JsonValue();
 
     bool is(Type t) const { return type == t; }
-    const JsonValue* get(const std::string& key) const {
-        for (const auto& m : members) if (m.first == key) return &m.second;
-        return nullptr;
-    }
+    const JsonValue* get(const std::string& key) const;
     bool contains(const std::string& key) const { return get(key) != nullptr; }
     /// Replaces the member, or appends it.
-    void set(const std::string& key, JsonValue v) {
-        for (auto& m : members) {
-            if (m.first == key) { m.second = std::move(v); return; }
-        }
-        members.emplace_back(key, std::move(v));
-    }
+    void set(const std::string& key, JsonValue v);
     /// A number written without a fraction or an exponent.
     bool is_integer() const {
         return type == Type::Number && s.find_first_of(".eE") == std::string::npos;
@@ -44,26 +45,7 @@ struct JsonValue {
     bool is_true() const { return type == Type::Bool && b; }
     /// Compact JSON text, as a grammar constant for this value (numbers are written back the way a JSON library
     /// prints them: integers as integers, others in the shortest form that reads back the same).
-    std::string dump() const {
-        switch (type) {
-            case Type::Null: return "null";
-            case Type::Bool: return b ? "true" : "false";
-            case Type::Number: return number_text();
-            case Type::String: return quote(s);
-            case Type::Array: {
-                std::string o = "[";
-                for (size_t i = 0; i < items.size(); ++i) o += (i ? "," : "") + items[i].dump();
-                return o + "]";
-            }
-            case Type::Object: {
-                std::string o = "{";
-                for (size_t i = 0; i < members.size(); ++i)
-                    o += (i ? "," : "") + quote(members[i].first) + ":" + members[i].second.dump();
-                return o + "}";
-            }
-        }
-        return "null";
-    }
+    std::string dump() const;
     std::string number_text() const {
         if (is_integer()) {
             if (s.size() < 19) return std::to_string(std::strtoll(s.c_str(), nullptr, 10));
@@ -136,6 +118,53 @@ struct JsonValue {
         return o + "\"";
     }
 };
+
+struct JsonMember {
+    std::string first;
+    JsonValue second;
+    JsonMember() = default;
+    JsonMember(std::string k, JsonValue v) : first(std::move(k)), second(std::move(v)) {}
+};
+
+inline JsonValue::JsonValue() = default;
+inline JsonValue::JsonValue(const JsonValue&) = default;
+inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
+inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
+inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+inline JsonValue::~JsonValue() = default;
+
+inline const JsonValue* JsonValue::get(const std::string& key) const {
+    for (const auto& m : members) if (m.first == key) return &m.second;
+    return nullptr;
+}
+
+inline void JsonValue::set(const std::string& key, JsonValue v) {
+    for (auto& m : members) {
+        if (m.first == key) { m.second = std::move(v); return; }
+    }
+    members.emplace_back(key, std::move(v));
+}
+
+inline std::string JsonValue::dump() const {
+    switch (type) {
+        case Type::Null: return "null";
+        case Type::Bool: return b ? "true" : "false";
+        case Type::Number: return number_text();
+        case Type::String: return quote(s);
+        case Type::Array: {
+            std::string o = "[";
+            for (size_t i = 0; i < items.size(); ++i) o += (i ? "," : "") + items[i].dump();
+            return o + "]";
+        }
+        case Type::Object: {
+            std::string o = "{";
+            for (size_t i = 0; i < members.size(); ++i)
+                o += (i ? "," : "") + quote(members[i].first) + ":" + members[i].second.dump();
+            return o + "}";
+        }
+    }
+    return "null";
+}
 
 class JsonReader {
 public:

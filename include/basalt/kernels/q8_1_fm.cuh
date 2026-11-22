@@ -17,10 +17,17 @@ struct Q81Fm {
     int8_t qs[32];
 };
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float fm_max(float a, float b) { return fmaxf(a, b); }
+__device__ __forceinline__ float fm_abs(float a) { return fabsf(a); }
+__device__ __forceinline__ float fm_add(float a, float b) { return a + b; }
+__device__ __forceinline__ float fm_div(float a, float b) { return a / b; }
+#else
 __device__ __forceinline__ float fm_max(float a, float b) { float y; asm("max.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 __device__ __forceinline__ float fm_abs(float a) { float y; asm("abs.ftz.f32 %0, %1;" : "=f"(y) : "f"(a)); return y; }
 __device__ __forceinline__ float fm_add(float a, float b) { float y; asm("add.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 __device__ __forceinline__ float fm_div(float a, float b) { float y; asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+#endif
 
 /// The code of `xi` in a block of scale `d` (finite) and largest magnitude `amax`.
 __device__ __forceinline__ int8_t q8_1_code_fm(float xi, float d, float amax) {

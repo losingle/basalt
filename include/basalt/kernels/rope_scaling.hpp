@@ -27,7 +27,7 @@
 
 #include <cmath>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define ROPE_SCALING_HD __host__ __device__
 #else
 #define ROPE_SCALING_HD

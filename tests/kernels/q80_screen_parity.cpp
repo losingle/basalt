@@ -266,43 +266,53 @@ int main(int argc, char** argv) {
     // 5. cold microbench: the screen against native_mmvq + the greedy sampler, on a flat activation (every tile near the
     // best: the overflow path) and on a planted one (a few rows near the best)
     {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const size_t flush_bytes =
+            free_b >= (600u << 20) ? (size_t) (512u << 20) :
+            free_b >= (192u << 20) ? (size_t) (128u << 20) : 0;
         void* flush = nullptr;
-        ck(cudaMalloc(&flush, 512u << 20), "flush");
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        k::SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.f;
-        const double mb_sc = (double) k::q80_screen_bytes(n_in, rows) / 1e6, mb_hd = (double) rows * rb / 1e6;
-        for (int planted = 0; planted < 2; ++planted) {
-            if (planted) plant(h, {(int) (rng() % (unsigned) rows)}, {0.0}, xs, 0.8f, rng, hxf);
-            else for (auto& v : hxf) v = nd(rng);
-            ck(cudaMemcpy(b.x, hxf.data(), hxf.size() * 4, cudaMemcpyHostToDevice), "x up");
-            k::native_quantize_q8_1(b.x, b.xq, n_in, 1, s);
-            float tot[2] = {0, 0};
-            const int reps = 60;
-            for (int it = 0; it < reps + 4; ++it)
-                for (int v = 0; v < 2; ++v) {
-                    ck(cudaMemsetAsync(flush, it, 512u << 20, s), "flush");
-                    cudaEventRecord(e0, s);
-                    if (v == 0) k::q80_screen_top1(h.screen, h.w, b.xq, n_in, rows, h.scratch, b.id, s);
-                    else {
-                        k::native_mmvq(8, h.w, b.xq, b.y, n_in, rows, 1, s);
-                        k::sample_tokens(b.y, 1, rows, nullptr, 0, sp, b.id + 2, s);
+        if (flush_bytes == 0 || cudaMalloc(&flush, flush_bytes) != cudaSuccess) {
+            cudaGetLastError();
+            flush = nullptr;
+            std::printf("cold microbench skipped (insufficient free VRAM for L2 flush buffer)\n");
+        } else {
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            k::SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.f;
+            const double mb_sc = (double) k::q80_screen_bytes(n_in, rows) / 1e6, mb_hd = (double) rows * rb / 1e6;
+            for (int planted = 0; planted < 2; ++planted) {
+                if (planted) plant(h, {(int) (rng() % (unsigned) rows)}, {0.0}, xs, 0.8f, rng, hxf);
+                else for (auto& v : hxf) v = nd(rng);
+                ck(cudaMemcpy(b.x, hxf.data(), hxf.size() * 4, cudaMemcpyHostToDevice), "x up");
+                k::native_quantize_q8_1(b.x, b.xq, n_in, 1, s);
+                float tot[2] = {0, 0};
+                const int reps = 60;
+                for (int it = 0; it < reps + 4; ++it)
+                    for (int v = 0; v < 2; ++v) {
+                        ck(cudaMemsetAsync(flush, it, flush_bytes, s), "flush");
+                        cudaEventRecord(e0, s);
+                        if (v == 0) k::q80_screen_top1(h.screen, h.w, b.xq, n_in, rows, h.scratch, b.id, s);
+                        else {
+                            k::native_mmvq(8, h.w, b.xq, b.y, n_in, rows, 1, s);
+                            k::sample_tokens(b.y, 1, rows, nullptr, 0, sp, b.id + 2, s);
+                        }
+                        cudaEventRecord(e1, s);
+                        cudaEventSynchronize(e1);
+                        float ms;
+                        cudaEventElapsedTime(&ms, e0, e1);
+                        if (it >= 4) tot[v] += ms;
                     }
-                    cudaEventRecord(e1, s);
-                    cudaEventSynchronize(e1);
-                    float ms;
-                    cudaEventElapsedTime(&ms, e0, e1);
-                    if (it >= 4) tot[v] += ms;
-                }
-            const double u0 = 1e3 * tot[0] / reps, u1 = 1e3 * tot[1] / reps;
-            std::printf("cold, %d rows of %d, %s activation: screen %.1f us (copy %.1f MB, %.0f GB/s) | native_mmvq + greedy "
-                        "sampler %.1f us (%.1f MB, %.0f GB/s) | %.2fx\n",
-                        rows, n_in, planted ? "planted" : "flat", u0, mb_sc, mb_sc * 1e3 / u0, u1, mb_hd, mb_hd * 1e3 / u1, u1 / u0);
+                const double u0 = 1e3 * tot[0] / reps, u1 = 1e3 * tot[1] / reps;
+                std::printf("cold, %d rows of %d, %s activation: screen %.1f us (copy %.1f MB, %.0f GB/s) | native_mmvq + greedy "
+                            "sampler %.1f us (%.1f MB, %.0f GB/s) | %.2fx\n",
+                            rows, n_in, planted ? "planted" : "flat", u0, mb_sc, mb_sc * 1e3 / u0, u1, mb_hd, mb_hd * 1e3 / u1, u1 / u0);
+            }
+            cudaFree(flush);
         }
-        cudaFree(flush);
     }
     ck(cudaGetLastError(), "end");
     free_head(h);

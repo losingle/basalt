@@ -25,6 +25,21 @@
 #include <stdexcept>
 
 namespace basalt::models::inkling2 {
+#if defined(BASALT_HIP_PHASE1)
+std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, const std::vector<VisitCache>& caches,
+                                          DsparkHook& dspark, void* stream, std::string& err) {
+    (void) m;
+    (void) caches;
+    (void) dspark;
+    (void) stream;
+    err.clear();
+    return nullptr;
+}
+
+uint64_t prompt_bytes(const Geometry& /*g*/) {
+    return 0;
+}
+#else
 namespace {
 
 namespace bk = basalt::kernels;
@@ -541,5 +556,6 @@ uint64_t prompt_bytes(const Geometry& g) {
     carve(c, b, g);
     return (uint64_t) c.at + kMmqSpare;
 }
+#endif
 
 }  // namespace basalt::models::inkling2

@@ -105,7 +105,11 @@ int main() {
             const std::vector<GpuRole> r = choose_roles(in);
             CHECK(r.size() == 1 && r[0] == GpuRole::Main);   // no tier, no idle card
             apply_gpus(v, c.cards);
+#if defined(BASALT_HIP)
+            const char* env = std::getenv("HIP_VISIBLE_DEVICES");
+#else
             const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
+#endif
             CHECK(env != nullptr && std::string(env) == v[(size_t) c.cards[0]].token);   // the other cards are hidden
         }
         // two cards named: both are used, the first is main

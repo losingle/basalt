@@ -50,10 +50,10 @@ private:
 
 }  // namespace basalt::kernels
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_runtime.h>
 
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+#if !defined(__HIP_PLATFORM_AMD__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12030
 #define PDL_LAUNCH 1
 #include <map>
 #include <mutex>

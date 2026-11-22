@@ -2,6 +2,9 @@
 #pragma once
 
 #include <cstdint>
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cuda_runtime.h>
+#endif
 
 /// Byte `index` of a packed word by shift: bytes of a register value are taken this way, not through a byte pointer.
 __device__ __forceinline__ uint32_t packed_byte(uint32_t word, int index) { return (word >> (8 * index)) & 0xffu; }

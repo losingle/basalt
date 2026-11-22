@@ -1694,6 +1694,9 @@ std::atomic<long> g_mmvq_mma_launches{0};
 // The current device's SM count if it runs native_iq4_xs_mma_kernel (int8 MMA, with
 // device code for it in this build), else 0; per device
 int mmvq_mma_sms() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return 0;
+#else
     static int known[64] = {};   // 0 unknown, -1 no, else the SM count
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -1712,6 +1715,7 @@ int mmvq_mma_sms() {
                          ? sms : -1;
     }
     return known[dev] > 0 ? known[dev] : 0;
+#endif
 }
 // 32 rows per block while that still gives every SM a block, else 16
 void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, int sms,

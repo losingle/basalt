@@ -486,7 +486,7 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
     }
     const float2 dm5 = __half22float2(bq5_1->dm);
     const float d8 = __low2float(bq8_1->ds);
-    return sumi * (dm5.x * d8) + sumu * (dm5.y * d8);
+    return fmaf((float) sumi, dm5.x * d8, (float) sumu * (dm5.y * d8));
 }
 __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -1267,7 +1267,7 @@ template<> struct Split<7> {   // Q5_1
             sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
         }
         const float d8 = __low2float(bq8_1->ds);
-        return sumi * (r.dm.x * d8) + sumu * (r.dm.y * d8);
+        return fmaf((float) sumi, r.dm.x * d8, (float) sumu * (r.dm.y * d8));
     }
 };
 template<> inline constexpr bool kSplit<6> = true;
@@ -2198,9 +2198,13 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     if constexpr (DEP) {
         const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
+#if !defined(__HIP_PLATFORM_AMD__)
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#else
+        (void) nr;
+#endif
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
@@ -2422,9 +2426,14 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     if (blockIdx.y >= ng) return;
     if constexpr (DEP) {
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
+#if !defined(__HIP_PLATFORM_AMD__)
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#else
+        (void) r0;
+        (void) nr;
+#endif
         pdl_wait();
         pdl_launch_dependents();
     }
@@ -2526,7 +2535,14 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
-template<> __device__ __forceinline__ __half cvt<__half>(float v) { return __float2half(v); }
+template<> __device__ __forceinline__ __half cvt<__half>(float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Prevent AMDGPU ISel from folding fptrunc(fmul(a, b)) into v_fma_mixlo_f16(a, b, +0.0),
+    // which drops the sign of -0.0 and skips the f32 rounding step matching dequant_f32.
+    asm("" : "+v"(v));
+#endif
+    return __float2half(v);
+}
 
 template<typename dst_t>
 __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -2923,6 +2939,10 @@ thread_local int t_gu_mma_hint = 0;
 // Whether native_gu_mma_kernel runs on the current device at L's shapes: int8 MMA with device code for it in this
 // build, n_embd in whole chunks (rows 4-byte aligned), the shared memory without opt-in
 bool gu_mma_usable(const NativeExpertLayout& L) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) L;
+    return false;
+#else
     if (L.n_embd <= 0 || L.n_embd % 512 != 0 || L.n_ff % kGmRows != 0 || gu_mma_smem(L.n_embd) > 48 * 1024)
         return false;
     static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
@@ -2937,6 +2957,7 @@ bool gu_mma_usable(const NativeExpertLayout& L) {
         ok[dev] = q2 && major >= 8 && fa.ptxVersion >= 80 ? 1 : 2;
     }
     return ok[dev] == 1;
+#endif
 }
 // iq_mmvq's IQ3_S calls of 2..8 columns with n_in % 512 == 0 on mmvq_iq3s_mma_kernel where the device runs it (the
 // same bits); iq_set_mmvq_mma turns it on for tests.
@@ -2947,6 +2968,9 @@ std::atomic<long> g_mmvq_mma_launches{0};
 // The current device's SM count if it runs mmvq_iq3s_mma_kernel (int8 MMA with device code for it in this build),
 // else 0; per device
 int mmvq_mma_sms() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return 0;
+#else
     static int known[64] = {};   // 0 unknown, -1 no, else the SM count
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
@@ -2962,6 +2986,7 @@ int mmvq_mma_sms() {
                          ? sms : -1;
     }
     return known[dev] > 0 ? known[dev] : 0;
+#endif
 }
 // The single-matrix mmvq (128-thread blocks, one per 4 rows) does not stage the tables: the 2-8 KB per block cost
 // more than it saved there, while the grouped expert kernels gain (bitwise the same either way).

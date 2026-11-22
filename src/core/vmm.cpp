@@ -3,6 +3,23 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
+#if defined(BASALT_HIP)
+namespace basalt::core::vmm {
+bool supported() { return false; }
+uint64_t granularity() { return 0; }
+uint64_t host_granularity() { return 0; }
+uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped) { mapped = 0; return nullptr; }
+void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/) {}
+uint8_t* reserve(uint64_t /*bytes*/) { return nullptr; }
+void release_range(uint8_t* /*va*/, uint64_t /*bytes*/) {}
+unsigned long long map(uint8_t* /*va*/, uint64_t /*bytes*/) { return 0; }
+bool unmap(uint8_t* /*va*/, uint64_t /*bytes*/, unsigned long long /*handle*/) { return false; }
+unsigned long long create(uint64_t /*bytes*/) { return 0; }
+bool map_handle(uint8_t* /*va*/, uint64_t /*bytes*/, unsigned long long /*handle*/) { return false; }
+void unmap_only(uint8_t* /*va*/, uint64_t /*bytes*/) {}
+void release(unsigned long long /*handle*/) {}
+}  // namespace basalt::core::vmm
+#else
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
@@ -239,3 +256,4 @@ void release(unsigned long long handle) {
 }
 
 }  // namespace basalt::core::vmm
+#endif
