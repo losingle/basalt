@@ -340,11 +340,9 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME inkling2_vision_test COMMAND inkling2_vision_test ${CMAKE_CURRENT_SOURCE_DIR}/assets/basalt-lockup-light.png
                   ${CMAKE_CURRENT_SOURCE_DIR}/docs/assets/basalt-format.png)
   # the image encoder on the real projector: CUDA against CPU per stage, the encode time, rows for an outside reference
-  if(BASALT_BACKEND STREQUAL "CUDA")
-    add_executable(inkling2_vision_parity src/models/inkling2/vision_parity.cpp src/models/inkling2/vision.cpp)
-    target_include_directories(inkling2_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(inkling2_vision_parity PRIVATE vision_cuda)
-  endif()
+  add_executable(inkling2_vision_parity src/models/inkling2/vision_parity.cpp src/models/inkling2/vision.cpp)
+  target_include_directories(inkling2_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(inkling2_vision_parity PRIVATE vision_cuda)
 endif()
 endif()
 

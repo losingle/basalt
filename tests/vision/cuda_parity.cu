@@ -24,7 +24,9 @@
 #include <string>
 #include <vector>
 
+#if !defined(BASALT_HIP)
 #include <cublas_v2.h>
+#endif
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
@@ -470,24 +472,32 @@ int run_video(const char* model, const char* clip) {
     for (int i = 0; i < 5; ++i) gpu.encode(p0, sz, out);
     std::printf("  encode one group (warm) %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 5);
     // 4. the patch product alone, at the encoder's largest picture: K = 1536 (a video group) against K = 768
+#if !defined(BASALT_HIP)
     cublasHandle_t blas;
     cublasCreate(&blas);
+#endif
     for (int K : {768, 1536}) {
         const int M = 16384, N = E1;
         float* X = dev(randn((size_t) M * K, 0.5f));
         float* W = dev(randn((size_t) N * K, 0.02f));
         float* Y = dev_empty<float>((size_t) M * N);
+#if defined(BASALT_HIP)
+        const double ms = time_ms([&] { launch_gemm_f32(X, W, Y, M, N, K, 0); });
+#else
         const float one = 1.f, zero = 0.f;
         const double ms = time_ms([&] {
             cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &zero, Y, CUDA_R_32F, N,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         });
+#endif
         const double flop = 2.0 * M * N * K, bytes = 4.0 * ((double) M * K + (double) N * K + (double) M * N);
         std::printf("  bench patch product M=%d N=%d K=%d %9.1f us/call  %6.1f TFLOP/s  %6.0f GB/s\n", M, N, K, ms * 1e3,
                     flop / 1e12 / (ms * 1e-3), bytes / 1e9 / (ms * 1e-3));
         cudaFree(X); cudaFree(W); cudaFree(Y);
     }
+#if !defined(BASALT_HIP)
     cublasDestroy(blas);
+#endif
     return 0;
 }
 

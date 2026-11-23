@@ -77,4 +77,11 @@ void launch_bias_scale_residual(float* x, const float* g, const float* bias, con
 /// y[i] = bf16(x[i]) for i < count
 void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s);
 
+#if defined(BASALT_HIP)
+/// Y[M][N] = X[M][K] . W[N][K]^T (row-major bf16 inputs, fp32 output; gfx1201 WMMA).
+void launch_gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K, cudaStream_t s);
+/// Y[M][N] = X[M][K] . W[N][K]^T (row-major fp32 inputs and output).
+void launch_gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K, cudaStream_t s);
+#endif
+
 }  // namespace basalt::vision
