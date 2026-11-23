@@ -606,11 +606,20 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
 // NVFP4's UE4M3 sub-block scale as ggml decodes it (half the value, kvalues_fp4 being doubled; 0 and 0x7F as 0, bit 7
 // ignored), built from its bits: exact, and the same float as the CPU tier's nvfp4_scale.
 __device__ __forceinline__ float nvfp4_scale_dev(uint32_t x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t v = x & 0x7Fu;
+    const uint32_t e = v >> 3, m = v & 7u;
+    const float sub = static_cast<float>(m) * (1.0f / 1024.0f);
+    const float norm = __uint_as_float(((e + 119u) << 23) | (m << 20));
+    const float val = (e == 0u) ? sub : norm;
+    return (v == 0u || v == 0x7Fu) ? 0.0f : val;
+#else
     const uint32_t v = x & 0x7F;
     if (v == 0 || v == 0x7F) return 0.0f;
     const uint32_t e = v >> 3, m = v & 7;
     if (e == 0) return (float) m * (1.0f / 1024.0f);
     return __uint_as_float(((e + 119) << 23) | (m << 20));
+#endif
 }
 // NVFP4: one call per 16-value sub-block (iqs 0..3).  Sub-block s meets q8_1 block s/2, half s&1; its byte j holds
 // value j (low nibble) and value j + 8 (high nibble), so the low nibbles of a word meet activation word w and the
@@ -1398,8 +1407,13 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     };
     if constexpr (KC > 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma clang loop unroll(disable)
+        for (int k = lane; k < KC; k += 32) call(k);
+#else
 #pragma unroll
         for (int k = lane; k < KC; k += 32) call(k);
+#endif
     } else {
         for (int k = lane; k < nb * F::ipb; k += 32) call(k);
     }
@@ -2411,8 +2425,13 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
                 if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
         };
         if constexpr (KC > 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma clang loop unroll(disable)
+            for (int k = t + 8 * i; k < KC; k += 32) call(k);
+#else
 #pragma unroll
             for (int k = t + 8 * i; k < KC; k += 32) call(k);
+#endif
         } else {
             for (int k = t + 8 * i; k < K; k += 32) call(k);
         }

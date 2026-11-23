@@ -122,4 +122,29 @@ struct Pieces {
 };
 void cut_pieces(const int32_t* bounds, int n, int64_t cap, Pieces& out);
 
+/// HIP gfx1201 native FP16 WMMA fused NVFP4 MoE path (replaces FP4 block-scaled tensor cores on RDNA4).
+struct HipNvfp4Moe {
+    const uint8_t* base = nullptr;
+    size_t stride = 0;
+    size_t up_off = 0;
+    size_t down_off = 0;
+    size_t tail_off = 0;
+    int64_t n = 0;
+    int64_t rows = 0;
+    int64_t E = 0;
+    int64_t F = 0;
+    int64_t pairs = 0;
+    const float* x = nullptr;          ///< [rows, E] FP32 input activations
+    uint16_t* x_fp16 = nullptr;        ///< scratch: [rows, E] FP16 input activations
+    uint16_t* h_fp16 = nullptr;        ///< scratch: [pairs, F] FP16 SwiGLU intermediate
+    float* out = nullptr;              ///< output: [pairs, E] FP32 uncombined expert outputs
+    const int32_t* bounds = nullptr;   ///< [n + 1] expert row bounds
+    const int32_t* tok = nullptr;      ///< [pairs] token index for each sorted entry
+    const int32_t* dst = nullptr;      ///< [pairs] original pair index for scatter write
+    int32_t* blk_off = nullptr;        ///< scratch: [n + 1] 128-row block offsets
+    float gate_softcap = 0.0f;
+    float up_softcap = 0.0f;
+};
+void hip_run_nvfp4_moe(const HipNvfp4Moe& m, void* stream);
+
 }  // namespace basalt::prefill::fp4

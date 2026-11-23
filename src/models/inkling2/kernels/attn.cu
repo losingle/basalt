@@ -120,6 +120,77 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
     constexpr int kLoads = kRowBytes / 16;
     const uint8_t* kbase = static_cast<const uint8_t*>(a.k_cache) + (size_t) g * kRowBytes;
     const uint8_t* vbase = static_cast<const uint8_t*>(a.v_cache) + (size_t) g * kRowBytes;
+#if defined(__HIP_PLATFORM_AMD__)
+    const int t_first = s_lo + w * kTile;
+    for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
+        sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
+    for (int i = threadIdx.x; i < kGroup * kRel; i += blockDim.x)
+        sm.rs[i / kRel][i % kRel] = a.r[((size_t) r * kHeads + g * kGroup) * kRel + i];
+    __syncthreads();
+    float m[kGroup], l[kGroup], acc[kGroup][4];
+#pragma unroll
+    for (int h = 0; h < kGroup; ++h) {
+        m[h] = -INFINITY;
+        l[h] = 0.f;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) acc[h][u] = 0.f;
+    }
+    for (int t0 = t_first; t0 < s_hi; t0 += kUnit) {
+        const int key = t0 + lane;
+        const bool valid = key < s_hi;
+        const size_t cell = valid ? (size_t) (key % a.cap) * kKvHeads * kRowBytes : 0;
+        const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
+        const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
+        // the lane's key scored for the three heads, streaming one 16-byte piece at a time to avoid register spills
+        float sc[kGroup] = {0.f, 0.f, 0.f};
+#pragma clang loop unroll(disable)
+        for (int i = 0; i < kLoads; ++i) {
+            const uint4 ku = valid ? kp[i] : make_uint4(0, 0, 0, 0);
+            if constexpr (FP8) {
+                float f[16];
+                unpack16_fp8(ku, f);
+#pragma unroll
+                for (int d = 0; d < 16; ++d)
+#pragma unroll
+                    for (int h = 0; h < kGroup; ++h) sc[h] = fmaf(sm.q[h][16 * i + d], f[d], sc[h]);
+            } else {
+                float f[8];
+                unpack8_f16(ku, f);
+#pragma unroll
+                for (int d = 0; d < 8; ++d)
+#pragma unroll
+                    for (int h = 0; h < kGroup; ++h) sc[h] = fmaf(sm.q[h][8 * i + d], f[d], sc[h]);
+            }
+        }
+        const int dist = p - key;
+        float tv[kRel];
+#pragma unroll
+        for (int i = 0; i < kRel; ++i) tv[i] = valid && dist < kExtent ? a.rel_table[i * kExtent + dist] : 0.f;
+#pragma unroll
+        for (int h = 0; h < kGroup; ++h) {
+            float b = 0.f;
+#pragma unroll
+            for (int i = 0; i < kRel; ++i) b = fmaf(sm.rs[h][i], tv[i], b);
+            sc[h] = valid ? sc[h] * a.scale + b : -INFINITY;
+        }
+        // the lane's value row into shared memory as fp16 pairs (E4M3 is exact in fp16), streamed one piece at a time
+        uint32_t* vrow = sm.v[w][lane];
+#pragma clang loop unroll(disable)
+        for (int i = 0; i < kLoads; ++i) {
+            const uint4 vu = valid ? vp[i] : make_uint4(0, 0, 0, 0);
+            if constexpr (FP8) {
+                float f[16];
+                unpack16_fp8(vu, f);
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    const __half2 hv = __floats2half2_rn(f[2 * d], f[2 * d + 1]);
+                    vrow[8 * i + d] = *reinterpret_cast<const uint32_t*>(&hv);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(vrow + 4 * i) = vu;
+            }
+        }
+#else
     // a tile's key and value rows, the lane's key's (zero past the slice); the warp's first tile is loaded with the queries
     const auto load_tile = [&](int t0, uint4 (&kr)[kLoads], uint4 (&vr)[kLoads]) {
         const int key = t0 + lane;
@@ -204,6 +275,7 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) *reinterpret_cast<uint4*>(vrow + 4 * i) = vr[i];
         }
+#endif
         // the online softmax over the tile
         float pr[kGroup];
 #pragma unroll

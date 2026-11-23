@@ -471,7 +471,8 @@ private:
     // planes into H as the softcapped SwiGLU, H rounded per expert tile, then down into the pairs' rows.
     bool fp4_shape() const {
 #if defined(BASALT_HIP)
-        return false;
+        return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024 &&
+               (g_.n_embd % 64) == 0 && (g_.n_ff_exp % 64) == 0;
 #else
         return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024;
 #endif
@@ -479,6 +480,31 @@ private:
     void experts_fp4(const LayerWeights& w, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, n = g_.n_expert, pairs = rows * g_.n_used;
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+#if defined(BASALT_HIP)
+        fp4::HipNvfp4Moe m;
+        m.base = w.experts;
+        m.stride = w.expert_stride;
+        m.up_off = L.up_off;
+        m.down_off = L.down_off;
+        m.tail_off = L.bytes - 16;
+        m.n = n;
+        m.rows = rows;
+        m.E = E;
+        m.F = F;
+        m.pairs = pairs;
+        m.x = b_.nrm;
+        m.x_fp16 = reinterpret_cast<uint16_t*>(b_.xq);
+        m.h_fp16 = reinterpret_cast<uint16_t*>(b_.h);
+        m.out = b_.gu;
+        m.bounds = b_.bounds;
+        m.tok = b_.tok;
+        m.dst = b_.dst;
+        m.blk_off = b_.blk_off;
+        m.gate_softcap = g_.gate_softcap;
+        m.up_softcap = g_.up_softcap;
+        fp4::hip_run_nvfp4_moe(m, stream_);
+        moe_combine(b_.gu, b_.rw, rows, g_.n_used, b_.moe, stream_);
+#else
         fp4::plan_blocks(b_.bounds, n, b_.tile_off, b_.blk_off, stream_);
         fp4::quantize_tokens(b_.nrm, rows, E, E, b_.a4x, b_.gsx, stream_, true);
         fp4::Product gu;
@@ -518,6 +544,7 @@ private:
         d.ld_dst = E;
         fp4::run(d, stream_);
         moe_combine(b_.gu, b_.rw, rows, g_.n_used, b_.moe, stream_);
+#endif
     }
 
     InklingModel& m_;

@@ -1,4 +1,5 @@
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -243,6 +244,190 @@ __global__ void __launch_bounds__(128) bf16_rows_dot_hip_kernel(const float* __r
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) y[t * N + n] = acc;
+}
+
+__global__ void __launch_bounds__(128) bf16_rows_dot_wmma_gfx12_kernel(const float* __restrict__ x,
+                                                                        const uint16_t* __restrict__ w,
+                                                                        float* __restrict__ y, int64_t T, int64_t N,
+                                                                        int64_t K) {
+    using bf16x8_t = short __attribute__((ext_vector_type(8)));
+    using f32x8_t = float __attribute__((ext_vector_type(8)));
+    constexpr int BM = 32, BN = 64, BK = 64, LD = 72;
+    __shared__ __align__(16) uint16_t sX_hi[BM][LD], sX_lo[BM][LD], sW[BN][LD];
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int l16 = lane & 15, hi_l = lane >> 4;
+    const int wm = warp >> 1, wn = warp & 1;
+    const int64_t t0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;
+    const bool fast_x = (((uintptr_t) x & 15u) == 0u) && ((K & 3) == 0);
+    const bool fast_w = (((uintptr_t) w & 15u) == 0u) && ((K & 7) == 0);
+
+    f32x8_t acc[2];
+    acc[0] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    acc[1] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int idx4 = c * 128 + tid;
+            const int r = idx4 >> 4, col4 = (idx4 & 15) << 2;
+            const int64_t gr = t0 + r, gk = k0 + col4;
+            float xv[4] = {0.f, 0.f, 0.f, 0.f};
+            if (fast_x && gr < T && gk + 4 <= K) {
+                const float4 v4 = *reinterpret_cast<const float4*>(x + gr * K + gk);
+                xv[0] = v4.x; xv[1] = v4.y; xv[2] = v4.z; xv[3] = v4.w;
+            } else if (gr < T && gk < K) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    if (gk + q < K) xv[q] = x[gr * K + gk + q];
+            }
+            uint16_t hq[4], lq[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint16_t hb = bf16_from_f32(xv[q]);
+                hq[q] = hb;
+                lq[q] = bf16_from_f32(xv[q] - f32_from_bf16(hb));
+            }
+            *reinterpret_cast<uint2*>(&sX_hi[r][col4]) = *reinterpret_cast<const uint2*>(hq);
+            *reinterpret_cast<uint2*>(&sX_lo[r][col4]) = *reinterpret_cast<const uint2*>(lq);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int idx8 = c * 128 + tid;
+            const int r = idx8 >> 3, col8 = (idx8 & 7) << 3;
+            const int64_t gn = n0 + r, gk = k0 + col8;
+            uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+            if (fast_w && gn < N && gk + 8 <= K) {
+                wv = *reinterpret_cast<const uint4*>(w + gn * K + gk);
+            } else if (gn < N && gk < K) {
+                uint16_t wt[8] = {};
+#pragma unroll
+                for (int q = 0; q < 8; ++q)
+                    if (gk + q < K) wt[q] = w[gn * K + gk + q];
+                wv = *reinterpret_cast<const uint4*>(wt);
+            }
+            *reinterpret_cast<uint4*>(&sW[r][col8]) = wv;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_off = ks * 16 + hi_l * 8;
+            const uint4 va_lo = *reinterpret_cast<const uint4*>(&sX_lo[wm * 16 + l16][k_off]);
+            const uint4 va_hi = *reinterpret_cast<const uint4*>(&sX_hi[wm * 16 + l16][k_off]);
+            const bf16x8_t af_lo = __builtin_bit_cast(bf16x8_t, va_lo);
+            const bf16x8_t af_hi = __builtin_bit_cast(bf16x8_t, va_hi);
+#pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                const uint4 vb = *reinterpret_cast<const uint4*>(&sW[wn * 32 + in * 16 + l16][k_off]);
+                const bf16x8_t bf = __builtin_bit_cast(bf16x8_t, vb);
+                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_lo, bf, acc[in]);
+                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_hi, bf, acc[in]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int in = 0; in < 2; ++in) {
+        const int64_t gn = n0 + wn * 32 + in * 16 + l16;
+        if (gn < N) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int64_t gm = t0 + wm * 16 + hi_l * 8 + e;
+                if (gm < T) y[gm * N + gn] = acc[in][e];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) bf16_rows_dot_small_n_wmma_gfx12_kernel(const float* __restrict__ x,
+                                                                                const uint16_t* __restrict__ w,
+                                                                                float* __restrict__ y, int64_t T,
+                                                                                int64_t N, int64_t K) {
+    using bf16x8_t = short __attribute__((ext_vector_type(8)));
+    using f32x8_t = float __attribute__((ext_vector_type(8)));
+    constexpr int BM = 16, BN = 16, BK = 64, LD = 72;
+    union Smem {
+        struct {
+            uint16_t x_hi[BM][LD];
+            uint16_t x_lo[BM][LD];
+            uint16_t w[BN][LD];
+        } k;
+        float out[4][BM][24];
+    };
+    __shared__ __align__(16) Smem sm;
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int l16 = lane & 15, hi_l = lane >> 4;
+    const int64_t t0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;
+    const bool fast_x = (((uintptr_t) x & 15u) == 0u) && ((K & 3) == 0);
+    const bool fast_w = (((uintptr_t) w & 15u) == 0u) && ((K & 7) == 0);
+
+    f32x8_t acc{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+        // 16 * 64 / 4 = 256 float4s -> 128 threads x 2 chunks
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int idx4 = c * 128 + tid;
+            const int r = idx4 >> 4, col4 = (idx4 & 15) << 2;
+            const int64_t gr = t0 + r, gk = k0 + col4;
+            float xv[4] = {0.f, 0.f, 0.f, 0.f};
+            if (fast_x && gr < T && gk + 4 <= K) {
+                const float4 v4 = *reinterpret_cast<const float4*>(x + gr * K + gk);
+                xv[0] = v4.x; xv[1] = v4.y; xv[2] = v4.z; xv[3] = v4.w;
+            } else if (gr < T && gk < K) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    if (gk + q < K) xv[q] = x[gr * K + gk + q];
+            }
+            uint16_t hq[4], lq[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint16_t hb = bf16_from_f32(xv[q]);
+                hq[q] = hb;
+                lq[q] = bf16_from_f32(xv[q] - f32_from_bf16(hb));
+            }
+            *reinterpret_cast<uint2*>(&sm.k.x_hi[r][col4]) = *reinterpret_cast<const uint2*>(hq);
+            *reinterpret_cast<uint2*>(&sm.k.x_lo[r][col4]) = *reinterpret_cast<const uint2*>(lq);
+        }
+        // 16 * 64 / 8 = 128 uint4s -> 128 threads x 1 chunk
+        {
+            const int r = tid >> 3, col8 = (tid & 7) << 3;
+            const int64_t gn = n0 + r, gk = k0 + col8;
+            uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+            if (fast_w && gn < N && gk + 8 <= K) {
+                wv = *reinterpret_cast<const uint4*>(w + gn * K + gk);
+            } else if (gn < N && gk < K) {
+                uint16_t wt[8] = {};
+#pragma unroll
+                for (int q = 0; q < 8; ++q)
+                    if (gk + q < K) wt[q] = w[gn * K + gk + q];
+                wv = *reinterpret_cast<const uint4*>(wt);
+            }
+            *reinterpret_cast<uint4*>(&sm.k.w[r][col8]) = wv;
+        }
+        __syncthreads();
+        const int k_off = warp * 16 + hi_l * 8;
+        const bf16x8_t af_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sm.k.x_lo[l16][k_off]));
+        const bf16x8_t af_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sm.k.x_hi[l16][k_off]));
+        const bf16x8_t bf = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sm.k.w[l16][k_off]));
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_lo, bf, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_hi, bf, acc);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int e = 0; e < 8; ++e) sm.out[warp][hi_l * 8 + e][l16] = acc[e];
+    __syncthreads();
+
+    for (int i = tid; i < BM * BN; i += 128) {
+        const int rm = i >> 4, rn = i & 15;
+        const int64_t gm = t0 + rm, gn = n0 + rn;
+        if (gm < T && gn < N) {
+            y[gm * N + gn] = sm.out[0][rm][rn] + sm.out[1][rm][rn] + sm.out[2][rm][rn] + sm.out[3][rm][rn];
+        }
+    }
 }
 #endif
 
@@ -718,8 +903,16 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
 #if defined(__HIP_PLATFORM_AMD__)
     (void) tiles;
-    bf16_rows_dot_hip_kernel<<<dim3((unsigned) T, (unsigned) ((N + 3) / 4)), 128, 0, (cudaStream_t) stream>>>(
-        x, w, y, T, N, K);
+    if (N <= 64 && K >= 512 && K % 64 == 0) {
+        bf16_rows_dot_small_n_wmma_gfx12_kernel<<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 15) / 16)), 128, 0,
+                                                  (cudaStream_t) stream>>>(x, w, y, T, N, K);
+    } else if (K % 16 == 0) {
+        bf16_rows_dot_wmma_gfx12_kernel<<<dim3((unsigned) ((T + 31) / 32), (unsigned) ((N + 63) / 64)), 128, 0,
+                                          (cudaStream_t) stream>>>(x, w, y, T, N, K);
+    } else {
+        bf16_rows_dot_hip_kernel<<<dim3((unsigned) T, (unsigned) ((N + 3) / 4)), 128, 0, (cudaStream_t) stream>>>(
+            x, w, y, T, N, K);
+    }
     check("bf16_rows_dot");
 #else
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once

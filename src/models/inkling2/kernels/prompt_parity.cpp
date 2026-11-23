@@ -750,6 +750,7 @@ void test_experts(int type) {
 
 // ---- the NVFP4 experts on the FP4 tensor cores (moe_fp4) ------------------------------------------------------------------------------------
 
+#if !defined(BASALT_HIP)
 float e4m3_round(float v) {
     const __nv_fp8_storage_t b = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
@@ -919,6 +920,7 @@ void test_experts_fp4() {
                     (void*) toff, (void*) boff, scr, a4x, a4h, (void*) gsx, (void*) gsh, (void*) h, (void*) o, (void*) y, (void*) y2})
         cudaFree(p);
 }
+#endif
 
 // ---- the dense products ------------------------------------------------------------------------------------------------------
 
@@ -1037,6 +1039,167 @@ void test_dense() {
 }
 }  // namespace
 
+#if defined(BASALT_HIP)
+void test_experts_fp4_hip() {
+    const int K = 8, F = 1152, R = 256, P = R * K;
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    int NE = 128;
+    if (free_b < (520ull << 20)) {
+        for (const int cand : {96, 64, 48, 32}) {
+            if ((size_t) cand * 2800000 + (64ull << 20) <= free_b * 75 / 100) { NE = cand; break; }
+        }
+        if (NE < 128) std::printf("  [note: low free VRAM (%.0f MiB); running test_experts_fp4_hip correctness with NE=%d]\n",
+                                  free_b / 1048576.0, NE);
+    }
+    Experts ex;
+    ex.make(40, NE, F);
+    std::vector<int32_t> ids((size_t) P);
+    std::vector<int> perm(NE);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (int r = 0; r < R; ++r) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int s = 0; s < K; ++s) ids[(size_t) r * K + s] = perm[s];
+    }
+    const std::vector<float> w = randn((size_t) P, 0.5f, 1.f), x = randn((size_t) R * E, 1.0f);
+    uint8_t* blobs = dev(ex.blobs);
+    int32_t* dids = dev(ids);
+    float *dw = dev(w), *dx = dev(x);
+    int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *rexp = zeros<int32_t>(P);
+    int32_t *boff = zeros<int32_t>(NE + 1);
+    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
+    uint16_t* xbf = zeros<uint16_t>((size_t) R * E);
+    uint16_t* hbf = zeros<uint16_t>((size_t) P * F);
+    float *o = zeros<float>((size_t) P * E), *y = zeros<float>((size_t) R * E);
+    const auto run = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r,
+                         uint16_t* xb_r, uint16_t* hb_r, float* o_r, int32_t* bnd_r, int32_t* tk_r, int32_t* ds_r,
+                         int32_t* re_r, void* sc_r, int32_t* bf_r) {
+        const int pairs = rows * K;
+        moe_sort(ids_r, rows, K, NE, sc_r, bnd_r, tk_r, ds_r, re_r, S);
+        fp4::HipNvfp4Moe m;
+        m.base = blobs;
+        m.stride = ex.stride;
+        m.up_off = ex.L.up_off;
+        m.down_off = ex.L.down_off;
+        m.tail_off = ex.L.bytes - 16;
+        m.n = NE;
+        m.rows = rows;
+        m.E = E;
+        m.F = F;
+        m.pairs = pairs;
+        m.x = x_r;
+        m.x_fp16 = xb_r;
+        m.h_fp16 = hb_r;
+        m.out = o_r;
+        m.bounds = bnd_r;
+        m.tok = tk_r;
+        m.dst = ds_r;
+        m.blk_off = bf_r;
+        m.gate_softcap = 4.f;
+        m.up_softcap = 25.f;
+        fp4::hip_run_nvfp4_moe(m, S);
+        moe_combine(o_r, w_r, rows, K, y_r, S);
+    };
+    run(R, dids, dx, dw, y, xbf, hbf, o, bounds, tok, dst, rexp, scr, boff);
+    const std::vector<float> got = host(y, (size_t) R * E);
+    std::vector<double> ref((size_t) 8 * E, 0.0);
+    for (int r = 0; r < 8; ++r)
+        for (int s = 0; s < K; ++s) {
+            const int e = ids[(size_t) r * K + s];
+            const float* t = &ex.tail[(size_t) e * 4];
+            std::vector<double> hh(F);
+            for (int f = 0; f < F; ++f) {
+                double g = 0, u = 0;
+                for (int c = 0; c < E; ++c) {
+                    g += (double) ex.wg[e][(size_t) f * E + c] * x[(size_t) r * E + c];
+                    u += (double) ex.wu[e][(size_t) f * E + c] * x[(size_t) r * E + c];
+                }
+                g *= t[0];
+                u *= t[1];
+                hh[f] = 4.0 * std::tanh(g / 4.0) * sig(g) * 25.0 * std::tanh(u / 25.0) * t[2];
+            }
+            for (int c = 0; c < E; ++c) {
+                double ov = 0;
+                for (int f = 0; f < F; ++f) ov += (double) ex.wd[e][(size_t) c * F + f] * hh[f];
+                ref[(size_t) r * E + c] += (double) w[(size_t) r * K + s] * ov;
+            }
+        }
+    report("experts FP4 HIP (FP16 WMMA) vs CPU, 8 rows", std::vector<float>(got.begin(), got.begin() + 8 * E), ref, 2e-2);
+    double se = 0, sr = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        se += (got[i] - ref[i]) * (got[i] - ref[i]);
+        sr += ref[i] * ref[i];
+    }
+    const double rms = std::sqrt(se / std::max(sr, 1e-30));
+    std::printf("%-44s %.3e %s\n", "  relative rms vs CPU", rms, rms < 3e-3 ? "ok" : "FAIL");
+    failures += rms >= 3e-3;
+    float* y2 = zeros<float>((size_t) 100 * E);
+    run(100, dids, dx, dw, y2, xbf, hbf, o, bounds, tok, dst, rexp, scr, boff);
+    const std::vector<float> g2 = host(y2, (size_t) 100 * E);
+    same_bits("  rows 0..99 as a chunk of their own", g2.data(), got.data(), g2.size() * 4);
+    for (void* p : {(void*) dids, (void*) dw, (void*) dx, (void*) bounds, (void*) tok, (void*) dst, (void*) rexp,
+                    (void*) boff, scr, (void*) xbf, (void*) hbf, (void*) o, (void*) y, (void*) y2})
+        cudaFree(p);
+    {
+        size_t tfree_b = 0, ttotal_b = 0;
+        cudaMemGetInfo(&tfree_b, &ttotal_b);
+        int RR = 2048;
+        if (tfree_b < (340ull << 20)) {
+            RR = 256;
+            for (const int cand : {2048, 1024, 512, 256}) {
+                if ((size_t) cand * 110 * 1024 <= tfree_b * 75 / 100) { RR = cand; break; }
+            }
+            if (RR < 2048) {
+                std::printf("  [note: low free VRAM (%.0f MiB); running test_experts_fp4_hip timing with RR=%d rows]\n",
+                            tfree_b / 1048576.0, RR);
+            }
+        }
+        const int PP = RR * K;
+        std::vector<int32_t> big((size_t) PP);
+        for (int r = 0; r < RR; ++r) {
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
+        }
+        int32_t *bids = dev(big), *bb = zeros<int32_t>(NE + 1), *bt = zeros<int32_t>(PP), *bd = zeros<int32_t>(PP), *be = zeros<int32_t>(PP), *bbo = zeros<int32_t>(NE + 1);
+        void* bscr = zeros<uint8_t>(moe_sort_scratch(PP, NE));
+        uint16_t *bxbf = zeros<uint16_t>((size_t) RR * E), *bhbf = zeros<uint16_t>((size_t) PP * F);
+        float *bo = zeros<float>((size_t) PP * E), *bx = dev(randn((size_t) RR * E, 1.f)), *bw = dev(randn((size_t) PP, 0.5f, 1.f)), *by = zeros<float>((size_t) RR * E);
+        moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
+        fp4::HipNvfp4Moe pm;
+        pm.base = blobs;
+        pm.stride = ex.stride;
+        pm.up_off = ex.L.up_off;
+        pm.down_off = ex.L.down_off;
+        pm.tail_off = ex.L.bytes - 16;
+        pm.n = NE;
+        pm.rows = RR;
+        pm.E = E;
+        pm.F = F;
+        pm.pairs = PP;
+        pm.x = bx;
+        pm.x_fp16 = bxbf;
+        pm.h_fp16 = bhbf;
+        pm.out = bo;
+        pm.bounds = bb;
+        pm.tok = bt;
+        pm.dst = bd;
+        pm.blk_off = bbo;
+        pm.gate_softcap = 4.f;
+        pm.up_softcap = 25.f;
+        const double us_gemm = time_us([&] { fp4::hip_run_nvfp4_moe(pm, S); }, 10);
+        const double us = time_us([&] { run(RR, bids, bx, bw, by, bxbf, bhbf, bo, bb, bt, bd, be, bscr, bbo); }, 10);
+        const double fl = 2.0 * PP * 3 * F * E;
+        std::printf("  FP4 experts HIP, %d rows: hip_run_nvfp4_moe (plan+fp16+gu+down) %.0f us (%.1f TFLOP/s)\n",
+                    RR, us_gemm, fl / us_gemm / 1e6);
+        std::printf("  FP4 experts HIP, %d rows: sort + fp16 + gate/up + H + down + sum %.0f us (%.1f TFLOP/s)\n",
+                    RR, us, fl / us / 1e6);
+        for (void* p : {(void*) bids, (void*) bb, (void*) bt, (void*) bd, (void*) be, (void*) bbo, bscr, (void*) bxbf, (void*) bhbf, (void*) bo, (void*) bx, (void*) bw, (void*) by})
+            cudaFree(p);
+    }
+    cudaFree(blobs);
+}
+#endif
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -1051,7 +1214,7 @@ int main() {
     test_swiglu();
     test_experts(40);
 #if defined(BASALT_HIP)
-    std::printf("experts FP4 (moe_fp4): skipped on HIP (requires SM120 FP4 tensor cores)\n");
+    test_experts_fp4_hip();
 #else
     test_experts_fp4();
 #endif
