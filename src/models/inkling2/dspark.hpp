@@ -158,6 +158,10 @@ private:
     int32_t* pos3_ = nullptr;               ///< [8][3]
     float *kb_ = nullptr, *vb_ = nullptr;   ///< [8][1024]
     void* act_ = nullptr;                   ///< q8_1 rows
+#if defined(BASALT_HIP)
+    int commit_batch_ = 8;
+    uint16_t* act_fp16_ = nullptr;
+#endif
     // block
     float *x_ = nullptr, *q_ = nullptr, *qr_ = nullptr, *attn_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr;
     void *act_a_ = nullptr, *act_h_ = nullptr;   ///< the window gemm's bf16 rows: a product's input, SwiGLU's output

@@ -15,6 +15,9 @@
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#if defined(BASALT_HIP)
+#include "basalt/prefill/q8_0_hip.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -1198,6 +1201,240 @@ void test_experts_fp4_hip() {
     }
     cudaFree(blobs);
 }
+
+void test_dense_q8_hip() {
+    const int R = 300;
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    for (const int n_out : {kProjQ, kProjKV, E}) {
+        const int cols = n_out == E ? kHeads * kHeadDim : E;
+        const size_t row_bytes = (size_t) cols / 32 * 34;
+        std::vector<uint8_t> wq((size_t) n_out * row_bytes);
+        std::vector<float> wd((size_t) n_out * cols);
+        {
+            const std::vector<float> w = randn((size_t) n_out * cols, 0.03f);
+            for (int r = 0; r < n_out; ++r) {
+                tr->from_float_ref(&w[(size_t) r * cols], wq.data() + (size_t) r * row_bytes, cols);
+                tr->to_float(wq.data() + (size_t) r * row_bytes, &wd[(size_t) r * cols], cols);
+            }
+        }
+        const std::vector<float> x = randn((size_t) R * cols, 1.0f);
+        uint8_t* dw = dev(wq);
+        float *dx = dev(x), *y = zeros<float>((size_t) R * n_out), *yd = zeros<float>((size_t) R * n_out);
+        uint16_t* xh = zeros<uint16_t>((size_t) R * cols);
+        basalt::prefill::q8hip::f32_to_fp16(dx, xh, (int64_t) R * cols, S);
+        basalt::prefill::q8hip::gemm(xh, dw, y, R, n_out, cols, S);
+        void* xq8 = zeros<uint8_t>(bk::native_q8_1_bytes(cols, 8));
+        for (int r0 = 0; r0 < R; r0 += 8) {
+            const int n = std::min(8, R - r0);
+            bk::native_quantize_q8_1(dx + (size_t) r0 * cols, xq8, cols, n, S);
+            bk::native_q8_0_mmvq(dw, xq8, yd + (size_t) r0 * n_out, cols, n_out, n, S);
+        }
+        const std::vector<float> got = host(y, (size_t) R * n_out), dec = host(yd, (size_t) R * n_out);
+        std::vector<double> ref((size_t) 4 * n_out);
+        for (int r = 0; r < 4; ++r)
+            for (int o = 0; o < n_out; ++o) {
+                double a = 0;
+                for (int c = 0; c < cols; ++c) a += (double) wd[(size_t) o * cols + c] * x[(size_t) r * cols + c];
+                ref[(size_t) r * n_out + o] = a;
+            }
+        char name[96];
+        std::snprintf(name, sizeof name, "Q8_0 product HIP (FP16 WMMA), %d x %d, vs CPU", n_out, cols);
+        report(name, std::vector<float>(got.begin(), got.begin() + 4 * n_out), ref, 1e-2);
+        report("  vs native_q8_0_mmvq (300 rows)", got, dec, 1e-2);
+        float* y2 = zeros<float>((size_t) 100 * n_out);
+        uint16_t* xh2 = zeros<uint16_t>((size_t) 100 * cols);
+        basalt::prefill::q8hip::f32_to_fp16(dx, xh2, (int64_t) 100 * cols, S);
+        basalt::prefill::q8hip::gemm(xh2, dw, y2, 100, n_out, cols, S);
+        const std::vector<float> g2 = host(y2, (size_t) 100 * n_out);
+        same_bits("  rows 0..99 as a chunk of their own", g2.data(), got.data(), g2.size() * 4);
+        const double us300 = time_us([&] {
+            basalt::prefill::q8hip::f32_to_fp16(dx, xh, (int64_t) R * cols, S);
+            basalt::prefill::q8hip::gemm(xh, dw, y, R, n_out, cols, S);
+        }, 10);
+        std::printf("  Q8_0 HIP %d x %d at 300 rows: %.1f us (%.0f TFLOP/s)\n",
+                    n_out, cols, us300, 2.0 * R * n_out * cols / us300 / 1e6);
+        cudaFree(xh2);
+        cudaFree(y2);
+        cudaFree(xq8);
+        cudaFree(xh);
+        cudaFree(yd);
+        cudaFree(y);
+        cudaFree(dx);
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        if (free_b > (140ull << 20)) {
+            const int RB = 2048;
+            float *bx = dev(randn((size_t) RB * cols, 1.f)), *by = zeros<float>((size_t) RB * n_out);
+            uint16_t* bxh = zeros<uint16_t>((size_t) RB * cols);
+            const double us2k = time_us([&] {
+                basalt::prefill::q8hip::f32_to_fp16(bx, bxh, (int64_t) RB * cols, S);
+                basalt::prefill::q8hip::gemm(bxh, dw, by, RB, n_out, cols, S);
+            }, 10);
+            std::printf("  Q8_0 HIP %d x %d at %d rows: %.1f us (%.1f TFLOP/s)\n",
+                        n_out, cols, RB, us2k, 2.0 * RB * n_out * cols / us2k / 1e6);
+            cudaFree(bxh);
+            cudaFree(by);
+            cudaFree(bx);
+        }
+        cudaFree(dw);
+    }
+}
+
+void test_experts_q8_hip() {
+    const int K = 8, F = 1152, R = 256, P = R * K;
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    int NE = 128;
+    if (free_b < (1600ull << 20)) {
+        const bk::NativeExpertLayout L0 = bk::native_expert_layout(8, 8, E, F);
+        const size_t stride_est = (L0.bytes + 271) / 272 * 272;
+        NE = 32;
+        for (const int cand : {128, 96, 64, 48, 32}) {
+            if ((size_t) cand * stride_est + (112ull << 20) <= free_b * 80 / 100) { NE = cand; break; }
+        }
+        if (NE < 128) std::printf("  [note: low free VRAM (%.0f MiB); running test_experts_q8_hip correctness with NE=%d]\n",
+                                  free_b / 1048576.0, NE);
+    }
+    Experts ex;
+    ex.make(8, NE, F);
+    std::vector<int32_t> ids((size_t) P);
+    std::vector<int> perm(NE);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (int r = 0; r < R; ++r) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int s = 0; s < K; ++s) ids[(size_t) r * K + s] = perm[s];
+    }
+    const std::vector<float> w = randn((size_t) P, 0.5f, 1.f), x = randn((size_t) R * E, 1.0f);
+    uint8_t* blobs = dev(ex.blobs);
+    int32_t* dids = dev(ids);
+    float *dw = dev(w), *dx = dev(x);
+    int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *rexp = zeros<int32_t>(P);
+    int32_t *boff = zeros<int32_t>(NE + 1);
+    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
+    uint16_t *xh = zeros<uint16_t>((size_t) R * E), *hh = zeros<uint16_t>((size_t) P * F);
+    float *o = zeros<float>((size_t) P * E), *y = zeros<float>((size_t) R * E);
+    const auto run = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r,
+                         uint16_t* xb_r, uint16_t* hb_r, float* o_r, int32_t* bnd_r, int32_t* tk_r, int32_t* ds_r,
+                         int32_t* re_r, void* sc_r, int32_t* bf_r) {
+        const int pairs = rows * K;
+        moe_sort(ids_r, rows, K, NE, sc_r, bnd_r, tk_r, ds_r, re_r, S);
+        basalt::prefill::q8hip::HipQ8Moe m;
+        m.base = blobs;
+        m.stride = ex.stride;
+        m.up_off = ex.L.up_off;
+        m.down_off = ex.L.down_off;
+        m.n = NE;
+        m.rows = rows;
+        m.E = E;
+        m.F = F;
+        m.pairs = pairs;
+        m.x = x_r;
+        m.x_fp16 = xb_r;
+        m.h_fp16 = hb_r;
+        m.out = o_r;
+        m.bounds = bnd_r;
+        m.tok = tk_r;
+        m.dst = ds_r;
+        m.blk_off = bf_r;
+        m.gate_softcap = 4.f;
+        m.up_softcap = 25.f;
+        basalt::prefill::q8hip::run_moe(m, S);
+        moe_combine(o_r, w_r, rows, K, y_r, S);
+    };
+    run(R, dids, dx, dw, y, xh, hh, o, bounds, tok, dst, rexp, scr, boff);
+    const std::vector<float> got = host(y, (size_t) R * E);
+    std::vector<double> ref((size_t) 8 * E, 0.0);
+    for (int r = 0; r < 8; ++r)
+        for (int s = 0; s < K; ++s) {
+            const int e = ids[(size_t) r * K + s];
+            std::vector<double> ch(F);
+            for (int f = 0; f < F; ++f) {
+                double g = 0, u = 0;
+                for (int c = 0; c < E; ++c) {
+                    g += (double) ex.wg[e][(size_t) f * E + c] * x[(size_t) r * E + c];
+                    u += (double) ex.wu[e][(size_t) f * E + c] * x[(size_t) r * E + c];
+                }
+                ch[f] = 4.0 * std::tanh(g / 4.0) * sig(g) * 25.0 * std::tanh(u / 25.0);
+            }
+            for (int c = 0; c < E; ++c) {
+                double ov = 0;
+                for (int f = 0; f < F; ++f) ov += (double) ex.wd[e][(size_t) c * F + f] * ch[f];
+                ref[(size_t) r * E + c] += (double) w[(size_t) r * K + s] * ov;
+            }
+        }
+    report("experts Q8_0 HIP (FP16 WMMA) vs CPU, 8 rows", std::vector<float>(got.begin(), got.begin() + 8 * E), ref, 2e-2);
+    double se = 0, sr = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        se += (got[i] - ref[i]) * (got[i] - ref[i]);
+        sr += ref[i] * ref[i];
+    }
+    const double rms = std::sqrt(se / std::max(sr, 1e-30));
+    std::printf("%-44s %.3e %s\n", "  relative rms vs CPU", rms, rms < 3e-3 ? "ok" : "FAIL");
+    failures += rms >= 3e-3;
+    float* y2 = zeros<float>((size_t) 100 * E);
+    run(100, dids, dx, dw, y2, xh, hh, o, bounds, tok, dst, rexp, scr, boff);
+    const std::vector<float> g2 = host(y2, (size_t) 100 * E);
+    same_bits("  rows 0..99 as a chunk of their own", g2.data(), got.data(), g2.size() * 4);
+    for (void* p : {(void*) dids, (void*) dw, (void*) dx, (void*) bounds, (void*) tok, (void*) dst, (void*) rexp,
+                    (void*) boff, scr, (void*) xh, (void*) hh, (void*) o, (void*) y, (void*) y2})
+        cudaFree(p);
+    {
+        size_t tfree_b = 0, ttotal_b = 0;
+        cudaMemGetInfo(&tfree_b, &ttotal_b);
+        int RR = 2048;
+        if (tfree_b < (340ull << 20)) {
+            RR = 256;
+            for (const int cand : {2048, 1024, 512, 256}) {
+                if ((size_t) cand * 110 * 1024 <= tfree_b * 75 / 100) { RR = cand; break; }
+            }
+            if (RR < 2048) {
+                std::printf("  [note: low free VRAM (%.0f MiB); running test_experts_q8_hip timing with RR=%d rows]\n",
+                            tfree_b / 1048576.0, RR);
+            }
+        }
+        const int PP = RR * K;
+        std::vector<int32_t> big((size_t) PP);
+        for (int r = 0; r < RR; ++r) {
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
+        }
+        int32_t *bids = dev(big), *bb = zeros<int32_t>(NE + 1), *bt = zeros<int32_t>(PP), *bd = zeros<int32_t>(PP), *be = zeros<int32_t>(PP), *bbo = zeros<int32_t>(NE + 1);
+        void* bscr = zeros<uint8_t>(moe_sort_scratch(PP, NE));
+        uint16_t *bxh = zeros<uint16_t>((size_t) RR * E), *bhh = zeros<uint16_t>((size_t) PP * F);
+        float *bo = zeros<float>((size_t) PP * E), *bx = dev(randn((size_t) RR * E, 1.f)), *bw = dev(randn((size_t) PP, 0.5f, 1.f)), *by = zeros<float>((size_t) RR * E);
+        moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
+        basalt::prefill::q8hip::HipQ8Moe pm;
+        pm.base = blobs;
+        pm.stride = ex.stride;
+        pm.up_off = ex.L.up_off;
+        pm.down_off = ex.L.down_off;
+        pm.n = NE;
+        pm.rows = RR;
+        pm.E = E;
+        pm.F = F;
+        pm.pairs = PP;
+        pm.x = bx;
+        pm.x_fp16 = bxh;
+        pm.h_fp16 = bhh;
+        pm.out = bo;
+        pm.bounds = bb;
+        pm.tok = bt;
+        pm.dst = bd;
+        pm.blk_off = bbo;
+        pm.gate_softcap = 4.f;
+        pm.up_softcap = 25.f;
+        const double us_gemm = time_us([&] { basalt::prefill::q8hip::run_moe(pm, S); }, 10);
+        const double us = time_us([&] { run(RR, bids, bx, bw, by, bxh, bhh, bo, bb, bt, bd, be, bscr, bbo); }, 10);
+        const double fl = 2.0 * PP * 3 * F * E;
+        std::printf("  Q8_0 experts HIP, %d rows: q8hip::run_moe (plan+fp16+gu+down) %.0f us (%.1f TFLOP/s)\n",
+                    RR, us_gemm, fl / us_gemm / 1e6);
+        std::printf("  Q8_0 experts HIP, %d rows: sort + fp16 + gate/up + H + down + sum %.0f us (%.1f TFLOP/s)\n",
+                    RR, us, fl / us / 1e6);
+        for (void* p : {(void*) bids, (void*) bb, (void*) bt, (void*) bd, (void*) be, (void*) bbo, bscr, (void*) bxh, (void*) bhh, (void*) bo, (void*) bx, (void*) bw, (void*) by})
+            cudaFree(p);
+    }
+    cudaFree(blobs);
+}
 #endif
 
 int main() {
@@ -1208,6 +1445,9 @@ int main() {
     }
     cudaStreamCreate(&S);
     test_dense();
+#if defined(BASALT_HIP)
+    test_dense_q8_hip();
+#endif
     test_attention_prompt();
     test_router();
     test_sort();
@@ -1219,6 +1459,9 @@ int main() {
     test_experts_fp4();
 #endif
     test_experts(8);
+#if defined(BASALT_HIP)
+    test_experts_q8_hip();
+#endif
     std::printf("inkling2_prompt_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

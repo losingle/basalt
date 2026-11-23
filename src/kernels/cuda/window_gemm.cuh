@@ -97,6 +97,34 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     return ::basalt::kernels::bf16x2_mul(a, b);
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) { return *reinterpret_cast<const uint4*>(p); }
+__device__ __forceinline__ uint16_t e4m3_to_fp16_hip(unsigned x) {
+    const unsigned sign = (x & 0x80u) << 8;
+    const unsigned v = x & 0x7Fu;
+    const unsigned sub_hi = __builtin_amdgcn_perm(0x23222120u, 0x1E1C1800u, v & 7u) & 0xFFu;
+    const unsigned norm = (v + 64u) << 7;
+    const unsigned val = (v == 0x7Fu) ? 0x7E00u : ((v < 8u) ? (sub_hi << 8) : norm);
+    return static_cast<uint16_t>(sign | val);
+}
+__device__ __forceinline__ void e2m1x8_bf16x2_scaled_from_e4m3_hip(unsigned w, unsigned s_e4m3, unsigned (&h)[4]) {
+    using fp16x2_hip = _Float16 __attribute__((ext_vector_type(2)));
+    const uint16_t s16 = e4m3_to_fp16_hip(s_e4m3);
+    const fp16x2_hip sc2 = __builtin_bit_cast(fp16x2_hip, static_cast<uint32_t>(s16) | (static_cast<uint32_t>(s16) << 16));
+    auto nib4 = [](unsigned nibs) -> unsigned {
+        const unsigned mag = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, nibs & 0x07070707u);
+        return mag | ((nibs & 0x08080808u) << 4);
+    };
+    const unsigned lo_hi = nib4(w);
+    const unsigned hi_hi = nib4(w >> 4);
+    const unsigned sel[4] = {0x040c000cu, 0x050c010cu, 0x060c020cu, 0x070c030cu};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned p16 = __builtin_amdgcn_perm(hi_hi, lo_hi, sel[i]);
+        const fp16x2_hip prod = __builtin_bit_cast(fp16x2_hip, p16) * sc2;
+        const float f0 = static_cast<float>(prod[0]);
+        const float f1 = static_cast<float>(prod[1]);
+        h[i] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
+    }
+}
 #else
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
@@ -235,6 +263,91 @@ __global__ void __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads / MW), 1) wg
             for (int t = 0; t < NT; ++t) acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0f;
 
         // the activations of chunk i + 1 load while chunk i computes (not at NT 4: no registers to spare)
+#if defined(__HIP_PLATFORM_AMD__)
+        for (int i = 0; i < n; ++i, ++q) {
+            issue_next();
+            cp_wait<ST - 1>();
+            __syncthreads();
+            const uint8_t* sm = smem + (q % ST) * C::kStage + wm * C::MB;
+#pragma unroll
+            for (int mt = 0; mt < MW; ++mt) {
+                const int r0l = (rw * MW + mt) * 16 + g, r1l = r0l + 8;
+                const uint8_t* q0 = sm + r0l * C::CB;
+                const uint8_t* q1 = sm + r1l * C::CB;
+#pragma clang loop unroll(disable)
+                for (int b = 0; b < KB; ++b) {
+                    uint4 xa[NT], xb[NT];
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
+                        xa[t] = live[t] ? ld_nc16(xp) : make_uint4(0, 0, 0, 0);
+                        xb[t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
+                    }
+                    unsigned a0[4], a1[4], a2[4], a3[4];   // step s: rows g, g + 8 at k-slots 2c.., then 2c + 8..
+                    if constexpr (kBf16) {   // values 16c .. 16c + 15 as eight bf16 pairs, two 16-byte pieces
+                        const int pc = 8 * b + 2 * c;
+                        const uint4 p0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
+                        const uint4 p1 = *(const uint4*) (q0 + (((pc + 1) ^ swz<F, C::P>(r0l)) << 4));
+                        const uint4 p2 = *(const uint4*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4));
+                        const uint4 p3 = *(const uint4*) (q1 + (((pc + 1) ^ swz<F, C::P>(r1l)) << 4));
+                        const unsigned w0[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+                        const unsigned w1[8] = {p2.x, p2.y, p2.z, p2.w, p3.x, p3.y, p3.z, p3.w};
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            a0[s] = w0[2 * s];
+                            a1[s] = w1[2 * s];
+                            a2[s] = w0[2 * s + 1];
+                            a3[s] = w1[2 * s + 1];
+                        }
+                    } else if constexpr (kQ8) {   // values 16c .. 16c + 15: half of 32-value block 2b + c / 2
+                        const int pc = 4 * b + c;
+                        const uint4 w0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
+                        const uint4 w1 = *(const uint4*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4));
+                        const __half* ss = (const __half*) (sm + RS * C::CB);
+                        const int jb = 2 * b + (c >> 1);
+                        const unsigned short s0 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r0l * (CH / 32) + jb])));
+                        const unsigned short s1 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r1l * (CH / 32) + jb])));
+                        const unsigned sc0 = s0 | ((unsigned) s0 << 16), sc1 = s1 | ((unsigned) s1 << 16);
+                        const unsigned u0[4] = {w0.x, w0.y, w0.z, w0.w}, u1[4] = {w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            a0[s] = bf16x2_mul(s8x2_bf16(u0[s]), sc0);
+                            a1[s] = bf16x2_mul(s8x2_bf16(u1[s]), sc1);
+                            a2[s] = bf16x2_mul(s8x2_bf16(u0[s] >> 16), sc0);
+                            a3[s] = bf16x2_mul(s8x2_bf16(u1[s] >> 16), sc1);
+                        }
+                    } else {
+                        const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;
+                        const uint2 w0 = *(const uint2*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4) + half);
+                        const uint2 w1 = *(const uint2*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4) + half);
+                        const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
+                        const unsigned s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
+                        const unsigned s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
+                        unsigned h0[8], h1[8];
+                        e2m1x8_bf16x2_scaled_from_e4m3_hip(w0.x, s0, *reinterpret_cast<unsigned(*)[4]>(h0));
+                        e2m1x8_bf16x2_scaled_from_e4m3_hip(w0.y, s0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                        e2m1x8_bf16x2_scaled_from_e4m3_hip(w1.x, s1, *reinterpret_cast<unsigned(*)[4]>(h1));
+                        e2m1x8_bf16x2_scaled_from_e4m3_hip(w1.y, s1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            a0[s] = h0[2 * s];
+                            a1[s] = h1[2 * s];
+                            a2[s] = h0[2 * s + 1];
+                            a3[s] = h1[2 * s + 1];
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const unsigned xw[8] = {xa[t].x, xa[t].y, xa[t].z, xa[t].w,
+                                                xb[t].x, xb[t].y, xb[t].z, xb[t].w};
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) mma(acc[mt][t], a0[s], a1[s], a2[s], a3[s], xw[2 * s], xw[2 * s + 1]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#else
         constexpr bool kAhead = NT <= 2;
         uint4 na[KB][NT], nb[KB][NT];
         auto load_x = [&](int i) {
@@ -335,6 +448,7 @@ __global__ void __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads / MW), 1) wg
             }
             __syncthreads();
         }
+#endif
         // (dependents were started at the top: see the trigger before the wait)
 
         // ---- the item's epilogue: its slice's sums to the workspace, the last slice of the tile adds them in order

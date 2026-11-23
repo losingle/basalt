@@ -15,6 +15,9 @@
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#if defined(BASALT_HIP)
+#include "basalt/prefill/q8_0_hip.hpp"
+#endif
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/walk.hpp"
 
@@ -106,7 +109,13 @@ void carve(Carve& c, Bufs& b, const Geometry& g) {
     if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
     c.at = std::max(end_a, x.at);
+#if defined(BASALT_HIP)
+    b.xqd = c.take<uint8_t>(std::max<size_t>(
+        mmq::q8_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut)),
+        (size_t) R * std::max<size_t>(E, kOut) * sizeof(uint16_t)));
+#else
     b.xqd = c.take<uint8_t>(mmq::q8_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut)));
+#endif
     b.rlog = c.take<float>(R * (size_t) g.n_expert);
     b.rw = c.take<float>(P);
     b.ids = c.take<int32_t>(P);
@@ -330,12 +339,31 @@ private:
         }
         // the projections: the query input's rows, then the key's, then the value's
         const size_t row_bytes = (size_t) E / 32 * 34;
+#if defined(BASALT_HIP)
+        if ((E % 64) == 0) {
+            uint16_t* xh = reinterpret_cast<uint16_t*>(b_.xqd);
+            prefill::q8hip::f32_to_fp16(b_.nrm, xh, (int64_t) rows * E, stream_);
+            prefill::q8hip::gemm(xh, w.proj, b_.yq, rows, kProjQ, E, stream_);
+            if (!one) prefill::q8hip::f32_to_fp16(b_.nrm + RE, xh, (int64_t) rows * E, stream_);
+            prefill::q8hip::gemm(xh, w.proj + (size_t) kRowK * row_bytes, b_.yk, rows, kProjKV, E, stream_);
+            if (!one) prefill::q8hip::f32_to_fp16(b_.nrm + 2 * RE, xh, (int64_t) rows * E, stream_);
+            prefill::q8hip::gemm(xh, w.proj + (size_t) kRowV * row_bytes, b_.yv, rows, kProjKV, E, stream_);
+        } else {
+            quant(b_.nrm, E, rows, 8);
+            product(w.proj, kProjQ, E, rows, b_.yq);
+            if (!one) quant(b_.nrm + RE, E, rows, 8);
+            product(w.proj + (size_t) kRowK * row_bytes, kProjKV, E, rows, b_.yk);
+            if (!one) quant(b_.nrm + 2 * RE, E, rows, 8);
+            product(w.proj + (size_t) kRowV * row_bytes, kProjKV, E, rows, b_.yv);
+        }
+#else
         quant(b_.nrm, E, rows, 8);
         product(w.proj, kProjQ, E, rows, b_.yq);
         if (!one) quant(b_.nrm + RE, E, rows, 8);
         product(w.proj + (size_t) kRowK * row_bytes, kProjKV, E, rows, b_.yk);
         if (!one) quant(b_.nrm + 2 * RE, E, rows, 8);
         product(w.proj + (size_t) kRowV * row_bytes, kProjKV, E, rows, b_.yv);
+#endif
         // convolutions, clips and the keys: a sliding-window visit stages the chunk's own, a full visit writes its cells
         const bool fp8 = m_.cache_fp8();
         AttnPrep ap;
@@ -381,8 +409,19 @@ private:
         attention_prompt(aa, rows, b_.attn, stream_);
         if (c.ring) stage_to_ring(b_.k_stage, b_.v_stage, kChunk, c.k, c.v, c.cap, pos0, rows, g_.window, fp8 ? 1 : 2, stream_);
         attn_gate(b_.attn, b_.yq, rows, b_.q, stream_);   // the queries are spent: the gated rows go there
+#if defined(BASALT_HIP)
+        if ((kOut % 64) == 0) {
+            uint16_t* xh = reinterpret_cast<uint16_t*>(b_.xqd);
+            prefill::q8hip::f32_to_fp16(b_.q, xh, (int64_t) rows * kOut, stream_);
+            prefill::q8hip::gemm(xh, w.out, b_.o, rows, E, kOut, stream_);
+        } else {
+            quant(b_.q, kOut, rows, 8);
+            product(w.out, E, kOut, rows, b_.o);
+        }
+#else
         quant(b_.q, kOut, rows, 8);
         product(w.out, E, kOut, rows, b_.o);
+#endif
         // the attention's convolution and the residual: a block's first layer starts a new sum
         const bool boundary = g_.boundary(l);
         post_conv(b_.o, b_.pos, w.attn_post_conv, c.a_ring, boundary ? nullptr : hid, rows, b_.resid, stream_);
@@ -425,6 +464,34 @@ private:
             experts_fp4(w, rows);
             return;
         }
+#if defined(BASALT_HIP)
+        if (w.gu_type == 8 && w.d_type == 8 && g_.n_expert <= 1024 && (E % 64) == 0 && (F % 64) == 0) {
+            const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+            prefill::q8hip::HipQ8Moe m;
+            m.base = w.experts;
+            m.stride = w.expert_stride;
+            m.up_off = L.up_off;
+            m.down_off = L.down_off;
+            m.n = g_.n_expert;
+            m.rows = rows;
+            m.E = E;
+            m.F = F;
+            m.pairs = pairs;
+            m.x = b_.nrm;
+            m.x_fp16 = reinterpret_cast<uint16_t*>(b_.xq);
+            m.h_fp16 = reinterpret_cast<uint16_t*>(b_.h);
+            m.out = b_.gu;
+            m.bounds = b_.bounds;
+            m.tok = b_.tok;
+            m.dst = b_.dst;
+            m.blk_off = b_.blk_off;
+            m.gate_softcap = g_.gate_softcap;
+            m.up_softcap = g_.up_softcap;
+            prefill::q8hip::run_moe(m, stream_);
+            moe_combine(b_.gu, b_.rw, rows, k, b_.moe, stream_);
+            return;
+        }
+#endif
         mmq::quantize(b_.nrm, b_.tok, b_.xq, w.gu_type, E, E, pairs, stream_);
         mmq::Product p;
         p.w = w.experts;

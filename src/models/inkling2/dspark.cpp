@@ -21,6 +21,9 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#if defined(BASALT_HIP)
+#include "basalt/prefill/q8_0_hip.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -42,6 +45,9 @@ constexpr int kQ = kHeads * kHeadDim;      // 3072
 constexpr int kKV = kKvHeads * kHeadDim;   // 1024
 constexpr int kFrRing = 16;                // positions whose Markov context the ring keeps
 constexpr int kSlice = 8;                  // rows of one commit step (MMVQ's widest)
+#if defined(BASALT_HIP)
+constexpr int kCommitBatchMax = 512;
+#endif
 constexpr int kRingExtra = 64;             // a sliding-window layer's ring: its window, a block and a window's rows past it
 constexpr int kDumpBlocks = 24;            // blocks --diag-dump writes
 constexpr int kFp4Mats = 7;                // a layer's block products in NVFP4 planes: q, k, v, o, gate, up, down
@@ -298,7 +304,12 @@ uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows) {
     if (!d.present) return 0;
     const uint64_t E = kE, V = (uint64_t) pack.geo.n_vocab, ff = (uint64_t) d.n_ff, R = kDsBlock;
     uint64_t n = 4ull * (uint64_t) tap_rows * E * 4;                              // the tap
+#if defined(BASALT_HIP)
+    const uint64_t cb = (uint64_t) std::min(std::max(tap_rows, kSlice), kCommitBatchMax);
+    n += 3 * cb * E * 4 + kFrRing * E * 4 + 2 * cb * kKV * 4 + cb * 3 * 4 + 64 + cb * E * 2;
+#else
     n += 3 * kSlice * E * 4 + kFrRing * E * 4 + 2 * kSlice * kKV * 4 + 64;        // a commit step's rows
+#endif
     n += bk::native_q8_1_bytes(kE, kSlice);
     for (int l = 0; l < d.n_layers; ++l)                                           // the caches, fp16 K and V
         n += 2ull * (uint64_t) (d.swa[(size_t) l] ? ring_cells(d) : full_cells(context)) * kKV * 2;
@@ -349,12 +360,23 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     slot_.assign(g.visits.size(), -1);
     for (int k = 0; k + 1 < kDsTargets; ++k) slot_[(size_t) d.targets[(size_t) k]] = k;
     tap_ = f(4 * (size_t) tap_rows_ * E);
+#if defined(BASALT_HIP)
+    commit_batch_ = std::min(tap_rows_, kCommitBatchMax);
+    mix_ = f(3 * (size_t) commit_batch_ * E);
+    fr_ = f(kFrRing * E);
+    pos3_ = (int32_t*) dev((size_t) commit_batch_ * 3 * 4, ok);
+    kb_ = f((size_t) commit_batch_ * kKV);
+    vb_ = f((size_t) commit_batch_ * kKV);
+    act_ = dev(bk::native_q8_1_bytes(kE, kSlice), ok);
+    act_fp16_ = (uint16_t*) dev((size_t) commit_batch_ * E * 2, ok);
+#else
     mix_ = f(3 * kSlice * E);
     fr_ = f(kFrRing * E);
     pos3_ = (int32_t*) dev(kSlice * 3 * 4, ok);
     kb_ = f(kSlice * kKV);
     vb_ = f(kSlice * kKV);
     act_ = dev(bk::native_q8_1_bytes(kE, kSlice), ok);
+#endif
     cache_.assign((size_t) d.n_layers, Cache{});
     for (int l = 0; l < d.n_layers; ++l) {
         Cache& c = cache_[(size_t) l];
@@ -429,6 +451,25 @@ void DsparkHook::commit(const int32_t* pos_d, int rows, void* stream) {
     ma.norm[kDsMixes - 1] = w_->markov_norm;
     ma.eps = d.rms_eps;
     const bk::RopeSpec rope = rope_of(d);
+#if defined(BASALT_HIP)
+    if (rows > kSlice && commit_batch_ > kSlice) {
+        for (int r0 = 0; r0 < rows; r0 += commit_batch_) {
+            const int n = std::min(commit_batch_, rows - r0);
+            dspark_mix(tap_ + (size_t) r0 * kE, (int64_t) tap_rows_ * kE, n, ma, mix_, (int64_t) commit_batch_ * kE,
+                       pos_d + r0, fr_, kFrRing, pos3_, stream);
+            for (int l = 0; l < d.n_layers; ++l) {
+                const DsparkLayer& L = w_->layer[(size_t) l];
+                const Cache& c = cache_[(size_t) l];
+                basalt::prefill::q8hip::f32_to_fp16(mix_ + (size_t) l * commit_batch_ * kE, act_fp16_, (int64_t) n * kE, stream);
+                basalt::prefill::q8hip::gemm(act_fp16_, (const uint8_t*) L.k_ctx, kb_, n, kKV, kE, stream);
+                basalt::prefill::q8hip::gemm(act_fp16_, (const uint8_t*) L.v_ctx, vb_, n, kKV, kE, stream);
+                bk::attn_qk_prepare(nullptr, kb_, vb_, nullptr, L.k_ctx_norm, d.rms_eps, rope, pos3_, n, 0, kKvHeads,
+                                    nullptr, c.k, c.v, 0, stream, kHeadDim, false, c.cap, pos_d + r0);
+            }
+        }
+        return;
+    }
+#endif
     for (int r0 = 0; r0 < rows; r0 += kSlice) {
         const int n = std::min(kSlice, rows - r0);
         dspark_mix(tap_ + (size_t) r0 * kE, (int64_t) tap_rows_ * kE, n, ma, mix_, (int64_t) kSlice * kE, pos_d + r0, fr_, kFrRing,

@@ -62,13 +62,24 @@ cmake --build build-hip -j16
   - Enabled `fp4_shape()` and `experts_fp4()` on HIP with `BM=128`, bitwise-exact NVFP4-to-FP16 dequant (`v_perm_b32` + `v_pk_mul_f16`), XOR-swizzled `32 KiB` LDS, peeled software prefetch, inline `fast_tanhf`, and `amdgpu_waves_per_eu(8, 8)` (`vgpr=150/189`, `0` spill, `8 waves/SIMD`).
   - Reaches `80.9 TFLOP/s` (`3227 us`) on `hip_run_nvfp4_moe` and `71.7 TFLOP/s` (`3641 us`) end-to-end (`sort`..`combine`) at `2048` rows (`max rel 3.898e-04`, `rms 3.658e-04`, `rows 0..99` bitwise).
 
+### Phase 4B (Native `gfx1201` FP16 WMMA `Q8_0` Dense/MoE, Batched DSpark Commit, 0-Spill `window_gemm`)
+- **Native `gfx1201` Magic-FP16 WMMA `Q8_0` dense GEMM & fused MoE (`include/basalt/prefill/q8_0_hip.hpp`, `src/prefill/q8_0_hip.cu`, `src/models/inkling2/prompt.cpp`)**:
+  - Replaced MMQ prefill on `Q8_0` dense projections (`w.proj`, `w.out`) and `Q8_0` MoE with 4-byte-aligned paired `BlockQ8_0` loads (`__builtin_amdgcn_alignbyte`) and bitwise-exact `v_perm_b32 + v_pk_add_f16 + v_pk_mul_f16` (`(s8 ^ 0x80) | 0x6400 + (-1152.0_h2) * d_h2`, `0/256` mismatches vs reference).
+  - `128x128` and `64x64` dense GEMM (`q8_0_gemm_fp16_{128x128,64x64}_kernel`) reach `64.1–91.0 TFLOP/s` at `2048` rows (`107.7–123.9 TFLOP/s` at `4096` rows); fused `Q8_0` MoE (`q8_0_moe_{gu_swiglu,down}_fp16_kernel`) reaches `68.5 TFLOP/s` (`q8hip::run_moe`) and `62.5 TFLOP/s` end-to-end at `2048` rows; all 6 HIP `Q8_0` kernels compile with `0` spill (`vgpr=112–183`).
+- **Batched `DsparkHook::commit` on HIP (`src/models/inkling2/dspark.{hpp,cpp}`, `src/models/inkling2/kernels/dspark.cu`)**:
+  - Batched prefill `rows > 8` (`kCommitBatchMax = 512`) through `dspark_mix` + `q8hip::f32_to_fp16` + `q8hip::gemm` + `attn_qk_prepare` with a race-free `fr_` ring guard in `mix_kernel` (`blockIdx.y == kDsMixes - 1 && blockIdx.x + fr_cap < gridDim.x`), while preserving `rows <= 8` decode `mmvq`.
+- **0-spill `window_gemm_nvfp4` on HIP (`src/kernels/cuda/window_gemm.cuh`)**:
+  - Added direct `e4m3_to_fp16_hip` and `e2m1x8_bf16x2_scaled_from_e4m3_hip` (`0/65536` mismatches vs `narrow_bf16.cuh`), disabled `kAhead`, and moved per-`b` activation loads inside the `b`-loop; all 6 `window_gemm_nvfp4` instantiations compile with `0` spill (`vgpr=96–226`, down from `233–256` with `133–321` spills).
+
 ## 3. Verification Summary
 
 ### Unit & Parity Tests
 - **CPU `ctest` (`ctest -L cpu -j8`)**: `84/84` Passed (`0` failures).
-- **GPU `ctest` (`HIP_VISIBLE_DEVICES=0 ctest -L gpu -j1 --output-on-failure`)**: `40/41` Passed, `1` Skipped (`#30 window_gemm_two_gpu`, expected single-GPU skip), `0` Failures (`195.69 sec`).
-- **Key Phase 4A parity targets (`HIP_VISIBLE_DEVICES=0`)**:
-  - `inkling2_prompt_parity`: `0` failures (`experts FP4 HIP` max rel `3.898e-04`, rms `3.658e-04`, `rows 0..99` bitwise).
+- **GPU `ctest` (`HIP_VISIBLE_DEVICES=0 ctest -L gpu -j1 --output-on-failure`)**: `40/41` Passed, `1` Skipped (`#30 window_gemm_two_gpu`, expected single-GPU skip), `0` Failures (`214.19 sec` in Phase 4B).
+- **Key Phase 4A–4B parity targets (`HIP_VISIBLE_DEVICES=0`)**:
+  - `inkling2_prompt_parity`: `0` failures (`experts FP4 HIP` max rel `3.898e-04`, rms `3.658e-04`, `rows 0..99` bitwise; `Q8_0` dense `6552x2304` / `1056x2304` / `2304x3072` & `experts Q8_0 HIP` max rel `2.967e-04..5.204e-04`, `rows 0..99` bitwise).
+  - `window_gemm_parity`: `all passed`.
+  - `inkling2_dspark_parity`: `0` failures.
   - `inkling2_kernels_parity`: `0` failures.
   - `native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4`: `0` failures.
 - **Dual-GPU `window_gemm_two_gpu` (`HIP_VISIBLE_DEVICES=0,1`)**: `CUDA0 32 SMs, CUDA1 32 SMs`, `160/160` windows bitwise identical (`0 of 160 windows differ from CUDA0`, `all passed`).
@@ -93,20 +104,19 @@ Command (`HIP_VISIBLE_DEVICES=0`, `/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.b
 `bin/basalt-bench --model Inkling-2-Mini-NVFP4-q8.basalt -t conv,struct,prose -p 16384 --seed 42`
 (and `-t conv --seed 42 --spec 1` for plain decode).
 
-| Test | Phase 2C Baseline | Phase 3A+3B Measured | Phase 4A Measured | Speedup (4A vs 2C / 3B) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp16384` | `550 tok/s` | `1889 tok/s` (`15810` tok, `1884` wall) | **4555 tok/s** (`15810` tok, `4535` wall) | **8.28x / 2.41x** | 12,310 tok/s (16K) | 3,093 (`pp512`) |
-| `tg conv` (`--spec 8` DSpark) | `70.3 tok/s` (`54.9%` / `2.22`) | `108.2 tok/s` (`58.9%` / `2.07`) | **118.3 tok/s** (`49.6%` / `2.21`) | **1.68x / 1.09x** | 347 tok/s | 94.5 tok/s |
-| `tg conv` (`--spec 1` plain) | `38.7 tok/s` | `80.0 tok/s` (`1200` tok) | **90.0 tok/s** (`1200` tok) | **2.33x / 1.13x** | - | - |
-| `tg struct` (`--spec 8` DSpark) | `126.1 tok/s` (`93.8%` / `5.36`) | `191.8 tok/s` (`96.1%` / `5.75`) | **242.8 tok/s** (`93.0%` / `5.28`) | **1.93x / 1.27x** | 628 tok/s | 92.5 tok/s |
-| `tg prose` (`--spec 8` DSpark) | `57.6 tok/s` (`38.1%` / `1.92`) | `88.2 tok/s` (`47.4%` / `1.23`) | **97.8 tok/s** (`36.3%` / `1.74`) | **1.70x / 1.11x** | 296 tok/s | 94.5 tok/s |
+| Test | Phase 2C Baseline | Phase 3A+3B Measured | Phase 4A Measured | Phase 4B Measured | Speedup (4B vs 2C / 4A) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pp16384` | `550 tok/s` | `1889 tok/s` (`15810` tok, `1884` wall) | `4555 tok/s` (`15810` tok, `4535` wall) | **5057 tok/s** (`15810` tok, `5032` wall) | **9.19x / 1.11x** | 12,310 tok/s (16K) | 3,093 (`pp512`) |
+| `tg conv` (`--spec 8` DSpark) | `70.3 tok/s` (`54.9%` / `2.22`) | `108.2 tok/s` (`58.9%` / `2.07`) | `118.3 tok/s` (`49.6%` / `2.21`) | **133.3 tok/s** (`55.5%` / `2.53`) | **1.90x / 1.13x** | 347 tok/s | 94.5 tok/s |
+| `tg conv` (`--spec 1` plain) | `38.7 tok/s` | `80.0 tok/s` (`1200` tok) | `90.0 tok/s` (`1200` tok) | **89.6 tok/s** (`1200` tok) | **2.32x / 1.00x** | - | - |
+| `tg struct` (`--spec 8` DSpark) | `126.1 tok/s` (`93.8%` / `5.36`) | `191.8 tok/s` (`96.1%` / `5.75`) | `242.8 tok/s` (`93.0%` / `5.28`) | **256.2 tok/s** (`95.4%` / `5.81`) | **2.03x / 1.06x** | 628 tok/s | 92.5 tok/s |
+| `tg prose` (`--spec 8` DSpark) | `57.6 tok/s` (`38.1%` / `1.92`) | `88.2 tok/s` (`47.4%` / `1.23`) | `97.8 tok/s` (`36.3%` / `1.74`) | **100.2 tok/s** (`41.4%` / `1.51`) | **1.74x / 1.02x** | 296 tok/s | 94.5 tok/s |
 
-## 5. Known HIP Limitations & Phase 4B–5 Optimization Roadmap
+## 5. Known HIP Limitations & Phase 5 Optimization Roadmap
 
 ### Remaining Limitations
-- `Q8_0` dense prefill (`proj`/`out`) and `Q8_0` MoE prefill still run at `30–46 TOP/s` on Phase 3 MMQ instead of saturated `gfx1201` `iu8` WMMA (`375 TOP/s` peak); `MMVQ_MMA` is disabled on HIP (`mmvq_mma_sms() == 0`).
-- `DsparkHook::commit` runs sequential per-layer `mmvq` calls during prefill chunks instead of batched projection; `window_gemm_nvfp4` (DSpark drafter) still uses `hip_wmma::mma_m16n8k16_bf16` emulation with high VGPRs (`233–256`) and scratch spills (`504–1,288 B`).
-- `src/core/vmm.cpp` returns `supported() = false` on HIP (32 GiB R9700 holds `Inkling-2-Mini-NVFP4-q8.basalt` with `13.7 GiB` headroom without expert spill, though extreme multi-hundred-K contexts that require VMM expert spilling remain gated until HIP virtual memory management is wired).
+- `MMVQ_MMA` remains disabled on HIP (`mmvq_mma_sms() == 0`).
+- `src/core/vmm.cpp` returns `supported() = false` on HIP (32 GiB R9700 holds `Inkling-2-Mini-NVFP4-q8.basalt` with `13.4 GiB` headroom without expert spill, though extreme multi-hundred-K contexts that require VMM expert spilling remain gated until HIP virtual memory management is wired).
 - `vision::current_context()` returns `nullptr` on HIP (`nvdec`/hardware video interop omitted; video decoding falls back to CPU).
 - `gqa_attn_parity` skips CUDA frozen decode hashes on HIP and verifies HIP sweep determinism instead.
 
@@ -119,7 +129,7 @@ Command (`HIP_VISIBLE_DEVICES=0`, `/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.b
   - `16 MiB`: `600.31 us (27.95 GB/s)` uni / `607.65 us (55.22 GB/s agg)` bidir
 
 ### Optimization Roadmap Toward Surpassing RTX 5090
-1. **Phase 4B — Remaining Single-R9700 Wins**:
-   - Port `Q8_0` dense/MMQ prefill projections (`product()`) & `Q8_0` MoE, `dspark.commit` batching, `MMVQ_MMA`, and `window_gemm` (native `gfx1201` WMMA, 0 spill).
-2. **Phase 5 — Dual-R9700 (`2× R9700`) TP/EP Parallelism**:
+1. **Phase 4B — Single-R9700 FP16 WMMA `Q8_0` Dense/MoE, Batched DSpark Commit & 0-Spill `window_gemm_nvfp4` (Complete)**:
+   - Ported `Q8_0` dense prefill (`proj`/`out`) & `Q8_0` MoE to native `gfx1201` Magic-FP16 WMMA (`0` spill), batched `DsparkHook::commit`, and eliminated scratch spills across all 6 `window_gemm_nvfp4` instantiations.
+2. **Phase 5 — Dual-R9700 (`2× R9700`) TP/EP Parallelism (Next)**:
    - Shard `inkling2` decode & prefill across both R9700 cards (`2× 640 GB/s = 1.28 TB/s` aggregate bandwidth, `2× 375 TOP/s iu8 / 184 TFLOP/s f16` aggregate compute) over verified P2P (`~5.6–10.3 us` bidirectional small-message latency) to challenge/surpass RTX 5090 throughput.
