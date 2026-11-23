@@ -525,6 +525,7 @@ private:
         mn.st.s[mn.st.n++] = hid;
         mn.queries = w.attn_query;
         mn.eps = g_.rms_eps;
+#if !defined(BASALT_HIP)
         mn.kv_pos = pos_d_;   // the attention's older cells into L2 while this mix and the projections run
         mn.kv_k = c.k;
         mn.kv_v = c.v;
@@ -534,6 +535,7 @@ private:
         mn.ring_k = c.k_ring;
         mn.ring_v = c.v_ring;
         mn.ring_a = c.a_ring;
+#endif
         if (!msgs) {
             for (int j = 0; j < n_in; ++j) {
                 mn.norm[j] = norms[j];
@@ -587,6 +589,9 @@ private:
         // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
         // run (it starts once the projections are done)
         const int vi = (int) (&v - g_.visits.data());
+#if defined(BASALT_HIP)
+        const bool guess = false;
+#else
         const bool guess = rows <= kGuessRows;
         if (guess && vi > 0) {
             const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
@@ -597,6 +602,7 @@ private:
                             pf_sink_, pf_st_);
             pf_on_ = true;
         }
+#endif
         // convolutions, clips, caches (the attention prepares them)
         ap.pos = pos_d_;
         ap.full = full;
@@ -636,6 +642,7 @@ private:
         aa.q8 = xo_;
         attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, att_scr_, stream_);
         bk::native_q8_0_mmvq(w.out, xo_, o_, kOutRows, E, rows, stream_);
+#if !defined(BASALT_HIP)
         // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
         // before the experts runs (it starts once the output projection is done)
         if (!guess) {
@@ -645,6 +652,7 @@ private:
             expert_read_ahead(rec_blobs_ + (size_t) vi * kAheadExperts, rec_n_ + vi, (uint64_t) Lx.down_off & ~(uint64_t) 15, ra_st_);
             ra_on_ = true;
         }
+#endif
         // the attention's convolution and the residual (a block's first layer starts a new sum), then the MLP's input
         PostAttn pa;
         pa.o = o_;
@@ -684,6 +692,7 @@ private:
         ra.k = g_.n_used;
         ra.weight_scale = g_.expert_scale;
         ra.gate = bk::RouterGate::Sigmoid;
+#if !defined(BASALT_HIP)
         const bool guess_next = guess && vi + 1 < (int) g_.visits.size();
         if (guess_next) cudaEventRecord(ra_ev_, stream_);   // the MLP input is in
         bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
@@ -696,6 +705,9 @@ private:
             cudaEventRecord(gs_ev_, ra_st_);
             ra_on_ = true;
         }
+#else
+        bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
+#endif
         moe_plan(ids_, rows, g_.n_used, g_.n_expert, w.blob_table, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, stream_,
                  ex_tally_ + (size_t) l * g_.n_expert, rec_blobs_ + (size_t) vi * kAheadExperts, rec_n_ + vi);
         bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);

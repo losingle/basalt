@@ -443,6 +443,22 @@ __device__ __align__(4) int8_t iq4nl_values[16] = {
 };
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t* t32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
+    const uint32_t uq = static_cast<uint32_t>(q4);
+    const uint32_t lo_idx = uq & 0x07070707u;
+    const uint32_t lo_0 = __builtin_amdgcn_perm(t32[1], t32[0], lo_idx);
+    const uint32_t lo_1 = __builtin_amdgcn_perm(t32[3], t32[2], lo_idx);
+    const uint32_t lo_m = ((uq >> 3) & 0x01010101u) * 0xffu;
+    const uint32_t vx = (lo_0 & ~lo_m) | (lo_1 & lo_m);
+    const uint32_t uq_hi = uq >> 4;
+    const uint32_t hi_idx = uq_hi & 0x07070707u;
+    const uint32_t hi_0 = __builtin_amdgcn_perm(t32[1], t32[0], hi_idx);
+    const uint32_t hi_1 = __builtin_amdgcn_perm(t32[3], t32[2], hi_idx);
+    const uint32_t hi_m = ((uq_hi >> 3) & 0x01010101u) * 0xffu;
+    const uint32_t vy = (hi_0 & ~hi_m) | (hi_1 & hi_m);
+    return make_int2(static_cast<int>(vx), static_cast<int>(vy));
+#else
     const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     uint32_t tmp[2];
     const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
@@ -454,6 +470,7 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
         tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
 }
 
 // Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock,
@@ -955,7 +972,11 @@ __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c
 }
 
 template<bool SmallK, bool Stream = false, int NCOLS = 1>
+#if defined(__HIP_PLATFORM_AMD__)
+__launch_bounds__(WARPS * WARP)
+#else
 __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
+#endif
 __global__ void native_small_q80_kernel(const Q80Block* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -985,7 +1006,11 @@ __device__ __forceinline__ SegPick seg_pick(const SegArgs& a) {
 }
 
 template<int NCOLS>
+#if defined(__HIP_PLATFORM_AMD__)
+__launch_bounds__(WARPS * WARP)
+#else
 __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
+#endif
 __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in) {
     const SegPick p = seg_pick(a);
     small_q80_body<false, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
@@ -1498,10 +1523,25 @@ __device__ __forceinline__ void mv_mma(int (&d)[4], const uint32_t (&a)[4], uint
 }
 // iq4_table_lookup's CUDA lookup with the codebook words in registers: the same int8 values
 __device__ __forceinline__ int2 mv_iq4_lookup(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t lo_idx = q4 & 0x07070707u;
+    const uint32_t lo_0 = __builtin_amdgcn_perm(t1, t0, lo_idx);
+    const uint32_t lo_1 = __builtin_amdgcn_perm(t3, t2, lo_idx);
+    const uint32_t lo_m = ((q4 >> 3) & 0x01010101u) * 0xffu;
+    const uint32_t vx = (lo_0 & ~lo_m) | (lo_1 & lo_m);
+    const uint32_t uq_hi = q4 >> 4;
+    const uint32_t hi_idx = uq_hi & 0x07070707u;
+    const uint32_t hi_0 = __builtin_amdgcn_perm(t1, t0, hi_idx);
+    const uint32_t hi_1 = __builtin_amdgcn_perm(t3, t2, hi_idx);
+    const uint32_t hi_m = ((uq_hi >> 3) & 0x01010101u) * 0xffu;
+    const uint32_t vy = (hi_0 & ~hi_m) | (hi_1 & hi_m);
+    return make_int2(static_cast<int>(vx), static_cast<int>(vy));
+#else
     const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);
     const uint32_t r0 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel);
     const uint32_t r1 = __byte_perm(__byte_perm(t0, t1, q4 >> 16), __byte_perm(t2, t3, q4 >> 16), sel >> 16);
     return make_int2(__byte_perm(r0, r1, 0x6420), __byte_perm(r0, r1, 0x7531));
+#endif
 }
 // The next block in chain order: kbx + 16 in the same chain, else the next chain's first.
 __device__ __forceinline__ int mv_next(int kbx, int nb) { return kbx + 16 < nb ? kbx + 16 : (kbx & 15) + 1; }

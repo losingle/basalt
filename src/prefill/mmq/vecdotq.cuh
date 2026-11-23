@@ -26,6 +26,22 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
 // This function selects those bytes from table that are at those indices and returns them as int2.
 // The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
 static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, const int8_t * table) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t * t32 = reinterpret_cast<const uint32_t *>(table);
+    const uint32_t uq = static_cast<uint32_t>(q4);
+    const uint32_t lo_idx = uq & 0x07070707u;
+    const uint32_t lo_0 = __builtin_amdgcn_perm(t32[1], t32[0], lo_idx);
+    const uint32_t lo_1 = __builtin_amdgcn_perm(t32[3], t32[2], lo_idx);
+    const uint32_t lo_m = ((uq >> 3) & 0x01010101u) * 0xffu;
+    const uint32_t vx = (lo_0 & ~lo_m) | (lo_1 & lo_m);
+    const uint32_t uq_hi = uq >> 4;
+    const uint32_t hi_idx = uq_hi & 0x07070707u;
+    const uint32_t hi_0 = __builtin_amdgcn_perm(t32[1], t32[0], hi_idx);
+    const uint32_t hi_1 = __builtin_amdgcn_perm(t32[3], t32[2], hi_idx);
+    const uint32_t hi_m = ((uq_hi >> 3) & 0x01010101u) * 0xffu;
+    const uint32_t vy = (hi_0 & ~hi_m) | (hi_1 & hi_m);
+    return make_int2(static_cast<int>(vx), static_cast<int>(vy));
+#else
     // CUDA does not have an instruction for selecting bytes with 4 bit indices.
     // However, __byte_perm is an instruction that selects bytes with 3 bit indices that can be used instead.
     const uint32_t * table32 = (const uint32_t *) table;
@@ -49,6 +65,7 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
     // However, for the result we need ints with all even/odd 4 bit indices in q4.
     // Therefore, 2 more calls to __byte_perm to put the bytes in the correct order.
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
 }
 
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
