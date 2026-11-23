@@ -141,7 +141,7 @@ __device__ __forceinline__ void load_tile(const AttnPromptArgs& a, KvTile& sm, i
             const bool fresh = key >= a.pos0;
             const int64_t cap = fresh ? a.chunk_cap : a.cap;
             const __half* base = static_cast<const __half*>(fresh ? (isv ? a.v_chunk : a.k_chunk) : (isv ? a.v_cache : a.k_cache));
-            const __half* src = base + ((size_t) (ok ? key % cap : 0) * kKvHeads + kvh) * kHeadDim + col;
+            const __half* src = base + ((size_t) (ok ? key % cap : 0) * a.kv_heads + kvh) * kHeadDim + col;
 #if defined(__HIP_PLATFORM_AMD__)
             const uint4 u = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
             if (!isv) {
@@ -173,7 +173,7 @@ __device__ __forceinline__ void load_tile(const AttnPromptArgs& a, KvTile& sm, i
                 const bool fresh = key >= a.pos0;
                 const int64_t cap = fresh ? a.chunk_cap : a.cap;
                 const uint8_t* base = static_cast<const uint8_t*>(fresh ? (isv ? a.v_chunk : a.k_chunk) : (isv ? a.v_cache : a.k_cache));
-                u = *reinterpret_cast<const uint4*>(base + ((size_t) (key % cap) * kKvHeads + kvh) * kHeadDim + col);
+                u = *reinterpret_cast<const uint4*>(base + ((size_t) (key % cap) * a.kv_heads + kvh) * kHeadDim + col);
             }
             const uint32_t w[4] = {u.x, u.y, u.z, u.w};
             uint32_t h[8];
@@ -212,6 +212,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int kvh = blockIdx.y;
+    const int nh = a.kv_heads * 3;
     const int i0 = (int) (gridDim.x - 1 - blockIdx.x) * kPos;   // the block's first row: the blocks with the most keys first
     const int64_t q0 = a.pos0 + i0;
     const int head = kvh * 3 + w / kWarpsPerHead;
@@ -229,7 +230,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 
     f16x8_t qf[kHeadDim / 16];
     {
-        const float* qp = a.q + ((size_t) q_safe * kHeads + head) * kHeadDim + hi_l * 8;
+        const float* qp = a.q + ((size_t) q_safe * nh + head) * kHeadDim + hi_l * 8;
 #pragma unroll
         for (int kk = 0; kk < kHeadDim / 16; ++kk) {
             const float4 q0v = *reinterpret_cast<const float4*>(qp + 16 * kk);
@@ -241,7 +242,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     }
     f16x8_t rf;
     {
-        const float* rp = a.r + ((size_t) q_safe * kHeads + head) * kRel + hi_l * 8;
+        const float* rp = a.r + ((size_t) q_safe * nh + head) * kRel + hi_l * 8;
         const float4 r0v = *reinterpret_cast<const float4*>(rp);
         const float4 r1v = *reinterpret_cast<const float4*>(rp + 4);
         const uint4 rh = make_uint4(pack_h2(r0v.x, r0v.y), pack_h2(r0v.z, r0v.w),
@@ -367,12 +368,12 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         const int row = i0 + jw + hi_l * 8 + e;
         const bool valid = row < rows;
         const float le = half16_sum(l[e]);
-        const float se = valid ? a.sink[(size_t) row * kHeads + head] * kLog2e : 0.f;
+        const float se = valid ? a.sink[(size_t) row * nh + head] * kLog2e : 0.f;
         const float mx = fmaxf(m[e], se);
         const float fe = exp2f(m[e] - mx);
         const float inv = fe / (le * fe + exp2f(se - mx));
         if (valid) {
-            float* dst_row = out + ((size_t) row * kHeads + head) * kHeadDim + l16;
+            float* dst_row = out + ((size_t) row * nh + head) * kHeadDim + l16;
 #pragma unroll
             for (int nd = 0; nd < kHeadDim / 16; ++nd) dst_row[nd * 16] = o[nd][e] * inv;
         }
@@ -385,8 +386,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     // the rows' queries and relative states as fp16 fragments (rows past the chunk read row 0 and are never stored)
     uint32_t qf[kHeadDim / 16][4], rf[4];
     {
-        const float* qa = a.q + ((size_t) (va ? ia : 0) * kHeads + head) * kHeadDim + 2 * tq;
-        const float* qb = a.q + ((size_t) (vb ? ib : 0) * kHeads + head) * kHeadDim + 2 * tq;
+        const float* qa = a.q + ((size_t) (va ? ia : 0) * nh + head) * kHeadDim + 2 * tq;
+        const float* qb = a.q + ((size_t) (vb ? ib : 0) * nh + head) * kHeadDim + 2 * tq;
 #pragma unroll
         for (int kk = 0; kk < kHeadDim / 16; ++kk) {
             const float2 x0 = *reinterpret_cast<const float2*>(qa + 16 * kk);
@@ -398,8 +399,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
             qf[kk][2] = pack_h2(x2.x, x2.y);
             qf[kk][3] = pack_h2(x3.x, x3.y);
         }
-        const float* ra = a.r + ((size_t) (va ? ia : 0) * kHeads + head) * kRel + 2 * tq;
-        const float* rb = a.r + ((size_t) (vb ? ib : 0) * kHeads + head) * kRel + 2 * tq;
+        const float* ra = a.r + ((size_t) (va ? ia : 0) * nh + head) * kRel + 2 * tq;
+        const float* rb = a.r + ((size_t) (vb ? ib : 0) * nh + head) * kRel + 2 * tq;
         rf[0] = pack_h2(ra[0], ra[1]);
         rf[1] = pack_h2(rb[0], rb[1]);
         rf[2] = pack_h2(ra[8], ra[9]);
@@ -559,16 +560,16 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     // the sink beside the keys, then the rows out
     l_a = quad_sum(l_a);
     l_b = quad_sum(l_b);
-    const float sa = va ? a.sink[(size_t) ia * kHeads + head] * kLog2e : 0.f;
-    const float sb = vb ? a.sink[(size_t) ib * kHeads + head] * kLog2e : 0.f;
+    const float sa = va ? a.sink[(size_t) ia * nh + head] * kLog2e : 0.f;
+    const float sb = vb ? a.sink[(size_t) ib * nh + head] * kLog2e : 0.f;
     const float ma = fmaxf(m_a, sa), mb = fmaxf(m_b, sb);
     const float fa = exp2f(m_a - ma), fb = exp2f(m_b - mb);
     const float inv_a = fa / (l_a * fa + exp2f(sa - ma)), inv_b = fb / (l_b * fb + exp2f(sb - mb));
 #pragma unroll
     for (int n = 0; n < kHeadDim / 8; ++n) {
         const int col = n * 8 + 2 * tq;
-        if (va) *reinterpret_cast<float2*>(out + ((size_t) ia * kHeads + head) * kHeadDim + col) = make_float2(o[n][0] * inv_a, o[n][1] * inv_a);
-        if (vb) *reinterpret_cast<float2*>(out + ((size_t) ib * kHeads + head) * kHeadDim + col) = make_float2(o[n][2] * inv_b, o[n][3] * inv_b);
+        if (va) *reinterpret_cast<float2*>(out + ((size_t) ia * nh + head) * kHeadDim + col) = make_float2(o[n][0] * inv_a, o[n][1] * inv_a);
+        if (vb) *reinterpret_cast<float2*>(out + ((size_t) ib * nh + head) * kHeadDim + col) = make_float2(o[n][2] * inv_b, o[n][3] * inv_b);
     }
 #endif
 }
@@ -577,14 +578,16 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 
 void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
     if (rows <= 0) return;
-    const dim3 grid((unsigned) ((rows + kPos - 1) / kPos), kKvHeads);
+    const dim3 grid((unsigned) ((rows + kPos - 1) / kPos), (unsigned) a.kv_heads);
     cudaStream_t s = (cudaStream_t) stream;
-    static const bool sized = [] {
+    static bool sized[8] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 8 && !sized[dev]) {
         cudaFuncSetAttribute(attn_prompt_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         cudaFuncSetAttribute(attn_prompt_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        return true;
-    }();
-    (void) sized;
+        sized[dev] = true;
+    }
     if (a.fp8) attn_prompt_kernel<true><<<grid, kThreads, sizeof(Smem), s>>>(a, rows, out);
     else attn_prompt_kernel<false><<<grid, kThreads, sizeof(Smem), s>>>(a, rows, out);
     check("attention_prompt");

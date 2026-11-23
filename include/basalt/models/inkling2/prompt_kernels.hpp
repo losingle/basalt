@@ -29,6 +29,7 @@ struct AttnPromptArgs {
     bool fp8 = false;                  ///< unit-scale E4M3 codes instead of fp16
     int window = 0;                    ///< > 0: keys at distance < window only
     float scale = 0.08838834764831845f;
+    int kv_heads = kKvHeads;           ///< active KV heads (kKvHeads on 1 GPU, kKvHeads/2 on TP2 shard)
 };
 
 /// out[i][h] = sum_j softmax_j(scale q.k_j + bias(p_i - p_j)) v_j over the keys at positions p_j <= p_i (and within the
@@ -43,6 +44,10 @@ size_t moe_sort_scratch(int pairs, int n_expert);
 /// exp[i]. The same order at any launch shape.
 void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, int32_t* bounds, int32_t* tok, int32_t* dst,
               int32_t* exp, void* stream);
+/// EP2 sort for `rank` (0 or 1): keeps only pairs where (ids[i] & 1) == rank, mapped to local expert (ids[i] >> 1),
+/// writing bounds[0..n_expert_total/2] with bounds[n_expert_total/2] = local pair count.
+void moe_sort_ep2(const int32_t* ids, int rows, int k, int n_expert_total, int rank, void* scratch, int32_t* bounds,
+                  int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
 
 /// ids[i] = map[ids[i]] for `n` entries: a spilled layer's experts by their slot (spill.hpp).
 void remap_ids(int32_t* ids, int n, const int32_t* map, void* stream);
@@ -51,9 +56,9 @@ void remap_ids(int32_t* ids, int n, const int32_t* map, void* stream);
 void prompt_rows(int32_t* pos, int64_t pos0, int rows, int32_t* bounds, void* stream);
 
 /// The last positions of a chunk's staged sliding-window keys and values (position p in cell p % stage_cap) into the ring
-/// (cell p % ring_cap): positions max(pos0, end - keep) .. end - 1, end = pos0 + rows. A cell is [kKvHeads][kHeadDim] of
+/// (cell p % ring_cap): positions max(pos0, end - keep) .. end - 1, end = pos0 + rows. A cell is [kv_heads][kHeadDim] of
 /// `elem` bytes a value (fp16 or E4M3).
 void stage_to_ring(const void* k_stage, const void* v_stage, int64_t stage_cap, void* k_ring, void* v_ring, int64_t ring_cap,
-                   int64_t pos0, int rows, int keep, int elem, void* stream);
+                   int64_t pos0, int rows, int keep, int elem, void* stream, int kv_heads = kKvHeads);
 
 }  // namespace basalt::models::inkling2

@@ -109,6 +109,7 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
     Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
     const int r = blockIdx.x, g = blockIdx.y, s = blockIdx.z;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kvh = a.kv_heads, nh = kvh * kGroup;
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     int p, lo, n;
@@ -123,9 +124,9 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
 #if defined(__HIP_PLATFORM_AMD__)
     const int t_first = s_lo + w * kTile;
     for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
-        sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
+        sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * nh + g * kGroup) * kHeadDim + i];
     for (int i = threadIdx.x; i < kGroup * kRel; i += blockDim.x)
-        sm.rs[i / kRel][i % kRel] = a.r[((size_t) r * kHeads + g * kGroup) * kRel + i];
+        sm.rs[i / kRel][i % kRel] = a.r[((size_t) r * nh + g * kGroup) * kRel + i];
     __syncthreads();
     float m[kGroup], l[kGroup], acc[kGroup][4];
 #pragma unroll
@@ -138,7 +139,7 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
     for (int t0 = t_first; t0 < s_hi; t0 += kUnit) {
         const int key = t0 + lane;
         const bool valid = key < s_hi;
-        const size_t cell = valid ? (size_t) (key % a.cap) * kKvHeads * kRowBytes : 0;
+        const size_t cell = valid ? (size_t) (key % a.cap) * kvh * kRowBytes : 0;
         const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
         // the lane's key scored for the three heads, streaming one 16-byte piece at a time to avoid register spills
@@ -195,7 +196,7 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
     const auto load_tile = [&](int t0, uint4 (&kr)[kLoads], uint4 (&vr)[kLoads]) {
         const int key = t0 + lane;
         if (key < s_hi) {
-            const size_t cell = (size_t) (key % a.cap) * kKvHeads * kRowBytes;
+            const size_t cell = (size_t) (key % a.cap) * kvh * kRowBytes;
             const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
             const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
 #pragma unroll
@@ -211,9 +212,9 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
     uint4 kr[kLoads], vr[kLoads];
     if (t_first < s_hi) load_tile(t_first, kr, vr);
     for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
-        sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
+        sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * nh + g * kGroup) * kHeadDim + i];
     for (int i = threadIdx.x; i < kGroup * kRel; i += blockDim.x)
-        sm.rs[i / kRel][i % kRel] = a.r[((size_t) r * kHeads + g * kGroup) * kRel + i];
+        sm.rs[i / kRel][i % kRel] = a.r[((size_t) r * nh + g * kGroup) * kRel + i];
     __syncthreads();
     float m[kGroup], l[kGroup], acc[kGroup][4];
 #pragma unroll
@@ -327,7 +328,7 @@ __global__ void __launch_bounds__(kWarps * 32) attn_split_kernel(AttnArgs a, int
             ll = fmaf(sm.l[ww][h], f, ll);
             aa = fmaf(sm.acc[ww][h][d], f, aa);
         }
-        const size_t slot = ((size_t) r * kHeads + g * kGroup + h) * z + s;
+        const size_t slot = ((size_t) r * nh + g * kGroup + h) * z + s;
         part_acc[slot * kHeadDim + d] = aa;
         if (d == 0) {
             part_ml[slot * 2] = mm;
@@ -343,11 +344,12 @@ __global__ void __launch_bounds__(kHeadDim) attn_combine_kernel(AttnArgs a, int 
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const int nh = a.kv_heads * kGroup;
     int p, lo, n;
     row_keys(a, r, p, lo, n);
     const int span = span_of(n), splits = (n + span - 1) / span;
-    const size_t base = ((size_t) r * kHeads + h) * z;
-    const float t = a.sink[(size_t) r * kHeads + h];
+    const size_t base = ((size_t) r * nh + h) * z;
+    const float t = a.sink[(size_t) r * nh + h];
     float mm = t;
     for (int s = 0; s < splits; ++s) mm = fmaxf(mm, part_ml[(base + s) * 2]);
     float ll = expf(t - mm), aa = 0.f;
@@ -359,12 +361,12 @@ __global__ void __launch_bounds__(kHeadDim) attn_combine_kernel(AttnArgs a, int 
     float o = aa / ll;
     const int c = h * kHeadDim + d;
     if (a.gate) o *= 1.f / (1.f + expf(-a.gate[(size_t) r * a.gate_ld + c]));
-    if (out) out[(size_t) r * kHeads * kHeadDim + c] = o;
+    if (out) out[(size_t) r * nh * kHeadDim + c] = o;
     if (a.q8) {
         const float amax = warp_max(fabsf(o));
         const float sum = warp_sum(o);
         const float dq = bk::q8_1_finite(amax / 127.0f);
-        Q81& b = reinterpret_cast<Q81*>(a.q8)[(size_t) r * (kHeads * kHeadDim / 32) + c / 32];
+        Q81& b = reinterpret_cast<Q81*>(a.q8)[(size_t) r * (nh * kHeadDim / 32) + c / 32];
         b.qs[c % 32] = bk::q8_1_quant(o, dq, amax);
         if ((c & 31) == 0) b.ds = bk::q8_1_ds(dq, sum);
     }
@@ -648,28 +650,35 @@ int launch_splits(int64_t max_keys) {
 
 }  // namespace
 
-size_t attention_decode_scratch(int rows, int64_t max_keys) {
-    const size_t slots = (size_t) rows * kHeads * (size_t) launch_splits(max_keys);
+size_t attention_decode_scratch(int rows, int64_t max_keys, int kv_heads) {
+    const size_t slots = (size_t) rows * (size_t) (kv_heads * kGroup) * (size_t) launch_splits(max_keys);
     return slots * (2 + kHeadDim) * sizeof(float);
+}
+
+void attention_decode_init_device() {
+    static bool attr[8] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 8 && !attr[dev]) {
+        cudaFuncSetAttribute(attn_split_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_split_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        attr[dev] = true;
+    }
 }
 
 void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scratch, float* out, void* stream) {
     if (rows <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
     const int z = launch_splits(max_keys);
+    const int nh = a.kv_heads * kGroup;
     float* part_ml = static_cast<float*>(scratch);
-    float* part_acc = part_ml + (size_t) rows * kHeads * z * 2;
-    static bool attr = false;
-    if (!attr) {
-        cudaFuncSetAttribute(attn_split_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_split_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        attr = true;
-    }
-    const dim3 grid((unsigned) rows, kKvHeads, (unsigned) z);
+    float* part_acc = part_ml + (size_t) rows * nh * z * 2;
+    attention_decode_init_device();
+    const dim3 grid((unsigned) rows, (unsigned) a.kv_heads, (unsigned) z);
     if (a.fp8) bk::launch_pdl(attn_split_kernel<true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
     else bk::launch_pdl(attn_split_kernel<false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
     check("attention_decode");
-    bk::launch_pdl(attn_combine_kernel, dim3((unsigned) rows, kHeads), dim3(kHeadDim), 0, s, a, z, (const float*) part_ml, (const float*) part_acc, out);
+    bk::launch_pdl(attn_combine_kernel, dim3((unsigned) rows, (unsigned) nh), dim3(kHeadDim), 0, s, a, z, (const float*) part_ml, (const float*) part_acc, out);
     check("attention_decode/combine");
 }
 

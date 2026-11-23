@@ -58,11 +58,11 @@ uint64_t expert_stride(int type, uint64_t blob) {
 }
 }  // namespace
 
-uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8) {
+uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads) {
     int global = 0, swa = 0;
     for (const Visit& v : g.visits) (g.swa[(size_t) v.layer] ? swa : global) += 1;
     const uint64_t elem = fp8 ? 1 : 2;
-    const uint64_t per_pos = 2ull * kKvHeads * kHeadDim * elem;
+    const uint64_t per_pos = 2ull * (uint64_t) kv_heads * kHeadDim * elem;
     const uint64_t ring = (uint64_t) g.window + kDecodeRows;
     return (uint64_t) global * per_pos * (uint64_t) context + (uint64_t) swa * per_pos * ring + kSessionFixed +
            prompt_bytes(g);   // PROMPT HOOK
@@ -71,6 +71,18 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8) {
 InklingModel::InklingModel() = default;
 
 InklingModel::~InklingModel() {
+#if defined(BASALT_HIP)
+    for (uint8_t* p : full_out_tmp_)
+        if (p) cudaFree(p);
+    if (peer_device_ >= 0 && !peer_dev_.empty()) {
+        int prev = 0;
+        cudaGetDevice(&prev);
+        if (cudaSetDevice(peer_device_) == cudaSuccess) {
+            for (void* p : peer_dev_) cudaFree(p);
+        }
+        cudaSetDevice(prev);
+    }
+#endif
     for (void* p : dev_) cudaFree(p);
     for (void* p : copy_)
         if (p) cudaFree(p);
@@ -86,32 +98,42 @@ InklingModel::~InklingModel() {
 }
 
 float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
-                           float* dst) {
+                           float* dst, int target_dev, uint64_t slice_off, uint64_t slice_floats) {
+    const int dev = target_dev >= 0 ? target_dev : device_;
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of the expected size" : " is missing");
         return nullptr;
     }
+    const uint64_t take = slice_floats > 0 ? slice_floats : floats;
+    const uint64_t copy_bytes = take * 4;
     void* p = dst;
     if (!p) {
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
+        if (dev != device_) cudaSetDevice(dev);
+        const cudaError_t e = cudaMalloc(&p, copy_bytes);
+        if (dev != device_) cudaSetDevice(device_);
+        if (e != cudaSuccess) {
             err = "out of device memory loading " + name;
             return nullptr;
         }
-        dev_.push_back(p);
+        if (dev == device_) dev_.push_back(p);
+#if defined(BASALT_HIP)
+        else peer_dev_.push_back(p);
+#endif
     }
     core::LoadItem it;
     it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
+    it.off = t->offset + slice_off * 4;
+    it.bytes = copy_bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = dev;
     reads.add(it);
     return static_cast<float*>(p);
 }
 
 uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
-                                   uint16_t* dst) {
+                                   uint16_t* dst, int target_dev) {
+    const int dev = target_dev >= 0 ? target_dev : device_;
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != values * 2) {
         err = name + (t ? " is not BF16 of the expected size" : " is missing");
@@ -119,18 +141,24 @@ uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, cor
     }
     void* p = dst;
     if (!p) {
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
+        if (dev != device_) cudaSetDevice(dev);
+        const cudaError_t e = cudaMalloc(&p, t->bytes);
+        if (dev != device_) cudaSetDevice(device_);
+        if (e != cudaSuccess) {
             err = "out of device memory loading " + name;
             return nullptr;
         }
-        dev_.push_back(p);
+        if (dev == device_) dev_.push_back(p);
+#if defined(BASALT_HIP)
+        else peer_dev_.push_back(p);
+#endif
     }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = dev;
     reads.add(it);
     return static_cast<uint16_t*>(p);
 }
@@ -166,6 +194,51 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };
+#if defined(BASALT_HIP)
+    auto peer_buf = [&](uint64_t bytes) -> uint8_t* {
+        void* p = nullptr;
+        if (cudaSetDevice(peer_device_) != cudaSuccess) {
+            cudaSetDevice(device_);
+            return nullptr;
+        }
+        const cudaError_t e = cudaMalloc(&p, bytes);
+        cudaSetDevice(device_);
+        if (e != cudaSuccess) return nullptr;
+        peer_dev_.push_back(p);
+        return static_cast<uint8_t*>(p);
+    };
+    if (!req.peer_devices.empty() && req.peer_devices[0] != device_ && req.expert_cache <= 0 &&
+        (g.n_expert % 2) == 0 && (kHeads % 2) == 0 && (kKvHeads % 2) == 0 &&
+        (g.n_embd % 64) == 0 && (g.n_ff_exp % 64) == 0) {
+        const int pdev = req.peer_devices[0];
+        int c01 = 0, c10 = 0;
+        if (cudaDeviceCanAccessPeer(&c01, device_, pdev) == cudaSuccess &&
+            cudaDeviceCanAccessPeer(&c10, pdev, device_) == cudaSuccess && c01 && c10) {
+            const auto en = [](int a, int b) {
+                if (cudaSetDevice(a) != cudaSuccess) return false;
+                const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
+                if (e == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
+            };
+            const bool ok0 = en(device_, pdev);
+            const bool ok1 = en(pdev, device_);
+            cudaSetDevice(device_);
+            if (ok0 && ok1) {
+                tp2_ = true;
+                peer_device_ = pdev;
+                head_v0_ = ((int64_t) g.n_vocab / 2) & ~31ll;
+                head_v1_ = (int64_t) g.n_vocab - head_v0_;
+                if (head_v0_ <= 0 || head_v1_ <= 0) {
+                    tp2_ = false;
+                    peer_device_ = -1;
+                    head_v0_ = head_v1_ = 0;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     const uint64_t n_embd = (uint64_t) g.n_embd, n_vocab = (uint64_t) g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card
@@ -175,6 +248,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
             return fail("cannot pin the token embedding's host memory");
         if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) return fail("cannot map the token embedding");
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            cudaSetDevice(peer_device_);
+            const cudaError_t e = cudaHostGetDevicePointer((void**) &embd_dev_peer_, embd_host_, 0);
+            cudaSetDevice(device_);
+            if (e != cudaSuccess) return fail("cannot map the token embedding on peer device");
+        }
+#endif
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
@@ -182,7 +263,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         it.host = reinterpret_cast<uint8_t*>(embd_host_);
         reads.add(it);
     }
-    // the head: the pack's BF16 rows rounded to Q8_0 as they load
+    // the head: the pack's BF16 rows rounded to Q8_0 as they load (full on main card for DSpark; upper half copied to peer in attach())
     {
         const TensorRef* t = pack_.find("output.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != n_vocab * n_embd * 2) return fail("output.weight is not BF16 [n_embd][n_vocab]");
@@ -195,22 +276,178 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         it.device = device_;
         it.conv = core::Conv::Bf16ToQ8_0;
         reads.add(it);
+#if defined(BASALT_HIP)
+        if (tp2_ && !(head_peer_ = peer_buf((uint64_t) head_v1_ * kQ8Row)))
+            return fail("out of device memory allocating peer head shard");
+#endif
     }
     if (!(embed_norm_ = small("token_embd_norm.weight", n_embd, reads, file, err)) ||
         !(output_norm_ = small("output_norm.weight", n_embd, reads, file, err)) ||
         !(output_query_ = small("output_res_query.weight", n_embd, reads, file, err)))
         return fail(err);
+#if defined(BASALT_HIP)
+    if (tp2_) {
+        if (!(embed_norm_peer_ = small("token_embd_norm.weight", n_embd, reads, file, err, nullptr, peer_device_)) ||
+            !(output_norm_peer_ = small("output_norm.weight", n_embd, reads, file, err, nullptr, peer_device_)) ||
+            !(output_query_peer_ = small("output_res_query.weight", n_embd, reads, file, err, nullptr, peer_device_)))
+            return fail(err);
+    }
+#endif
 
     uint64_t dense = n_vocab * kQ8Row, experts = 0;
     layers_.assign((size_t) g.n_layers, LayerWeights{});
+#if defined(BASALT_HIP)
+    if (tp2_) {
+        peer_layers_.assign((size_t) g.n_layers, LayerWeights{});
+        full_out_tmp_.assign((size_t) g.n_layers, nullptr);
+    }
+#endif
     // the loop's message queries of every core layer in one array: a pass's messages are one launch
     const uint64_t msg_floats = (uint64_t) kStreams * n_embd;
     if (!(msg_queries_ = reinterpret_cast<float*>(device_buf((uint64_t) (g.loop_end - g.loop_start) * msg_floats * 4))))
         return fail("out of device memory loading the loop's message queries");
+#if defined(BASALT_HIP)
+    if (tp2_ && !(msg_queries_peer_ = reinterpret_cast<float*>(peer_buf((uint64_t) (g.loop_end - g.loop_start) * msg_floats * 4))))
+        return fail("out of device memory loading the peer loop's message queries");
+#endif
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const bool full = !g.swa[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            LayerWeights& wp = peer_layers_[(size_t) l];
+            constexpr int kProjH = kProj / 2;
+            if (!(w.proj = device_buf((uint64_t) kProjH * kQ8Row)) || !(wp.proj = peer_buf((uint64_t) kProjH * kQ8Row)))
+                return fail("out of device memory loading layer " + std::to_string(l));
+            cudaMemset(w.proj, 0, (size_t) kProjH * kQ8Row);
+            cudaSetDevice(peer_device_);
+            cudaMemset(wp.proj, 0, (size_t) kProjH * kQ8Row);
+            cudaSetDevice(device_);
+            for (const ProjPart& part : kProjParts) {
+                if (part.full_only && !full) continue;
+                const TensorRef* t = pack_.find(b + part.suffix);
+                if (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row)
+                    return fail(b + part.suffix + (t ? " is not Q8_0 of the expected rows" : " is missing"));
+                const uint64_t half_rows = (uint64_t) (part.rows / 2);
+                const uint64_t half_row0 = (uint64_t) (part.row0 / 2);
+                const uint64_t half_bytes = half_rows * kQ8Row;
+                core::LoadItem it0;
+                it0.file = file;
+                it0.off = t->offset;
+                it0.bytes = half_bytes;
+                it0.dev = w.proj + half_row0 * kQ8Row;
+                it0.device = device_;
+                reads.add(it0);
+                core::LoadItem it1;
+                it1.file = file;
+                it1.off = t->offset + half_bytes;
+                it1.bytes = half_bytes;
+                it1.dev = wp.proj + half_row0 * kQ8Row;
+                it1.device = peer_device_;
+                reads.add(it1);
+            }
+            {
+                const TensorRef* t = pack_.find(b + "attn_output.weight");
+                const uint64_t want = n_embd * (3072 / 32 * 34);
+                const uint64_t half_want = n_embd * (1536 / 32 * 34);
+                if (!t || t->type != kTypeQ8_0 || t->bytes != want)
+                    return fail(b + "attn_output.weight is not Q8_0 [3072][n_embd]");
+                void* full_tmp = nullptr;
+                if (cudaMalloc(&full_tmp, want) != cudaSuccess)
+                    return fail("out of device memory staging attn_output layer " + std::to_string(l));
+                full_out_tmp_[(size_t) l] = static_cast<uint8_t*>(full_tmp);
+                if (!(w.out = device_buf(half_want)) || !(wp.out = peer_buf(half_want)))
+                    return fail("out of device memory loading layer " + std::to_string(l));
+                core::LoadItem it;
+                it.file = file;
+                it.off = t->offset;
+                it.bytes = t->bytes;
+                it.dev = full_tmp;
+                it.device = device_;
+                reads.add(it);
+                dense += (uint64_t) kProjH * kQ8Row + half_want;
+            }
+            auto S0 = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
+            auto S1 = [&](const char* suffix, uint64_t floats) {
+                return small(b + suffix, floats, reads, file, err, nullptr, peer_device_);
+            };
+            auto S0_half = [&](const char* suffix, uint64_t floats) {
+                return small(b + suffix, floats, reads, file, err, nullptr, device_, 0, floats / 2);
+            };
+            auto S1_half = [&](const char* suffix, uint64_t floats) {
+                return small(b + suffix, floats, reads, file, err, nullptr, peer_device_, floats / 2, floats / 2);
+            };
+            if (full) {
+                if (!(w.q_norm = S0("attn_q_inp_norm.weight", n_embd)) ||
+                    !(w.k_norm = S0("attn_k_inp_norm.weight", n_embd)) ||
+                    !(w.v_norm = S0("attn_v_inp_norm.weight", n_embd)) ||
+                    !(wp.q_norm = S1("attn_q_inp_norm.weight", n_embd)) ||
+                    !(wp.k_norm = S1("attn_k_inp_norm.weight", n_embd)) ||
+                    !(wp.v_norm = S1("attn_v_inp_norm.weight", n_embd)))
+                    return fail(err);
+            } else if (!(w.attn_norm = S0("attn_norm.weight", n_embd)) ||
+                       !(wp.attn_norm = S1("attn_norm.weight", n_embd))) {
+                return fail(err);
+            }
+            if (!(w.q_clip = S0_half("attn_q_clip.weight", kHeads * kHeadDim)) ||
+                !(wp.q_clip = S1_half("attn_q_clip.weight", kHeads * kHeadDim)) ||
+                !(w.r_clip = S0_half("attn_rel_clip.weight", kHeads * kRel)) ||
+                !(wp.r_clip = S1_half("attn_rel_clip.weight", kHeads * kRel)) ||
+                !(w.rel_table = S0("attn_rel_bias.weight", kRel * kExtent)) ||
+                !(wp.rel_table = S1("attn_rel_bias.weight", kRel * kExtent)) ||
+                !(w.k_conv = S0_half("attn_k_conv.weight", 1024 * kConv)) ||
+                !(wp.k_conv = S1_half("attn_k_conv.weight", 1024 * kConv)) ||
+                !(w.v_conv = S0_half("attn_v_conv.weight", 1024 * kConv)) ||
+                !(wp.v_conv = S1_half("attn_v_conv.weight", 1024 * kConv)) ||
+                !(w.attn_post_conv = S0("attn_post_conv.weight", n_embd * kConv)) ||
+                !(wp.attn_post_conv = S1("attn_post_conv.weight", n_embd * kConv)) ||
+                !(w.ffn_post_conv = S0("ffn_post_conv.weight", n_embd * kConv)) ||
+                !(wp.ffn_post_conv = S1("ffn_post_conv.weight", n_embd * kConv)) ||
+                !(w.ffn_query = S0("ffn_res_query.weight", n_embd)) ||
+                !(wp.ffn_query = S1("ffn_res_query.weight", n_embd)) ||
+                !(w.ffn_norm = S0("ffn_norm.weight", n_embd)) ||
+                !(wp.ffn_norm = S1("ffn_norm.weight", n_embd)) ||
+                !(w.router = S0("ffn_gate_inp.weight", (uint64_t) g.n_expert * n_embd)) ||
+                !(wp.router = S1("ffn_gate_inp.weight", (uint64_t) g.n_expert * n_embd)) ||
+                !(w.router_bias = S0("exp_probs_b.bias", (uint64_t) g.n_expert)) ||
+                !(wp.router_bias = S1("exp_probs_b.bias", (uint64_t) g.n_expert)))
+                return fail(err);
+            if (l > 0 && (!(w.attn_query = S0("attn_res_query.weight", (full ? 3 : 1) * n_embd)) ||
+                          !(wp.attn_query = S1("attn_res_query.weight", (full ? 3 : 1) * n_embd))))
+                return fail(err);
+            if (g.looped(l)) {
+                if (!(w.msg_query = small(b + "loop_msg_query.weight", msg_floats, reads, file, err,
+                                          msg_queries_ + (uint64_t) (l - g.loop_start) * msg_floats)) ||
+                    !(wp.msg_query = small(b + "loop_msg_query.weight", msg_floats, reads, file, err,
+                                           msg_queries_peer_ + (uint64_t) (l - g.loop_start) * msg_floats, peer_device_)))
+                    return fail(err);
+                const uint64_t rank = (uint64_t) g.gate_rank;
+                for (int s = 0; s < kStreams; ++s) {
+                    const std::string c = b + "loop_" + kStreamNames[s] + "_ctrl_";
+                    if (!(w.ctrl_down[s] = small_bf16(c + "down.weight", rank * 2 * n_embd, reads, file, err)) ||
+                        !(wp.ctrl_down[s] = small_bf16(c + "down.weight", rank * 2 * n_embd, reads, file, err, nullptr, peer_device_)))
+                        return fail(err);
+                    uint16_t* gf = reinterpret_cast<uint16_t*>(device_buf(2 * n_embd * rank * 2));
+                    uint16_t* gfp = reinterpret_cast<uint16_t*>(peer_buf(2 * n_embd * rank * 2));
+                    if (!gf || !gfp) return fail("out of device memory loading layer " + std::to_string(l));
+                    if (!small_bf16(c + "gain.weight", n_embd * rank, reads, file, err, gf) ||
+                        !small_bf16(c + "forget.weight", n_embd * rank, reads, file, err, gf + n_embd * rank) ||
+                        !small_bf16(c + "gain.weight", n_embd * rank, reads, file, err, gfp, peer_device_) ||
+                        !small_bf16(c + "forget.weight", n_embd * rank, reads, file, err, gfp + n_embd * rank, peer_device_))
+                        return fail(err);
+                    w.ctrl_gf[s] = gf;
+                    wp.ctrl_gf[s] = gfp;
+                }
+            }
+            const ExpertLayer& el = pack_.experts[(size_t) l];
+            w.gu_type = wp.gu_type = el.gu_type;
+            w.d_type = wp.d_type = el.d_type;
+            w.blob_bytes = wp.blob_bytes = el.blob_bytes;
+            w.expert_stride = wp.expert_stride = expert_stride(el.gu_type, el.blob_bytes);
+            continue;
+        }
+#endif
         // the fused projection
         if (!(w.proj = device_buf((uint64_t) kProj * kQ8Row))) return fail("out of device memory loading layer " + std::to_string(l));
         cudaMemset(w.proj, 0, (size_t) kProj * kQ8Row);
@@ -303,6 +540,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare = kCardSpare + vision_room;   // [vision]
         const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
         const auto bytes_at = [&](int64_t c) {   // DSPARK HOOK: a session's drafter beside its caches
+#if defined(BASALT_HIP)
+            if (tp2_) {
+                return session_bytes(g, c, fp8_, kKvHeads / 2) + 160 * kMiB +
+                       (dspark_ ? dspark_session_bytes(pack_, c, std::max(kDecodeRows, kPromptChunk)) : 0);
+            }
+#endif
             return session_bytes(g, c, fp8_) + (dspark_ ? dspark_session_bytes(pack_, c, std::max(kDecodeRows, kPromptChunk)) : 0);
         };
         // the experts: all on the card when they fit beside the asked context; else the least routed go to RAM, just enough
@@ -310,15 +553,32 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
+#if defined(BASALT_HIP)
+            if (tp2_) {
+                size_t peer_free = 0, peer_total = 0;
+                cudaSetDevice(peer_device_);
+                cudaMemGetInfo(&peer_free, &peer_total);
+                cudaSetDevice(device_);
+                free_b = std::min(free_b, peer_free);
+            }
+#endif
             std::vector<uint64_t> stride;
             for (const LayerWeights& w : layers_) stride.push_back(w.expert_stride);
             uint64_t full = 0;
             for (uint64_t st : stride) full += st * (uint64_t) g.n_expert;
-            const uint64_t want_b = full + bytes_at(want) * n_sess + spare;
+#if defined(BASALT_HIP)
+            const uint64_t per_card_full = tp2_ ? full / 2 : full;
+#else
+            const uint64_t per_card_full = full;
+#endif
+            const uint64_t want_b = per_card_full + bytes_at(want) * n_sess + spare;
             // when some must go: a margin for the tables and maps allocated after the plan and the driver's own rounding
             const uint64_t short_b = want_b > free_b ? want_b - free_b + 128 * kMiB : 0;
             const int64_t keep = req.expert_cache > 0 ? req.expert_cache : -1;
             if (short_b > 0 || keep >= 0) {
+#if defined(BASALT_HIP)
+                if (tp2_) return fail("dual-GPU TP2+EP2 requires all experts to fit in VRAM on both GPUs");
+#endif
                 if (!core::vmm::supported()) return fail("the experts do not fit beside the context and this card has no virtual memory management");
                 std::vector<std::pair<int32_t, int32_t>> rank;
                 if (!req.expert_profile.empty()) {
@@ -352,6 +612,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            size_t peer_free = 0, peer_total = 0;
+            cudaSetDevice(peer_device_);
+            cudaMemGetInfo(&peer_free, &peer_total);
+            cudaSetDevice(device_);
+            free_b = std::min(free_b, peer_free);
+        }
+#endif
         const uint64_t avail = free_b > spare ? (free_b - spare) / n_sess : 0;
         const uint64_t need = bytes_at(want);
         if (need > avail) {
@@ -367,6 +636,13 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     basalt::log::info("basalt inkling2", "weights on the GPU: dense %.2f GiB, experts %.2f GiB; the embedding in host memory (%.2f GiB)",
                       (double) dense / (double) kGiB, (double) experts / (double) kGiB,
                       (double) (n_vocab * n_embd * 2) / (double) kGiB);
+#if defined(BASALT_HIP)
+    if (tp2_) {
+        basalt::log::info("basalt inkling2",
+                          "dual-GPU TP2+EP2 enabled on devices %d and %d (kv_heads=%d/card, experts=%d/card, head_vocab=%lld+%lld)",
+                          device_, peer_device_, kKvHeads / 2, g.n_expert / 2, (long long) head_v0_, (long long) head_v1_);
+    }
+#endif
     model::Result r;
     for (int i = 0; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
@@ -418,6 +694,64 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             // the prompt path reads the last expert's down rows (n_ff 1152 columns) on to a multiple of 256 values: zeros there
             const uint64_t past = std::max(prefill::mmq::read_past_bytes(el.gu_type, g.n_embd),
                                            prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp));
+#if defined(BASALT_HIP)
+            if (tp2_) {
+                LayerWeights& wp = peer_layers_[(size_t) l];
+                const int n_half = g.n_expert / 2;
+                const uint64_t eb_half = (uint64_t) n_half * w.expert_stride;
+                auto peer_buf = [&](uint64_t bytes) -> uint8_t* {
+                    void* p = nullptr;
+                    if (cudaSetDevice(peer_device_) != cudaSuccess) {
+                        cudaSetDevice(device_);
+                        return nullptr;
+                    }
+                    const cudaError_t e = cudaMalloc(&p, bytes);
+                    cudaSetDevice(device_);
+                    if (e != cudaSuccess) return nullptr;
+                    peer_dev_.push_back(p);
+                    return static_cast<uint8_t*>(p);
+                };
+                if (!(w.experts = device_buf(eb_half + past)) || !(wp.experts = peer_buf(eb_half + past)))
+                    return fail("out of device memory loading layer " + std::to_string(l) + "'s TP2/EP2 experts");
+                if (w.expert_stride != el.blob_bytes) {
+                    cudaMemset(w.experts, 0, eb_half + past);
+                    cudaSetDevice(peer_device_);
+                    cudaMemset(wp.experts, 0, eb_half + past);
+                    cudaSetDevice(device_);
+                } else if (past) {
+                    cudaMemset(w.experts + eb_half, 0, past);
+                    cudaSetDevice(peer_device_);
+                    cudaMemset(wp.experts + eb_half, 0, past);
+                    cudaSetDevice(device_);
+                }
+                std::vector<unsigned long long> table1((size_t) g.n_expert, 0ull);
+                for (int e = 0; e < g.n_expert; ++e) {
+                    const int r = e & 1, sidx = e >> 1;
+                    uint8_t* dst_base = r ? wp.experts : w.experts;
+                    core::LoadItem it;
+                    it.file = file;
+                    it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                    it.bytes = el.blob_bytes;
+                    it.dev = dst_base + (uint64_t) sidx * w.expert_stride;
+                    it.device = r ? peer_device_ : device_;
+                    reads.add(it);
+                    if (r == 0) table[(size_t) e] = (unsigned long long) it.dev;
+                    else table1[(size_t) e] = (unsigned long long) it.dev;
+                }
+                experts += 2 * eb_half;
+                if (!(w.blob_table = reinterpret_cast<unsigned long long*>(device_buf(table.size() * 8))) ||
+                    cudaMemcpy(w.blob_table, table.data(), table.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail("out of device memory loading layer " + std::to_string(l) + "'s expert table");
+                if (!(wp.blob_table = reinterpret_cast<unsigned long long*>(peer_buf(table1.size() * 8))))
+                    return fail("out of device memory loading layer " + std::to_string(l) + "'s peer expert table");
+                cudaSetDevice(peer_device_);
+                const cudaError_t te = cudaMemcpy(wp.blob_table, table1.data(), table1.size() * 8, cudaMemcpyHostToDevice);
+                cudaSetDevice(device_);
+                if (te != cudaSuccess)
+                    return fail("copying layer " + std::to_string(l) + "'s peer expert table failed");
+                continue;
+            }
+#endif
             if (!(w.experts = device_buf(eb + past)))
                 return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
             if (past) cudaMemset(w.experts + eb, 0, past);
@@ -502,6 +836,37 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
 
 
 model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+#if defined(BASALT_HIP)
+    if (tp2_ && !full_out_tmp_.empty()) {
+        const size_t half_row = (size_t) (1536 / 32 * 34);
+        const size_t full_row = half_row * 2;
+        const size_t half_bytes = (size_t) pack_.geo.n_embd * half_row;
+        void* tmp_half = nullptr;
+        if (cudaMalloc(&tmp_half, half_bytes) != cudaSuccess)
+            return {model::Status::Error, "inkling2: out of device memory splitting attn_output.weight"};
+        for (int l = 0; l < pack_.geo.n_layers; ++l) {
+            uint8_t* full = full_out_tmp_[(size_t) l];
+            if (!full) continue;
+            if (hipMemcpy2D(layers_[(size_t) l].out, half_row, full, full_row, half_row, (size_t) pack_.geo.n_embd,
+                            hipMemcpyDeviceToDevice) != hipSuccess ||
+                hipMemcpy2D(tmp_half, half_row, full + half_row, full_row, half_row, (size_t) pack_.geo.n_embd,
+                            hipMemcpyDeviceToDevice) != hipSuccess ||
+                hipMemcpyPeer(peer_layers_[(size_t) l].out, peer_device_, tmp_half, device_, half_bytes) != hipSuccess) {
+                cudaFree(tmp_half);
+                return {model::Status::Error, "inkling2: splitting attn_output.weight failed"};
+            }
+            cudaFree(full);
+            full_out_tmp_[(size_t) l] = nullptr;
+        }
+        cudaFree(tmp_half);
+        full_out_tmp_.clear();
+    }
+    if (tp2_ && head_peer_) {
+        const size_t copy_bytes = (size_t) ((uint64_t) head_v1_ * kQ8Row);
+        if (hipMemcpyPeer(head_peer_, peer_device_, head_ + (uint64_t) head_v0_ * kQ8Row, device_, copy_bytes) != hipSuccess)
+            return {model::Status::Error, "inkling2: copying peer lm_head shard failed"};
+    }
+#endif
     if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
         if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
     for (auto& s : sessions)

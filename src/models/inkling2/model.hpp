@@ -70,6 +70,19 @@ public:
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
     bool cache_fp8() const { return fp8_; }
+#if defined(BASALT_HIP)
+    bool tp2() const { return tp2_; }
+    int peer_device() const { return peer_device_; }
+    const LayerWeights& peer_layer(int l) const { return peer_layers_[(size_t) l]; }
+    const uint8_t* head_peer() const { return head_peer_; }
+    int64_t head_v0() const { return head_v0_; }
+    int64_t head_v1() const { return head_v1_; }
+    const uint16_t* embedding_peer() const { return embd_dev_peer_; }
+    const float* embed_norm_peer() const { return embed_norm_peer_; }
+    const float* output_norm_peer() const { return output_norm_peer_; }
+    const float* output_query_peer() const { return output_query_peer_; }
+    const float* msg_queries_peer() const { return msg_queries_peer_; }
+#endif
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
@@ -97,9 +110,9 @@ public:
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
-                 float* dst = nullptr);
+                 float* dst = nullptr, int target_dev = -1, uint64_t slice_off = 0, uint64_t slice_floats = 0);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
-                         uint16_t* dst = nullptr);
+                         uint16_t* dst = nullptr, int target_dev = -1);
     /// Every layer's experts, the ones `spill_` sends to RAM there; their bytes on the card into `experts`.
     model::Result load_experts(core::LoadPlan& reads, int file, uint64_t& experts);
 
@@ -107,6 +120,20 @@ private:
     model::ModelDesc desc_;
     std::vector<LayerWeights> layers_;
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
+#if defined(BASALT_HIP)
+    bool tp2_ = false;
+    int peer_device_ = -1;
+    std::vector<LayerWeights> peer_layers_;
+    std::vector<void*> peer_dev_;
+    std::vector<uint8_t*> full_out_tmp_;
+    uint8_t* head_peer_ = nullptr;
+    int64_t head_v0_ = 0, head_v1_ = 0;
+    uint16_t* embd_dev_peer_ = nullptr;
+    const float* embed_norm_peer_ = nullptr;
+    const float* output_norm_peer_ = nullptr;
+    const float* output_query_peer_ = nullptr;
+    float* msg_queries_peer_ = nullptr;
+#endif
     uint8_t* head_ = nullptr;
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;           ///< its device address
@@ -143,6 +170,6 @@ private:
 std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::string& err);
 
 /// The device bytes a session takes for `context` positions (fp8: one byte a cached value).
-uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8);
+uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads = 8);
 
 }  // namespace basalt::models::inkling2

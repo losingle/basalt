@@ -77,6 +77,7 @@ struct AttnPrep {
     float* q = nullptr;                ///< out: the clipped (and scaled) queries [rows][kHeads][kHeadDim]
     float* r = nullptr;                ///< out: the relative states [rows][kHeads][kRel]
     float* sink = nullptr;             ///< out: [rows][kHeads]
+    int kv_heads = kKvHeads;           ///< active KV heads (kKvHeads on 1 GPU, kKvHeads/2 on TP2 shard)
 };
 /// Convolves the window's keys and values (positions before the window read from the rings, below position 0 zero),
 /// clips the keys, norms the values, writes both to the cache, and prepares q, r and the sinks. Then the rings take the
@@ -99,16 +100,19 @@ struct AttnArgs {
     const float* gate = nullptr;       ///< set: the output is gated by sigmoid(gate[r * gate_ld + h * kHeadDim + d])
     int64_t gate_ld = 0;
     void* q8 = nullptr;                ///< set: the (gated) output also as q8_1 blocks, [rows][kHeads * kHeadDim / 32]
+    int kv_heads = kKvHeads;           ///< active KV heads (kKvHeads on 1 GPU, kKvHeads/2 on TP2 shard)
 };
 /// Bytes of scratch attention_decode needs for `rows` rows over at most `max_keys` keys.
-size_t attention_decode_scratch(int rows, int64_t max_keys);
+size_t attention_decode_scratch(int rows, int64_t max_keys, int kv_heads = kKvHeads);
+/// Pre-initializes per-device dynamic shared memory attributes for attention_decode (safe before HIP graph capture).
+void attention_decode_init_device();
 /// out[r][h] = sum_j softmax_j(scale q.k_j + bias(pos_r - pos_j)) v_j over the keys at positions <= pos_r (and within the
 /// window), with exp(sink[r][h]) beside them in the softmax's denominator. `max_keys` bounds the keys any row reads (it
 /// sizes the launch only: a row's keys split in slices fixed by its own key count). `out` may be null when q8 is set.
 void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scratch, float* out, void* stream);
 
-/// out[r] = attn[r] * sigmoid(yq[r][kOffGate..]), the attention output gated by its own row's gate projection.
-void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream);
+/// out[r] = attn[r] * sigmoid(yq[r][off_gate..]), the attention output gated by its own row's gate projection.
+void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int kv_heads = kKvHeads);
 
 // ---- the sublayers' output convolutions --------------------------------------------------------------------------------
 
@@ -138,6 +142,8 @@ void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64
 void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs, uint64_t bytes, uint32_t* sink, void* stream);
 /// y[r] = sum_slot w[r][slot] * out[r * k + slot] in slot order (fp32).
 void moe_combine(const float* out, const float* w, int rows, int k, float* y, void* stream);
+/// EP2 partial combine: sums only slots where (ids[r * k + slot] & 1) == rank.
+void moe_combine_ep2(const float* out, const float* w, const int32_t* ids, int rows, int k, int rank, float* y, void* stream);
 
 // ---- a decode window's fused glue (kernels/glue.cu): at most kDecodeRows rows --------------------------------------------
 //
@@ -240,6 +246,9 @@ struct MoeFinish {
     float* tap = nullptr;              ///< set: the output rows also here (the drafter's copy of the next visit's input)
 };
 void moe_finish(const MoeFinish& a, int rows, void* stream);
+/// Decode post-conv + residual after an external EP2 AllReduce has already produced `moe_full` [rows][kWidth].
+void moe_post_conv_decode(const float* moe_full, const int32_t* pos, const float* taps, float* ring, const float* resid,
+                          int rows, float* out, float* tap, void* stream);
 
 // ---- head --------------------------------------------------------------------------------------------------------------
 

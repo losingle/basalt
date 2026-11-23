@@ -14,6 +14,7 @@
 namespace basalt::models::inkling2 {
 
 class DsparkHook;
+struct Tp2Comm;
 
 /// The most rows one prompt chunk runs (the drafter's tap holds as many).
 constexpr int kPromptChunk = 4096;
@@ -32,7 +33,8 @@ public:
 /// decode window at a time). With the drafter on, a chunk fills its tap (up to kPromptChunk rows) and commits its rows'
 /// context, as a decode window does.
 std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, const std::vector<VisitCache>& caches, DsparkHook& dspark,
-                                          void* stream, std::string& err);
+                                          void* stream, std::string& err, Tp2Comm* comm = nullptr,
+                                          void* peer_stream = nullptr, const std::vector<VisitCache>* peer_caches = nullptr);
 
 /// The device bytes the prompt path adds to a session.
 uint64_t prompt_bytes(const Geometry& g);

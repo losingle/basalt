@@ -170,6 +170,10 @@ __device__ __forceinline__ void store_kv(void* cache, bool fp8, size_t idx, floa
 // relative states.
 __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kvh = a.kv_heads, nh = kvh * 3;
+    const int off_taps = kvh * kHeadDim;
+    const int off_r = nh * kHeadDim;
+    const int off_sink = off_r + nh * kRel + nh * kHeadDim;
     const float* yq = a.yq + (size_t) r * a.ldq;
     const int p = a.pos[r];
     const float inv_k = a.full ? (1.f / 3.f) : rsqrtf((float) kConv + 1.f);
@@ -189,10 +193,10 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
             float acc = 0.f, x0 = 0.f;
 #pragma unroll
             for (int j = 0; j < kConv; ++j) {
-                const float x = conv_in(yall, (int) ld, 0, ring, kKvHeads * kHeadDim, a.pos, r, j, c);
+                const float x = conv_in(yall, (int) ld, 0, ring, kvh * kHeadDim, a.pos, r, j, c);
                 if (j == 0) x0 = x;
                 float t = taps[c * kConv + (kConv - 1 - j)];
-                if (a.full) t += y[kOffTaps + w * kConv + j];
+                if (a.full) t += y[off_taps + w * kConv + j];
                 acc = fmaf(t, x, acc);
             }
             val[u] = (acc + x0) * inv_k;
@@ -204,7 +208,7 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         void* cache = which ? a.v_cache : a.k_cache;
 #pragma unroll
         for (int u = 0; u < 4; ++u)
-            store_kv(cache, a.fp8, ((size_t) cell * kKvHeads + w) * kHeadDim + lane * 4 + u, val[u] * f);
+            store_kv(cache, a.fp8, ((size_t) cell * kvh + w) * kHeadDim + lane * 4 + u, val[u] * f);
     }
     // queries: warp w takes heads 3w .. 3w + 2
     for (int h = w * 3; h < w * 3 + 3; ++h) {
@@ -218,13 +222,13 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         ss = warp_sum(ss);
         const float f = fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) * tau;
 #pragma unroll
-        for (int u = 0; u < 4; ++u) a.q[((size_t) r * kHeads + h) * kHeadDim + lane * 4 + u] = q[u] * f;
+        for (int u = 0; u < 4; ++u) a.q[((size_t) r * nh + h) * kHeadDim + lane * 4 + u] = q[u] * f;
         // the relative state: 16 values, lanes 0..15
-        const float rv = lane < kRel ? yq[kOffR + h * kRel + lane] * a.r_scale[h * kRel + lane] : 0.f;
+        const float rv = lane < kRel ? yq[off_r + h * kRel + lane] * a.r_scale[h * kRel + lane] : 0.f;
         const float rs = warp_sum(rv * rv);
         const float fr = fminf(a.rel_clip / (sqrtf(rs) + 1e-6f), 1.f) * tau;
-        if (lane < kRel) a.r[((size_t) r * kHeads + h) * kRel + lane] = rv * fr;
-        if (lane == 0) a.sink[(size_t) r * kHeads + h] = yq[kOffSink + h];
+        if (lane < kRel) a.r[((size_t) r * nh + h) * kRel + lane] = rv * fr;
+        if (lane == 0) a.sink[(size_t) r * nh + h] = yq[off_sink + h];
     }
 }
 
@@ -244,11 +248,12 @@ void ring_store(const float* x, int ld, int off, int width, const int32_t* pos, 
     ring_store_kernel<<<dim3((unsigned) ((width + 255) / 256), (unsigned) n), 256, 0, s>>>(x, ld, off, width, pos, rows, ring);
 }
 
-__global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ yq, int n, float* __restrict__ out) {
+__global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ yq, int n, int out_dim, int proj_q,
+                                 int off_gate, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int r = i / (kHeads * kHeadDim), c = i - r * kHeads * kHeadDim;
-    out[i] = attn[i] * sigmoidf_(yq[(size_t) r * kProjQ + kOffGate + c]);
+    const int r = i / out_dim, c = i - r * out_dim;
+    out[i] = attn[i] * sigmoidf_(yq[(size_t) r * proj_q + off_gate + c]);
 }
 
 __global__ void post_conv_kernel(const float* __restrict__ x, const int32_t* __restrict__ pos, const float* __restrict__ taps,
@@ -421,6 +426,18 @@ __global__ void moe_combine_kernel(const float* __restrict__ out, const float* _
     y[(size_t) r * kWidth + c] = acc;
 }
 
+__global__ void moe_combine_ep2_kernel(const float* __restrict__ out, const float* __restrict__ w,
+                                       const int32_t* __restrict__ ids, int k, int rank, float* __restrict__ y) {
+    const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= kWidth) return;
+    float acc = 0.f;
+    for (int s = 0; s < k; ++s) {
+        if ((ids[r * k + s] & 1) == rank)
+            acc = fmaf(w[r * k + s], out[((size_t) r * k + s) * kWidth + c], acc);
+    }
+    y[(size_t) r * kWidth + c] = acc;
+}
+
 __global__ void softcap_kernel(float* __restrict__ x, int n, int64_t ld, float cap) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -464,17 +481,21 @@ void ctrl_blend(const float* dest, const float* msg, const float* gf, int rows, 
 void attn_prepare(const AttnPrep& a, int rows, void* stream) {
     if (rows <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
-    attn_prepare_kernel<<<rows, kThreads, 0, s>>>(a);
+    attn_prepare_kernel<<<rows, a.kv_heads * 32, 0, s>>>(a);
     check("attn_prepare");
-    ring_store(a.yk, (int) a.ldk, 0, kKvHeads * kHeadDim, a.pos, rows, a.k_ring, s);
-    ring_store(a.yv, (int) a.ldv, 0, kKvHeads * kHeadDim, a.pos, rows, a.v_ring, s);
+    ring_store(a.yk, (int) a.ldk, 0, a.kv_heads * kHeadDim, a.pos, rows, a.k_ring, s);
+    ring_store(a.yv, (int) a.ldv, 0, a.kv_heads * kHeadDim, a.pos, rows, a.v_ring, s);
     check("attn_prepare/rings");
 }
 
-void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream) {
-    const int n = rows * kHeads * kHeadDim;
+void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int kv_heads) {
+    const int nh = kv_heads * 3;
+    const int out_dim = nh * kHeadDim;
+    const int proj_q = nh * (kHeadDim * 2 + kRel + 1);
+    const int off_gate = nh * (kHeadDim + kRel);
+    const int n = rows * out_dim;
     if (n <= 0) return;
-    attn_gate_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(attn, yq, n, out);
+    attn_gate_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(attn, yq, n, out_dim, proj_q, off_gate, out);
     check("attn_gate");
 }
 
@@ -518,6 +539,12 @@ void moe_combine(const float* out, const float* w, int rows, int k, float* y, vo
     if (rows <= 0) return;
     moe_combine_kernel<<<dim3((kWidth + 255) / 256, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(out, w, k, y);
     check("moe_combine");
+}
+
+void moe_combine_ep2(const float* out, const float* w, const int32_t* ids, int rows, int k, int rank, float* y, void* stream) {
+    if (rows <= 0) return;
+    moe_combine_ep2_kernel<<<dim3((kWidth + 255) / 256, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(out, w, ids, k, rank, y);
+    check("moe_combine_ep2");
 }
 
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {

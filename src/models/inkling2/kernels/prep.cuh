@@ -70,6 +70,7 @@ __device__ __forceinline__ void kv_row(const AttnPrep& a, int r, int pr, int g, 
     const int64_t ld = w ? a.ldv : a.ldk;
     const float* y = yall + (size_t) r * ld;
     const float* ring = w ? a.v_ring : a.k_ring;
+    const int ring_w = a.kv_heads * kHeadDim;
     const float inv_k = a.full ? (1.f / 3.f) : rsqrtf((float) kConv + 1.f);
     float ss = 0.f;
 #pragma unroll
@@ -79,10 +80,10 @@ __device__ __forceinline__ void kv_row(const AttnPrep& a, int r, int pr, int g, 
         raw[u] = 0.f;
 #pragma unroll
         for (int j = 0; j < kConv; ++j) {
-            const float x = conv_in_at(yall, ld, ring, kKvHeads * kHeadDim, pr, r, j, c);
+            const float x = conv_in_at(yall, ld, ring, ring_w, pr, r, j, c);
             if (j == 0) raw[u] = x;
             float t = wt[u][j];
-            if (a.full) t += y[kOffTaps + g * kConv + j];
+            if (a.full) t += y[ring_w + g * kConv + j];
             acc = fmaf(t, x, acc);
         }
         val[u] = (acc + raw[u]) * inv_k;
@@ -100,6 +101,7 @@ __device__ __forceinline__ void kv_rows(const AttnPrep& a, int r0, int n, int pr
     const float* yall = w ? a.yv : a.yk;
     const int64_t ld = w ? a.ldv : a.ldk;
     const float* ring = w ? a.v_ring : a.k_ring;
+    const int ring_w = a.kv_heads * kHeadDim;
     const float inv_k = a.full ? (1.f / 3.f) : rsqrtf((float) kConv + 1.f);
     // x[i]: the convolution input at position pr0 + N - 1 - i (row r0 + N - 1 - i of the window, else the ring), zero for
     // the rows past n. Row r0 + k takes x[N - 1 - k + j] as kv_row's tap j.
@@ -110,14 +112,14 @@ __device__ __forceinline__ void kv_rows(const AttnPrep& a, int r0, int n, int pr
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int c = g * kHeadDim + lane * 4 + u;
-            x[i][u] = N - 1 - i >= n ? 0.f : rq >= 0 ? yall[(size_t) rq * ld + c] : conv_ring(ring, kKvHeads * kHeadDim, pr0 + N - 1 - i, c);
+            x[i][u] = N - 1 - i >= n ? 0.f : rq >= 0 ? yall[(size_t) rq * ld + c] : conv_ring(ring, ring_w, pr0 + N - 1 - i, c);
         }
     }
 #pragma unroll
     for (int k = 0; k < N; ++k)
 #pragma unroll
         for (int j = 0; j < kConv; ++j)
-            tp[k][j] = a.full && k < n ? yall[(size_t) (r0 + k) * ld + kOffTaps + g * kConv + j] : 0.f;
+            tp[k][j] = a.full && k < n ? yall[(size_t) (r0 + k) * ld + ring_w + g * kConv + j] : 0.f;
 #pragma unroll
     for (int k = 0; k < N; ++k) {
         if (k >= n) break;
@@ -157,6 +159,9 @@ __device__ __forceinline__ void q_heads(const AttnPrep& a, int r, int p, int g, 
     const float* yq = a.yq + (size_t) r * a.ldq;
     const float tau = a.full ? tau_of(p, a.log_floor, a.log_alpha) : 1.f;
     // warp 2: heads 3g and 3g + 1; warp 3: head 3g + 2, then the three relative states and sinks
+    const int total_q = a.kv_heads * 3;
+    const int off_r = total_q * kHeadDim;
+    const int off_sink = off_r + total_q * kRel + total_q * kHeadDim;
     const int h0 = g * 3 + (w == 2 ? 0 : 2), nh = w == 2 ? 2 : 1;
     float y[2][4], yr[3], ys[3];
 #pragma unroll
@@ -166,8 +171,8 @@ __device__ __forceinline__ void q_heads(const AttnPrep& a, int r, int p, int g, 
     if (w == 3)
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-            yr[k] = lane < kRel ? yq[kOffR + (g * 3 + k) * kRel + lane] : 0.f;
-            ys[k] = yq[kOffSink + g * 3 + k];
+            yr[k] = lane < kRel ? yq[off_r + (g * 3 + k) * kRel + lane] : 0.f;
+            ys[k] = yq[off_sink + g * 3 + k];
         }
 #pragma unroll
     for (int k = 0; k < 2; ++k) {

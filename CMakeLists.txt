@@ -293,10 +293,12 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/attn_prompt.cu
   src/models/inkling2/kernels/prompt_ops.cu)
 if(BASALT_BACKEND STREQUAL "HIP")
+  target_sources(inkling2_kernels PRIVATE src/models/inkling2/kernels/tp2_comm.cu)
   set_source_files_properties(
     src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
     src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu
     src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu
+    src/models/inkling2/kernels/tp2_comm.cu
     PROPERTIES LANGUAGE HIP)
 endif()
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

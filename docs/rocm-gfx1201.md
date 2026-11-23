@@ -71,11 +71,19 @@ cmake --build build-hip -j16
 - **0-spill `window_gemm_nvfp4` on HIP (`src/kernels/cuda/window_gemm.cuh`)**:
   - Added direct `e4m3_to_fp16_hip` and `e2m1x8_bf16x2_scaled_from_e4m3_hip` (`0/65536` mismatches vs `narrow_bf16.cuh`), disabled `kAhead`, and moved per-`b` activation loads inside the `b`-loop; all 6 `window_gemm_nvfp4` instantiations compile with `0` spill (`vgpr=96–226`, down from `233–256` with `133–321` spills).
 
+### Phase 5A (Dual-R9700 `2× R9700` TP2+EP2 Parallelism over PCIe P2P)
+- **Coherent P2P communicator (`include/basalt/models/inkling2/tp2_comm.hpp`, `src/models/inkling2/kernels/tp2_comm.cu`, `CMakeLists.txt`)**:
+  - Uses `hipDeviceMallocUncached` (`hipExtMallocWithFlags`) 4-slot P2P receive buffers and `hipHostMallocCoherent | hipHostMallocMapped` cacheline-separated barrier flags so direct execution and `hipGraph` capture/replay avoid R9700 L2 P2P read staleness (`0` errors across 10k direct and 9,600 captured graph AllReduces; graph AllReduce latency `6.036 us` at 9 KiB, `8.164 us` at 36 KiB, `10.970 us` at 72 KiB).
+  - Symmetric 2-slot ping-pong prefill AllReduce (`ev_copy[2][2]` + `ev_done[2][2]`) with FP32 default (`1494.2 us` at `3952x2304`) and opt-in FP16 (`BASALT_TP2_PREFILL_FP16=1`, `860.8 us`), plus `tp2_alloc_uncached` for GPU 0 `logits_` and softcapped rank-0 scatter / rank-1 P2P head push + signal. All 8 `tp2_comm.cu.o` kernels compile with `0` spills (`vgpr=2–13`, wave32).
+- **Parameterized kernels & dual-GPU sharding (`src/models/inkling2/{model.hpp,model.cpp,prompt.hpp,prompt.cpp,session.cpp}`, `src/models/inkling2/kernels/{prep.cuh,glue.cu,attn.cu,attn_prompt.cu,ops.cu,prompt_ops.cu}`)**:
+  - Added `--gpu 0,1` sharding across both R9700 cards: `kv_heads = 4/card` (`12` query heads, `proj` halved to `4332` rows, `attn_output` halved to `1536` cols), EP2 even/odd expert split (`64` experts/card, `moe_sort_ep2`, `moe_combine_ep2`, `moe_post_conv_decode`), vocab-split `lm_head` (`100000 + 100058`), lockstep direct `direct_` execution, and dual `hipGraph` capture/replay with `save_cells`/`restore_cells` 4+4 KV-head merge/split and `running_state` peer regions.
+  - Preserves all single-GPU `--gpu 0` and NVIDIA CUDA codepaths unchanged under `#if defined(BASALT_HIP)`.
+
 ## 3. Verification Summary
 
 ### Unit & Parity Tests
 - **CPU `ctest` (`ctest -L cpu -j8`)**: `84/84` Passed (`0` failures).
-- **GPU `ctest` (`HIP_VISIBLE_DEVICES=0 ctest -L gpu -j1 --output-on-failure`)**: `40/41` Passed, `1` Skipped (`#30 window_gemm_two_gpu`, expected single-GPU skip), `0` Failures (`214.19 sec` in Phase 4B).
+- **GPU `ctest` (`HIP_VISIBLE_DEVICES=0,1 ctest -L gpu -j1 --output-on-failure`)**: `41/41` Passed (`0` failures), including `#30 window_gemm_two_gpu` (`CUDA0 32 SMs, CUDA1 32 SMs`, `0 of 160 windows differ from CUDA0`, `all passed`).
 - **Key Phase 4A–4B parity targets (`HIP_VISIBLE_DEVICES=0`)**:
   - `inkling2_prompt_parity`: `0` failures (`experts FP4 HIP` max rel `3.898e-04`, rms `3.658e-04`, `rows 0..99` bitwise; `Q8_0` dense `6552x2304` / `1056x2304` / `2304x3072` & `experts Q8_0 HIP` max rel `2.967e-04..5.204e-04`, `rows 0..99` bitwise).
   - `window_gemm_parity`: `all passed`.
@@ -97,20 +105,23 @@ cmake --build build-hip -j16
 - 43-token prompt prefill + 64-token greedy decode (`--max-context 8192`):
   - `--spec 1`: `228.7 ms` prefill, `1481.6 ms` decode.
   - `--spec 8` (DSpark): `232.3 ms` prefill, `1012.5 ms` decode (`63.2 tok/s`, `drafts accepted 31 of 68`), **64/64 generated token IDs bitwise identical to `--spec 1`**.
+- **Dual R9700 TP2+EP2 (`--gpu 0,1`)**: loaded `dense 0.78 GiB, experts 14.71 GiB` (`kv_heads=4/card, experts=64/card, head_vocab=100000+100058`).
+  - Greedy parity (`--max-new 64 --greedy`): 40-token & 300-token prompts matched `64/64` exact vs `--gpu 0 --spec 1` (both FP32 and `BASALT_TP2_PREFILL_FP16=1`) and `64/64` between `--gpu 0,1 --spec 8` and `--spec 1` (`0 picks differ from the oracle`).
+  - `data/bench/inkling2/struct.ids` 256-token greedy parity: `194`-token exact prefix (`195/256` total) vs `--gpu 0 --spec 1`, `256/256` between `--gpu 0,1 --spec 8` (`1254 ms`, `drafts accepted 186 of 483`, `0 picks differ`) and `--spec 1` (`2360 ms`, vs `2809 ms` on `--gpu 0`).
 
-## 4. `basalt-bench` Throughput (Single R9700 vs `docs/models/inkling2.md` Reference)
+## 4. `basalt-bench` Throughput (Single & Dual R9700 vs `docs/models/inkling2.md` Reference)
 
-Command (`HIP_VISIBLE_DEVICES=0`, `/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`):
+Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, uncontended idle GPUs):
 `bin/basalt-bench --model Inkling-2-Mini-NVFP4-q8.basalt -t conv,struct,prose -p 16384 --seed 42`
-(and `-t conv --seed 42 --spec 1` for plain decode).
+(and `-t conv --seed 42 --spec 1` for plain decode; `--gpu 0,1` for Phase 5A).
 
-| Test | Phase 2C Baseline | Phase 3A+3B Measured | Phase 4A Measured | Phase 4B Measured | Speedup (4B vs 2C / 4A) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
+| Test | Phase 2C (1× R9700) | Phase 4A (1× R9700) | Phase 4B (1× R9700) | Phase 5A (2× R9700 TP2+EP2) | Speedup (5A vs 4B) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp16384` | `550 tok/s` | `1889 tok/s` (`15810` tok, `1884` wall) | `4555 tok/s` (`15810` tok, `4535` wall) | **5057 tok/s** (`15810` tok, `5032` wall) | **9.19x / 1.11x** | 12,310 tok/s (16K) | 3,093 (`pp512`) |
-| `tg conv` (`--spec 8` DSpark) | `70.3 tok/s` (`54.9%` / `2.22`) | `108.2 tok/s` (`58.9%` / `2.07`) | `118.3 tok/s` (`49.6%` / `2.21`) | **133.3 tok/s** (`55.5%` / `2.53`) | **1.90x / 1.13x** | 347 tok/s | 94.5 tok/s |
-| `tg conv` (`--spec 1` plain) | `38.7 tok/s` | `80.0 tok/s` (`1200` tok) | `90.0 tok/s` (`1200` tok) | **89.6 tok/s** (`1200` tok) | **2.32x / 1.00x** | - | - |
-| `tg struct` (`--spec 8` DSpark) | `126.1 tok/s` (`93.8%` / `5.36`) | `191.8 tok/s` (`96.1%` / `5.75`) | `242.8 tok/s` (`93.0%` / `5.28`) | **256.2 tok/s** (`95.4%` / `5.81`) | **2.03x / 1.06x** | 628 tok/s | 92.5 tok/s |
-| `tg prose` (`--spec 8` DSpark) | `57.6 tok/s` (`38.1%` / `1.92`) | `88.2 tok/s` (`47.4%` / `1.23`) | `97.8 tok/s` (`36.3%` / `1.74`) | **100.2 tok/s** (`41.4%` / `1.51`) | **1.74x / 1.02x** | 296 tok/s | 94.5 tok/s |
+| `pp16384` (FP32 / FP16 AR) | `550 tok/s` | `4555 tok/s` | `5057 tok/s` | **6330 / 6943 tok/s** (`6286 / 6869` wall) | **1.25x / 1.37x** | 12,310 tok/s (16K) | 3,093 (`pp512`) |
+| `tg conv` (`--spec 8` DSpark) | `70.3 tok/s` | `118.3 tok/s` | `133.3 tok/s` (`55.5%` / `2.53`) | **159.8 tok/s** (`46.9%` / `2.66`) | **1.20x** | 347 tok/s | 94.5 tok/s |
+| `tg conv` (`--spec 1` plain) | `38.7 tok/s` | `90.0 tok/s` | `89.6 tok/s` (`1200` tok) | **108.4 tok/s** (`9.21 ms`/step) | **1.21x** | - | - |
+| `tg struct` (`--spec 8` DSpark) | `126.1 tok/s` | `242.8 tok/s` | `256.2 tok/s` (`95.4%` / `5.81`) | **326.7 tok/s** (`90.4%` / `5.20`) | **1.27x** | 628 tok/s | 92.5 tok/s |
+| `tg prose` (`--spec 8` DSpark) | `57.6 tok/s` | `97.8 tok/s` | `100.2 tok/s` (`41.4%` / `1.51`) | **127.5 tok/s** (`33.5%` / `1.98`) | **1.27x** | 296 tok/s | 94.5 tok/s |
 
 ## 5. Known HIP Limitations & Phase 5 Optimization Roadmap
 
@@ -131,5 +142,7 @@ Command (`HIP_VISIBLE_DEVICES=0`, `/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.b
 ### Optimization Roadmap Toward Surpassing RTX 5090
 1. **Phase 4B — Single-R9700 FP16 WMMA `Q8_0` Dense/MoE, Batched DSpark Commit & 0-Spill `window_gemm_nvfp4` (Complete)**:
    - Ported `Q8_0` dense prefill (`proj`/`out`) & `Q8_0` MoE to native `gfx1201` Magic-FP16 WMMA (`0` spill), batched `DsparkHook::commit`, and eliminated scratch spills across all 6 `window_gemm_nvfp4` instantiations.
-2. **Phase 5 — Dual-R9700 (`2× R9700`) TP/EP Parallelism (Next)**:
-   - Shard `inkling2` decode & prefill across both R9700 cards (`2× 640 GB/s = 1.28 TB/s` aggregate bandwidth, `2× 375 TOP/s iu8 / 184 TFLOP/s f16` aggregate compute) over verified P2P (`~5.6–10.3 us` bidirectional small-message latency) to challenge/surpass RTX 5090 throughput.
+2. **Phase 5A — Dual-R9700 (`2× R9700`) TP2+EP2 Parallelism (Complete)**:
+   - Implemented coherent uncached P2P decode AllReduce (`6.0–11.0 us`), ping-pong prefill AllReduce (FP32 & `BASALT_TP2_PREFILL_FP16=1`), KV/proj/out/head TP2 and expert EP2 sharding (`+25–37%` prefill, `+20–27%` decode).
+3. **Phase 5B — TP2+EP2 Kernel, Overlap & Microarchitecture Optimization (Next)**:
+   - Profile per-stage decode & prefill bottlenecks and decode kernel ELF spills/occupancy to close the gap from 1.25–1.37x toward full dual-R9700 bandwidth/compute scaling (`2× 640 GB/s = 1.28 TB/s`, `2× 375 TOP/s iu8 / 184 TFLOP/s f16`).

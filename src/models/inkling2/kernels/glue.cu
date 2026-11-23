@@ -480,20 +480,23 @@ __global__ void __launch_bounds__(128) prepare_kernel(AttnPrep a) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int p = a.pos[r];
+    const int kvh = a.kv_heads;
+    const int ring_w = kvh * kHeadDim;
+    const int nh = kvh * 3;
     if (w < 2) {
         float val[4], raw[4], f;
         prep::kv_row(a, r, p, g, w, lane, wt, val, raw, f);
         void* cache = w ? a.v_cache : a.k_cache;
-        const size_t cell = ((size_t) (p % a.cap) * kKvHeads + g) * kHeadDim + lane * 4;
+        const size_t cell = ((size_t) (p % a.cap) * kvh + g) * kHeadDim + lane * 4;
 #pragma unroll
         for (int u = 0; u < 4; ++u) prep::store_kv(cache, a.fp8, cell + u, val[u] * f);
         float* ring = w ? a.v_ring : a.k_ring;
-        *reinterpret_cast<float4*>(ring + (size_t) (p % kConvRing) * (kKvHeads * kHeadDim) + g * kHeadDim + lane * 4) =
+        *reinterpret_cast<float4*>(ring + (size_t) (p % kConvRing) * ring_w + g * kHeadDim + lane * 4) =
             make_float4(raw[0], raw[1], raw[2], raw[3]);
         return;
     }
-    prep::q_heads(a, r, p, g, w, lane, wt, a.q + ((size_t) r * kHeads + g * 3) * kHeadDim, a.r + ((size_t) r * kHeads + g * 3) * kRel,
-                  a.sink + (size_t) r * kHeads + g * 3);
+    prep::q_heads(a, r, p, g, w, lane, wt, a.q + ((size_t) r * nh + g * 3) * kHeadDim, a.r + ((size_t) r * nh + g * 3) * kRel,
+                  a.sink + (size_t) r * nh + g * 3);
 }
 
 // ---- after the attention -----------------------------------------------------------------------------------------------
@@ -609,6 +612,40 @@ __global__ void __launch_bounds__(256) moe_finish_kernel(MoeFinish a) {
     }
 }
 
+__global__ void __launch_bounds__(256) moe_post_conv_decode_kernel(
+        const float* __restrict__ moe_full, const int32_t* __restrict__ pos, const float* __restrict__ taps,
+        float* __restrict__ ring, const float* __restrict__ resid, int rows, float* __restrict__ out,
+        float* __restrict__ tap) {
+    const int r = blockIdx.x;
+    const int c = blockIdx.y * 256 + threadIdx.x;
+    if (c >= kWidth) return;
+    float conv_taps[kConv];
+#pragma unroll
+    for (int j = 0; j < kConv; ++j) conv_taps[j] = taps[c * kConv + (kConv - 1 - j)];
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    {
+        float acc = 0.f, x0 = 0.f;
+#pragma unroll
+        for (int j = 0; j < kConv; ++j) {
+            float x;
+            if (r - j >= 0) {
+                x = moe_full[(size_t) (r - j) * kWidth + c];
+            } else {
+                const int p = pos[r] - j;
+                x = p < 0 ? 0.f : ring[(size_t) (p % kConvRing) * kWidth + c];
+            }
+            if (j == 0) x0 = x;
+            acc = fmaf(conv_taps[j], x, acc);
+        }
+        const size_t i = (size_t) r * kWidth + c;
+        const float y = __fmul_rn(acc + x0, rsqrtf((float) kConv + 1.f)) + resid[i];
+        out[i] = y;
+        if (tap) tap[i] = y;
+        ring[(size_t) (pos[r] % kConvRing) * kWidth + c] = x0;
+    }
+}
+
 void check_rows(int rows, const char* what) {
     if (rows > kDecodeRows) throw std::runtime_error(std::string("inkling2 ") + what + ": more rows than a decode window");
 }
@@ -649,7 +686,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
 void decode_prepare(const AttnPrep& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "decode_prepare");
-    bk::launch_pdl(prepare_kernel, dim3((unsigned) rows, kKvHeads), dim3(128), 0, (cudaStream_t) stream, a);
+    bk::launch_pdl(prepare_kernel, dim3((unsigned) rows, (unsigned) a.kv_heads), dim3(128), 0, (cudaStream_t) stream, a);
     check("decode_prepare");
 }
 
@@ -666,6 +703,15 @@ void moe_finish(const MoeFinish& a, int rows, void* stream) {
     check_rows(rows, "moe_finish");
     bk::launch_pdl(moe_finish_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream, a);
     check("moe_finish");
+}
+
+void moe_post_conv_decode(const float* moe_full, const int32_t* pos, const float* taps, float* ring, const float* resid,
+                          int rows, float* out, float* tap, void* stream) {
+    if (rows <= 0) return;
+    check_rows(rows, "moe_post_conv_decode");
+    bk::launch_pdl(moe_post_conv_decode_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
+                   moe_full, pos, taps, ring, resid, rows, out, tap);
+    check("moe_post_conv_decode");
 }
 
 }  // namespace basalt::models::inkling2

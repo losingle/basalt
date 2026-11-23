@@ -89,6 +89,77 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
     }
 }
 
+__global__ void __launch_bounds__(256) sort_count_ep2_kernel(const int32_t* __restrict__ ids, int pairs, int n_local, int rank,
+                                                             int32_t* __restrict__ counts) {
+    __shared__ int32_t hist[kMaxExpert];
+    for (int e = threadIdx.x; e < n_local; e += blockDim.x) hist[e] = 0;
+    __syncthreads();
+    const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+        const int ge = ids[i];
+        if ((ge & 1) == rank) atomicAdd(&hist[ge >> 1], 1);
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_local; e += blockDim.x) counts[(size_t) blockIdx.x * n_local + e] = hist[e];
+}
+
+__global__ void __launch_bounds__(kMaxExpert) sort_scan_ep2_kernel(int32_t* __restrict__ counts, int n_blocks, int n_local,
+                                                                   int32_t* __restrict__ bounds) {
+    __shared__ int32_t total[kMaxExpert];
+    __shared__ int32_t tot_local;
+    const int e = threadIdx.x;
+    int run = 0;
+    if (e < n_local)
+        for (int b = 0; b < n_blocks; ++b) {
+            const int c = counts[(size_t) b * n_local + e];
+            counts[(size_t) b * n_local + e] = run;
+            run += c;
+        }
+    total[e] = e < n_local ? run : 0;
+    __syncthreads();
+    if (e == 0) {
+        int at = 0;
+        for (int x = 0; x < n_local; ++x) {
+            const int t = total[x];
+            total[x] = at;
+            at += t;
+        }
+        tot_local = at;
+    }
+    __syncthreads();
+    if (e < n_local) {
+        bounds[e] = total[e];
+        for (int b = 0; b < n_blocks; ++b) counts[(size_t) b * n_local + e] += total[e];
+    }
+    if (e == 0) bounds[n_local] = tot_local;
+}
+
+__global__ void __launch_bounds__(32) sort_scatter_ep2_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_local, int rank,
+                                                              const int32_t* __restrict__ counts, int32_t* __restrict__ tok,
+                                                              int32_t* __restrict__ dst, int32_t* __restrict__ exp) {
+    __shared__ int32_t next[kMaxExpert];
+    const int lane = threadIdx.x;
+    for (int e = lane; e < n_local; e += 32) next[e] = counts[(size_t) blockIdx.x * n_local + e];
+    __syncwarp();
+    const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
+    for (int i0 = lo; i0 < hi; i0 += 32) {
+        const int i = i0 + lane;
+        const int ge = i < hi ? ids[i] : -1;
+        const int e = (ge >= 0 && (ge & 1) == rank) ? (ge >> 1) : -1;
+        const unsigned same = __match_any_sync(0xffffffffu, e);
+        const int rank_in_warp = __popc(same & ((1u << lane) - 1u));
+        if (e >= 0) {
+            const int at = next[e] + rank_in_warp;
+            tok[at] = i / k;
+            dst[at] = i;
+            exp[at] = e;
+        }
+        __syncwarp();
+        if (e >= 0 && rank_in_warp == 0) next[e] += __popc(same);
+        __syncwarp();
+    }
+}
+
 // One 16-byte piece of one position's cell (its key or value rows of every head): x = position, y = (value).
 __global__ void stage_to_ring_kernel(const uint4* __restrict__ k_stage, const uint4* __restrict__ v_stage, int64_t stage_cap,
                                      uint4* __restrict__ k_ring, uint4* __restrict__ v_ring, int64_t ring_cap, int64_t first,
@@ -134,6 +205,24 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
     check("moe_sort/scatter");
 }
 
+void moe_sort_ep2(const int32_t* ids, int rows, int k, int n_expert_total, int rank, void* scratch, int32_t* bounds,
+                  int32_t* tok, int32_t* dst, int32_t* exp, void* stream) {
+    const int pairs = rows * k;
+    if (pairs <= 0) return;
+    if ((n_expert_total & 1) != 0) throw std::runtime_error("inkling2 moe_sort_ep2: odd n_expert");
+    const int n_local = n_expert_total / 2;
+    if (n_local > kMaxExpert) throw std::runtime_error("inkling2 moe_sort_ep2: more than 512 local experts");
+    cudaStream_t s = (cudaStream_t) stream;
+    int32_t* counts = static_cast<int32_t*>(scratch);
+    const int nb = sort_blocks(pairs);
+    sort_count_ep2_kernel<<<nb, 256, 0, s>>>(ids, pairs, n_local, rank, counts);
+    check("moe_sort_ep2/count");
+    sort_scan_ep2_kernel<<<1, kMaxExpert, 0, s>>>(counts, nb, n_local, bounds);
+    check("moe_sort_ep2/scan");
+    sort_scatter_ep2_kernel<<<nb, 32, 0, s>>>(ids, pairs, k, n_local, rank, counts, tok, dst, exp);
+    check("moe_sort_ep2/scatter");
+}
+
 namespace {
 __global__ void remap_ids_kernel(int32_t* __restrict__ ids, int n, const int32_t* __restrict__ map) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -148,11 +237,11 @@ void remap_ids(int32_t* ids, int n, const int32_t* map, void* stream) {
 }
 
 void stage_to_ring(const void* k_stage, const void* v_stage, int64_t stage_cap, void* k_ring, void* v_ring, int64_t ring_cap,
-                   int64_t pos0, int rows, int keep, int elem, void* stream) {
+                   int64_t pos0, int rows, int keep, int elem, void* stream, int kv_heads) {
     const int64_t end = pos0 + rows, first = end - keep > pos0 ? end - keep : pos0;
     const int n = (int) (end - first);
     if (n <= 0) return;
-    const int pieces = kKvHeads * kHeadDim * elem / 16;
+    const int pieces = kv_heads * kHeadDim * elem / 16;
     stage_to_ring_kernel<<<dim3((unsigned) n, 2), 128, 0, (cudaStream_t) stream>>>(
         static_cast<const uint4*>(k_stage), static_cast<const uint4*>(v_stage), stage_cap, static_cast<uint4*>(k_ring),
         static_cast<uint4*>(v_ring), ring_cap, first, pieces);
