@@ -8,18 +8,23 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/conv_cache.hpp"
+#include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/json_scan.hpp"
 #include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/video.hpp"
 
+#include <atomic>
 #include <iterator>
 #include <sstream>
 
 namespace basalt::program::serve {
 
 namespace {
+
+std::atomic<float> g_session_relaxed_drafting{0.0f};
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
 
@@ -46,6 +51,7 @@ public:
           sessions_(std::move(started.sessions)) {}
 
     int init_before_input() override {
+        basalt::platform::ignore_broken_pipe();
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
             basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
             return 1;
@@ -79,20 +85,67 @@ public:
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             }
         }
-        if (o.grammar) {   // the token texts the grammar walks, read from the pack's tokenizer files
+        const auto vocab_r = model_file.range("tokenizer/vocab.json");
+        const auto types_r = model_file.range("tokenizer/token_type.json");
+        if (o.grammar || (vocab_r.bytes > 0 && types_r.bytes > 0)) {
             std::vector<uint8_t> vj, tj;
             std::string gerr;
-            basalt::program::grammar::PackVocab pv;
-            std::vector<int32_t> ends(o.eos_ids.begin(), o.eos_ids.end());
-            if (!basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
-                !basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr) ||
-                !basalt::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
-                                                           std::string_view((const char*) tj.data(), tj.size()),
-                                                           (size_t) n_vocab, ends, pv, gerr)) {
-                basalt::log::error("basalt serve", "--grammar on: %s", gerr.c_str());
-                return 2;
+            const bool read_ok = basalt::core::read_range(vocab_r, vj, gerr) && basalt::core::read_range(types_r, tj, gerr);
+            if (!read_ok) {
+                if (o.grammar) {
+                    basalt::log::error("basalt serve", "--grammar on: %s", gerr.c_str());
+                    return 2;
+                }
+            } else {
+                const std::string_view vsv((const char*) vj.data(), vj.size());
+                const std::string_view tsv((const char*) tj.data(), tj.size());
+                if (o.grammar) {
+                    basalt::program::grammar::PackVocab pv;
+                    std::vector<int32_t> ends(o.eos_ids.begin(), o.eos_ids.end());
+                    if (!basalt::program::grammar::vocab_from_pack(vsv, tsv, (size_t) n_vocab, ends, pv, gerr)) {
+                        basalt::log::error("basalt serve", "--grammar on: %s", gerr.c_str());
+                        return 2;
+                    }
+                    vocab_ = std::move(pv);
+                }
+                if (n_vocab > 0) {
+                    relax_special_.assign((size_t) n_vocab, 0);
+                    basalt::program::json::Scan tsc{tsv};
+                    if (tsc.eat('[') && !tsc.eat(']')) {
+                        size_t id = 0;
+                        do {
+                            int64_t t = 0;
+                            if (!tsc.integer(t)) break;
+                            if (id < (size_t) n_vocab && (t == 3 || t == 4 || t == 5)) relax_special_[id] = 1;
+                            ++id;
+                        } while (tsc.eat(','));
+                    }
+                    const basalt::program::grammar::ToolForm tf = basalt::program::grammar::tool_form();
+                    std::string open_str;
+                    if (tf.fn_mid.rfind("<|", 0) == 0) {
+                        const size_t end = tf.fn_mid.find("|>", 2);
+                        if (end != std::string::npos) open_str = tf.fn_mid.substr(0, end + 2);
+                    }
+                    if (open_str.empty()) open_str = !tf.trigger.empty() ? tf.trigger : tf.call_open;
+                    while (!open_str.empty() && open_str.back() == '\n') open_str.pop_back();
+                    std::string close_str = tf.call_close;
+                    while (!close_str.empty() && close_str.front() == '\n') close_str.erase(close_str.begin());
+                    if (!open_str.empty() || !close_str.empty()) {
+                        basalt::program::json::Scan vsc{vsv};
+                        std::string key;
+                        if (vsc.eat('{') && !vsc.eat('}')) {
+                            do {
+                                int64_t id = 0;
+                                if (!vsc.str(key) || !vsc.eat(':') || !vsc.integer(id)) break;
+                                if (id >= 0 && id < n_vocab) {
+                                    if (!open_str.empty() && key == open_str) relax_call_open_ = (int32_t) id;
+                                    if (!close_str.empty() && key == close_str) relax_call_close_ = (int32_t) id;
+                                }
+                            } while (vsc.eat(','));
+                        }
+                    }
+                }
             }
-            vocab_ = std::move(pv);
         }
         return 0;
     }
@@ -134,7 +187,7 @@ public:
     }
     bool windows_in_flight() override { return false; }
     bool next_batch_window() override;
-    void slot_window_begin(int b, SlotWin& w, int limit);
+    void slot_window_begin(int b, SlotWin& w, int limit, bool batch_fill = false);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
@@ -405,6 +458,11 @@ public:
         static FILE* const f = std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
         return f;
     }
+    bool is_relax_special(int32_t id) const {
+        return id >= 0 && (size_t) id < relax_special_.size() && relax_special_[(size_t) id] != 0;
+    }
+    int32_t relax_call_open() const { return relax_call_open_; }
+    int32_t relax_call_close() const { return relax_call_close_; }
 
 private:
     bool memory_reply(long long reserve, int64_t slots, std::string* reply) {
@@ -425,6 +483,9 @@ private:
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     std::vector<basalt::kernels::SamplerParams> slot_sampling_;
     int active_ = 0;
+    std::vector<uint8_t> relax_special_;
+    int32_t relax_call_open_ = -1;
+    int32_t relax_call_close_ = -1;
 };
 
 class SessionRequest final : public Request {
@@ -510,10 +571,43 @@ public:
     bool take_held(int) { return false; }
     bool window_failed() const { return false; }
     const char* window_error() const { return error_.c_str(); }
-    void relax_note_forced(int) {}
+    void relax_note_forced(int a) {
+        if (!relax_on_) return;
+        for (int i = 0; i <= a && i < (int) outv.size(); ++i) {
+            if (outv[(size_t) i] == rt_.relax_call_open()) in_call_ = true;
+            else if (outv[(size_t) i] == rt_.relax_call_close()) in_call_ = false;
+        }
+    }
     int accept_drafts(int T) {
         int a = 0;
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+        if (!relax_on_ || T <= 1) return a;
+        if (a < T - 1) {
+            float dprobs[basalt::spec::DraftPolicy::kMaxT] = {};
+            const basalt::model::Result pr = rt_.session().draft_probs(window.data() + 1, T - 1, dprobs);
+            if (pr.ok()) {
+                bool call = in_call_;
+                for (int i = 0; i < a; ++i) {
+                    if (outv[(size_t) i] == rt_.relax_call_open()) call = true;
+                    else if (outv[(size_t) i] == rt_.relax_call_close()) call = false;
+                }
+                while (a < T - 1) {
+                    const int32_t d = window[(size_t) a + 1];
+                    if (d != outv[(size_t) a]) {
+                        if (call || d < 0 || rt_.is_relax_special(d) || dprobs[a] < req_relax) break;
+                        outv[(size_t) a] = d;
+                        ++relaxed_kept_;
+                    }
+                    if (d == rt_.relax_call_open()) call = true;
+                    else if (d == rt_.relax_call_close()) call = false;
+                    ++a;
+                }
+            }
+        }
+        for (int i = 0; i <= a; ++i) {
+            if (outv[(size_t) i] == rt_.relax_call_open()) in_call_ = true;
+            else if (outv[(size_t) i] == rt_.relax_call_close()) in_call_ = false;
+        }
         return a;
     }
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
@@ -585,6 +679,7 @@ public:
     void decode_end() {}
 
 private:
+    float default_relax() const override { return session_relaxed_drafting(); }
     Flow prepare_image() override;
     Flow decode() override { return decode_loop(*this); }
     bool release_room() override { return true; }
@@ -595,6 +690,16 @@ private:
     }
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
+        relax_on_ = req_relax > 0.0f && !req_sp.greedy && req_sp.temperature > 0.0f && !req_bias_present &&
+                    ppl == nullptr && gguard == nullptr;
+        in_call_ = false;
+        relaxed_kept_ = 0;
+        if (relax_on_ && (rt_.relax_call_open() >= 0 || rt_.relax_call_close() >= 0)) {
+            for (size_t i = ids.size(); i-- > 0;) {
+                if (ids[i] == rt_.relax_call_open()) { in_call_ = true; break; }
+                if (ids[i] == rt_.relax_call_close()) { in_call_ = false; break; }
+            }
+        }
         const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
@@ -606,6 +711,10 @@ private:
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
+        sl.relax = req_relax;
+        sl.relax_on = relax_on_;
+        sl.in_call = in_call_;
+        sl.relaxed_kept = 0;
         if (!rt_.lookup_on()) return;
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096);
@@ -670,6 +779,9 @@ private:
     std::string error_;
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
+    bool relax_on_ = false;
+    bool in_call_ = false;
+    int64_t relaxed_kept_ = 0;
 };
 
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
@@ -687,13 +799,16 @@ struct SlotWin {
     const char* fin = nullptr;
     int want = 0;
     bool drafting = false;
+    bool batch_mode = false;
 };
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes).
-void SessionRuntime::slot_window_begin(int b, SlotWin& w, int limit) {
+void SessionRuntime::slot_window_begin(int b, SlotWin& w, int limit, bool batch_fill) {
     BSlot& sl = bs[(size_t) b];
     const int most = (int) std::min<int64_t>({(int64_t) sessions_[(size_t) b]->max_window(), o.max_context - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit});
     w.T = std::max(1, std::min(bpolicy->window(sl.dprob, sl.n_dr), most));
+    if (batch_fill && sl.n_dr > 0) w.T = std::min(most, sl.n_dr + 1);
+    w.batch_mode = false;
     w.from_sfx = false;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
@@ -762,6 +877,34 @@ bool SessionRuntime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    if (sl.relax_on && sl.guard == nullptr && T > 1) {
+        if (a < T - 1) {
+            float dprobs[basalt::spec::DraftPolicy::kMaxT] = {};
+            const basalt::model::Result pr = session().draft_probs(win_.data() + 1, T - 1, dprobs);
+            if (pr.ok()) {
+                bool call = sl.in_call;
+                for (int i = 0; i < a; ++i) {
+                    if (out_[(size_t) i] == relax_call_open_) call = true;
+                    else if (out_[(size_t) i] == relax_call_close_) call = false;
+                }
+                while (a < T - 1) {
+                    const int32_t d = win_[(size_t) a + 1];
+                    if (d != out_[(size_t) a]) {
+                        if (call || d < 0 || is_relax_special(d) || dprobs[a] < sl.relax) break;
+                        out_[(size_t) a] = d;
+                        ++sl.relaxed_kept;
+                    }
+                    if (d == relax_call_open_) call = true;
+                    else if (d == relax_call_close_) call = false;
+                    ++a;
+                }
+            }
+        }
+        for (int i = 0; i <= a; ++i) {
+            if (out_[(size_t) i] == relax_call_open_) sl.in_call = true;
+            else if (out_[(size_t) i] == relax_call_close_) sl.in_call = false;
+        }
+    }
     if (sl.guard != nullptr && sl.guard->on()) {
         // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
         // allowed at all the slot ends after it, as an error
@@ -839,9 +982,13 @@ bool SessionRuntime::slot_window_end(int b, SlotWin& w) {
     basalt::protocol::emit_text(w.line + "\n");
     basalt::core::progress_beat();
     if (w.drafting) {
-        const int max_n = std::min(session().max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || bpolicy->may_verify(c, j, m); };
-        if (const basalt::model::Result r = session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) return failed(r.message);
+        const int max_n = w.batch_mode ? std::min(w.want, (int) std::size(sl.dr))
+                                       : std::min(session().max_window() - 1, (int) std::size(sl.dr));
+        const basalt::model::Result r = w.batch_mode
+            ? session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, [](const float*, int, int) { return true; })
+            : session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr,
+                                  [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || bpolicy->may_verify(c, j, m); });
+        if (!r.ok()) return failed(r.message);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
         if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
         else bpolicy->observe_window(w.chance, T, a, ms);
@@ -893,7 +1040,7 @@ bool SessionRuntime::next_batch_window() {
     std::vector<SlotWin> wins(act.size());
     std::vector<int> rows(act.size());
     for (int i = 0; i < n_act; ++i) {
-        slot_window_begin(act[(size_t) i], wins[(size_t) i], batch_share(i, n_act, cap));
+        slot_window_begin(act[(size_t) i], wins[(size_t) i], batch_share(i, n_act, cap), n_act >= 2);
         rows[(size_t) i] = wins[(size_t) i].T;
     }
     for (const std::vector<size_t>& group : batch_groups(rows, cap)) {
@@ -918,6 +1065,17 @@ bool SessionRuntime::next_batch_window() {
         for (const size_t i : group) {
             wins[i].round0 = t0;
             if (!slot_window_accept(act[i], wins[i])) return false;
+        }
+        std::vector<int> cont_idx_of((size_t) n_act, -1);
+        int next_act = 0;
+        for (int j = 0; j < n_act; ++j)
+            if (wins[(size_t) j].fin == nullptr) cont_idx_of[(size_t) j] = next_act++;
+        for (const size_t i : group) {
+            if (next_act >= 2 && wins[i].want > 0 && cont_idx_of[i] >= 0) {
+                const int next_limit = batch_share(cont_idx_of[i], next_act, cap);
+                wins[i].want = std::min(wins[i].want, std::max(0, next_limit - 1));
+                wins[i].batch_mode = true;
+            }
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(sessions_[(size_t) act[i]].get());
@@ -1112,6 +1270,9 @@ void SessionRuntime::enc_command(const std::string& cmd) {
 }
 
 }  // namespace
+
+void set_session_relaxed_drafting(float p) { g_session_relaxed_drafting.store(p, std::memory_order_relaxed); }
+float session_relaxed_drafting() { return g_session_relaxed_drafting.load(std::memory_order_relaxed); }
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {

@@ -23,6 +23,12 @@ struct P2pSlots {
     float* slots[4] = {};
 };
 
+__device__ __forceinline__ bool tp2_expert_mine(int32_t eid, float ws, int rank, const uint32_t* owner_mask) {
+    if (eid < 0 || ws == 0.f) return false;
+    return owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
+                      : ((eid & 1) == rank);
+}
+
 __device__ __forceinline__ void tp2_lds_barrier() {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff" ::: "memory");
@@ -416,12 +422,13 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
         uint2 h;
         uint2 pad;
     };
+    static constexpr int kVecMaxRows = 8;
     __shared__ uint32_t sh_s;
-    __shared__ float sh_rw[kDecodeRows][16];
-    __shared__ uint8_t sh_mine[kDecodeRows][16];
+    __shared__ float sh_rw[kVecMaxRows][16];
+    __shared__ uint8_t sh_mine[kVecMaxRows][16];
     __shared__ __align__(16) union {
-        float4 v[kDecodeRows][288];
-        Slot16 loc16[kDecodeRows][288];
+        float4 v[kVecMaxRows][288];
+        Slot16 loc16[kVecMaxRows][288];
     } sh_v;
 
     const int b = (int) blockIdx.x;
@@ -430,14 +437,14 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
     const int c0 = lane_b * 4;
     if (tid == 0) sh_s = ++seq_d[b];
 
-    const bool cache_routing = (k <= 16 && rows <= kDecodeRows);
+    const bool cache_routing = (k <= 16 && rows <= kVecMaxRows);
     if (cache_routing && tid < rows * k) {
         const int rr = tid / k, si = tid - rr * k;
         const int32_t eid = ids[tid];
-        const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                     : ((eid & 1) == rank);
+        const float ws = rw[tid];
+        const bool mine = tp2_expert_mine(eid, ws, rank, owner_mask);
         sh_mine[rr][si] = mine ? 1u : 0u;
-        sh_rw[rr][si] = mine ? rw[tid] : 0.f;
+        sh_rw[rr][si] = mine ? ws : 0.f;
     }
     tp2_lds_barrier();
     const uint32_t s = sh_s;
@@ -462,9 +469,9 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
                 w = sh_rw[r][si];
             } else {
                 const int32_t eid = ids[r * k + si];
-                mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                  : ((eid & 1) == rank);
-                if (mine) w = rw[r * k + si];
+                const float ws = rw[r * k + si];
+                mine = tp2_expert_mine(eid, ws, rank, owner_mask);
+                if (mine) w = ws;
             }
             if (mine) {
                 const float* ex = ex_rows + ((size_t) r * k + si) * kWidth + c0;
@@ -649,11 +656,10 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
             int nm = 0;
             for (int si = 0; si < k; ++si) {
                 const int32_t eid = ids[r * k + si];
-                const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                             : ((eid & 1) == rank);
-                if (mine) {
+                const float ws = rw[r * k + si];
+                if (tp2_expert_mine(eid, ws, rank, owner_mask)) {
                     sh_mine_slot[nm] = si;
-                    sh_mine_w[nm] = rw[r * k + si];
+                    sh_mine_w[nm] = ws;
                     ++nm;
                 }
             }
@@ -691,10 +697,8 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
         } else {
             for (int si = 0; si < k; ++si) {
                 const int32_t eid = ids[r * k + si];
-                const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                             : ((eid & 1) == rank);
-                if (mine) {
-                    const float w = rw[r * k + si];
+                const float w = rw[r * k + si];
+                if (tp2_expert_mine(eid, w, rank, owner_mask)) {
                     const float* __restrict__ ex = ex_rows + ((size_t) r * k + si) * kWidth + tid * 4;
                     const float4 x = ex_aligned ? *reinterpret_cast<const float4*>(ex)
                                                 : make_float4(ex[0], ex[1], ex[2], ex[3]);
@@ -960,11 +964,10 @@ void tp2_allreduce_moe_postconv_mix_norm_kernel(const float* __restrict__ ex_row
             int nm = 0;
             for (int si = 0; si < k; ++si) {
                 const int32_t eid = ids[r * k + si];
-                const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                             : ((eid & 1) == rank);
-                if (mine) {
+                const float ws = rw[r * k + si];
+                if (tp2_expert_mine(eid, ws, rank, owner_mask)) {
                     sh_mine_slot[nm] = si;
-                    sh_mine_w[nm] = rw[r * k + si];
+                    sh_mine_w[nm] = ws;
                     ++nm;
                 }
             }
@@ -1002,10 +1005,8 @@ void tp2_allreduce_moe_postconv_mix_norm_kernel(const float* __restrict__ ex_row
         } else {
             for (int si = 0; si < k; ++si) {
                 const int32_t eid = ids[r * k + si];
-                const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                             : ((eid & 1) == rank);
-                if (mine) {
-                    const float w = rw[r * k + si];
+                const float w = rw[r * k + si];
+                if (tp2_expert_mine(eid, w, rank, owner_mask)) {
                     const float* __restrict__ ex = ex_rows + ((size_t) r * k + si) * kWidth + tid * 4;
                     const float4 x = ex_aligned ? *reinterpret_cast<const float4*>(ex)
                                                 : make_float4(ex[0], ex[1], ex[2], ex[3]);
@@ -1400,10 +1401,10 @@ p2p_moe_combine_q8_dual_push_kernel(const void* __restrict__ gu,
     const int r = row_start + (int) blockIdx.y;
     if (tid < k && tid < 16) {
         const int32_t eid = ids[r * k + tid];
-        const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                     : ((eid & 1) == rank);
+        const float ws = rw[r * k + tid];
+        const bool mine = tp2_expert_mine(eid, ws, rank, owner_mask);
         sh_mine[tid] = mine ? 1u : 0u;
-        sh_rw[tid] = mine ? rw[r * k + tid] : 0.f;
+        sh_rw[tid] = mine ? ws : 0.f;
     }
     __syncthreads();
 
@@ -1508,10 +1509,10 @@ p2p_moe_combine_fp16_dual_push_kernel(const void* __restrict__ gu,
     const int r = (int) blockIdx.y;
     if (tid < k && tid < 16) {
         const int32_t eid = ids[r * k + tid];
-        const bool mine = owner_mask ? (((owner_mask[eid >> 5] >> (eid & 31u)) & 1u) == (uint32_t) rank)
-                                     : ((eid & 1) == rank);
+        const float ws = rw[r * k + tid];
+        const bool mine = tp2_expert_mine(eid, ws, rank, owner_mask);
         sh_mine[tid] = mine ? 1u : 0u;
-        sh_rw[tid] = mine ? rw[r * k + tid] : 0.f;
+        sh_rw[tid] = mine ? ws : 0.f;
     }
     __syncthreads();
 
@@ -3001,7 +3002,8 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
         router_moe_plan_ep2_balanced(pa.norm_out, router->gate, router->bias, 1, router->k, 128, router->weight_scale,
                                      router->blobs, router->rank, router->logits, router->ids, router->rw, router->ptr,
                                      router->start, router->n_groups, router->dst, router->tok, router->owner_mask,
-                                     router->done_cnt, stream, router->tally, router->rec_blobs, router->rec_n);
+                                     router->done_cnt, stream, router->tally, router->rec_blobs, router->rec_n,
+                                     router->moe_tail_tau);
     }
 }
 
@@ -3049,7 +3051,8 @@ void Tp2Comm::allreduce_post_attn_mrow(int rank, const PostAttn& pa, int rows, v
         };
         const bool launched =
             (rows <= 4) ? dispatch_fp16(std::integral_constant<int, 4>{})
-                        : dispatch_fp16(std::integral_constant<int, kDecodeRows>{});
+                        : (rows <= 8) ? dispatch_fp16(std::integral_constant<int, 8>{})
+                                      : dispatch_fp16(std::integral_constant<int, kDecodeRows>{});
         if (launched) return;
     }
     const bool skip_ack = tp2_skip_ack();
@@ -3080,7 +3083,7 @@ void Tp2Comm::allreduce_post_attn_mrow(int rank, const PostAttn& pa, int rows, v
                                      router->weight_scale, router->blobs, router->rank, router->logits, router->ids,
                                      router->rw, router->ptr, router->start, router->n_groups, router->dst,
                                      router->tok, router->owner_mask, router->done_cnt, stream, router->tally,
-                                     router->rec_blobs, router->rec_n);
+                                     router->rec_blobs, router->rec_n, router->moe_tail_tau);
     }
 }
 
@@ -3095,7 +3098,7 @@ void Tp2Comm::allreduce_moe_postconv_decode(int rank, const float* ex_rows, cons
     hipStream_t st = static_cast<hipStream_t>(stream);
     const bool skip_ack = tp2_skip_ack();
     const bool sys_wb = tp2_sys_wb_enabled();
-    if (rows > 1 && moe_mrow) {
+    if ((rows > 1 && moe_mrow) || rows > 8) {
         P2pSlots ps, ms, ls;
         for (int s = 0; s < 4; ++s) {
             ps.slots[s] = moe_in[peer][s];

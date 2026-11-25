@@ -1,14 +1,17 @@
 #include "arguments.hpp"
 #include "help.hpp"
 #include "tokens.hpp"
+#include "../serve/state.hpp"
 
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 
@@ -127,12 +130,66 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             // tokens would look like a working run.  A flag another model takes is unknown to this one.
             int code = 0;
             model::FlagArgs args(argc, argv, i);
-            if (adapter == nullptr || !adapter->parse_flag(a, args, o, code)) {
+            if (adapter != nullptr && adapter->parse_flag(a, args, o, code)) {
+                if (code != 0) return code;
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--relaxed-drafting") {
+                float p = 0.5f;
+                if (args.peek() != nullptr) {
+                    char* e = nullptr;
+                    const float v = std::strtof(args.peek(), &e);
+                    if (e != args.peek() && *e == '\0') {
+                        args.take();
+                        if (!(v > 0.0f && v <= 1.0f)) {
+                            basalt::log::error("basalt", "--relaxed-drafting: P must be in (0, 1]");
+                            return 2;
+                        }
+                        p = v;
+                    }
+                }
+                basalt::program::serve::set_session_relaxed_drafting(p);
+                char effect[128];
+                std::snprintf(effect, sizeof effect,
+                              "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) p);
+                o.lossy.push_back({"--relaxed-drafting", effect});
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--two-stage-head") {
+                basalt::platform::set_env("BASALT_TWO_STAGE_HEAD", "1");
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-screen-head") {
+                basalt::platform::set_env("BASALT_FLASH_SCREEN_HEAD", "1");
+                o.lossy.push_back({"--flash-screen-head", "--flash-screen-head uses 2-bit head candidate screening"});
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-coda-nvfp4") {
+                basalt::platform::set_env("BASALT_FLASH_CODA_NVFP4", "1");
+                o.lossy.push_back({"--flash-coda-nvfp4", "--flash-coda-nvfp4 enables NVFP4 coda shortcuts"});
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-moe-tail-tau") {
+                const char* val = next("--flash-moe-tail-tau");
+                char* e = nullptr;
+                const float tau = std::strtof(val, &e);
+                if (e == val || *e != '\0' || !(tau >= 0.0f && tau <= 1.0f)) {
+                    basalt::log::error("basalt", "--flash-moe-tail-tau: TAU must be in [0, 1]");
+                    return 2;
+                }
+                basalt::platform::set_env("BASALT_FLASH_MOE_TAIL_TAU", val);
+                if (tau > 0.0f) {
+                    char effect[128];
+                    std::snprintf(effect, sizeof effect, "--flash-moe-tail-tau %g drops tiny MoE routing tails",
+                                  (double) tau);
+                    o.lossy.push_back({"--flash-moe-tail-tau", effect});
+                }
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--dspark-chain-conf") {
+                const char* val = next("--dspark-chain-conf");
+                char* e = nullptr;
+                const float c = std::strtof(val, &e);
+                if (e == val || *e != '\0' || !(c >= 0.0f && c <= 1.0f)) {
+                    basalt::log::error("basalt", "--dspark-chain-conf: CONF must be in [0, 1]");
+                    return 2;
+                }
+                basalt::platform::set_env("BASALT_DSPARK_CHAIN_CONF", val);
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--suffix-draft") {
+                o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+            } else {
                 basalt::log::error("basalt", "unknown argument: %s", a.c_str());
                 usage();
                 return 2;
             }
-            if (code != 0) return code;
         }
         }
     }

@@ -196,6 +196,12 @@ public:
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// Target probabilities under the last decoded window's sampling distribution for `n` draft tokens
+    /// `query_tokens[0..n-1]` (row `i` evaluated at `query_tokens[i]`).
+    virtual Result draft_probs(const int32_t* query_tokens, int n, float* out_probs) {
+        (void) query_tokens; (void) n; (void) out_probs;
+        return {Status::NotImplemented, "this model computes no draft probabilities"};
+    }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
     /// model cannot sleep.

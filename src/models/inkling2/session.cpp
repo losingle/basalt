@@ -28,6 +28,7 @@
 #include "basalt/models/inkling2/q8_soa_decode_hip.hpp"
 #include "basalt/models/inkling2/tp2_comm.hpp"
 #endif
+#include "basalt/platform/compiler.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
@@ -39,7 +40,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +53,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -643,6 +647,210 @@ constexpr int kTypeBF16 = 30;
 constexpr int kOutRows = 3072;           // the attention output's width (heads x head width)
 constexpr int kStage = 64;               // windows whose tokens and positions are in flight from the pinned ring at once
 
+inline size_t q8_1_scratch_bytes(int n_in, int rows) {
+    return (size_t) ((rows + 7) / 8) * bk::native_q8_1_bytes(n_in, 8);
+}
+
+inline void q8_0_mmvq_chunked(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (ncols <= 8) {
+        bk::native_q8_0_mmvq(w, x, y, n_in, n_out, ncols, stream);
+        return;
+    }
+    const size_t x_row = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int cn = std::min(8, ncols - c0);
+        bk::native_q8_0_mmvq(w, static_cast<const uint8_t*>(x) + (size_t) c0 * x_row,
+                             y + (size_t) c0 * (size_t) n_out, n_in, n_out, cn, stream);
+    }
+}
+
+inline void q8_0_mmvq_segments_chunked(const void* w, const bk::Q80Segments& sg, int n_in, int ncols, void* stream) {
+    if (ncols <= 8) {
+        bk::native_q8_0_mmvq_segments(w, sg, n_in, ncols, stream);
+        return;
+    }
+    const size_t x_row = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int cn = std::min(8, ncols - c0);
+        bk::Q80Segments sub = sg;
+        for (int s = 0; s < sg.n; ++s) {
+            sub.x[s] = static_cast<const uint8_t*>(sg.x[s]) + (size_t) c0 * x_row;
+            sub.y[s] = sg.y[s] + (size_t) c0 * (size_t) sg.n_out[s];
+        }
+        bk::native_q8_0_mmvq_segments(w, sub, n_in, cn, stream);
+    }
+}
+
+inline void q8_0_mmvq_softcap_scatter_chunked(const void* w, const void* x, float* dst, int n_in, int n_out,
+                                              int ncols, float softcap, int dst_stride, int dst_off, void* stream) {
+    if (ncols <= 8) {
+        bk::native_q8_0_mmvq_softcap_scatter(w, x, dst, n_in, n_out, ncols, softcap, dst_stride, dst_off, stream);
+        return;
+    }
+    const size_t x_row = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int cn = std::min(8, ncols - c0);
+        bk::native_q8_0_mmvq_softcap_scatter(w, static_cast<const uint8_t*>(x) + (size_t) c0 * x_row,
+                                             dst + (size_t) c0 * (size_t) dst_stride, n_in, n_out, cn, softcap,
+                                             dst_stride, dst_off, stream);
+    }
+}
+
+#if defined(BASALT_HIP)
+struct ParPeerLaunch {
+    struct Task {
+        enum class Kind { Captured, RawExec } kind = Kind::RawExec;
+        const core::CapturedGraph* cg = nullptr;
+        cudaGraphExec_t raw = nullptr;
+        cudaStream_t stream = nullptr;
+    };
+    static constexpr int64_t kSpinNs = 500000;   // 500 us hybrid spin before condvar sleep
+    int dev = -1;
+    std::thread thr;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> busy_flag{false};
+    std::atomic<bool> worker_sleeping{false};
+    std::atomic<bool> caller_sleeping{false};
+    bool ok = true;
+    std::string err;
+    Task task;
+
+    ~ParPeerLaunch() { shutdown(); }
+
+    void start(int peer_dev) {
+        shutdown();
+        dev = peer_dev;
+        if (dev < 0) return;
+        stop_flag.store(false, std::memory_order_relaxed);
+        busy_flag.store(false, std::memory_order_relaxed);
+        worker_sleeping.store(false, std::memory_order_relaxed);
+        caller_sleeping.store(false, std::memory_order_relaxed);
+        ok = true;
+        err.clear();
+        thr = std::thread([this]() {
+            cudaSetDevice(dev);
+            for (;;) {
+                if (!busy_flag.load(std::memory_order_acquire) && !stop_flag.load(std::memory_order_acquire)) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int iter = 0; !busy_flag.load(std::memory_order_acquire) && !stop_flag.load(std::memory_order_acquire); ++iter) {
+                        basalt::platform::cpu_relax();
+                        if ((iter & 63) == 63) {
+                            const auto dt = std::chrono::steady_clock::now() - t0;
+                            if (std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count() >= kSpinNs) break;
+                        }
+                    }
+                }
+                if (!busy_flag.load(std::memory_order_acquire) && !stop_flag.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    worker_sleeping.store(true, std::memory_order_seq_cst);
+                    cv_work.wait(lk, [&] {
+                        return busy_flag.load(std::memory_order_seq_cst) || stop_flag.load(std::memory_order_seq_cst);
+                    });
+                    worker_sleeping.store(false, std::memory_order_relaxed);
+                }
+                if (stop_flag.load(std::memory_order_acquire) && !busy_flag.load(std::memory_order_acquire)) break;
+                const Task t = task;
+                bool rok = true;
+                std::string rerr;
+                if (t.kind == Task::Kind::Captured) {
+                    rok = t.cg->launch(t.stream, rerr);
+                } else {
+                    const cudaError_t e = cudaGraphLaunch(t.raw, t.stream);
+                    if (e != cudaSuccess) {
+                        rok = false;
+                        rerr = std::string("cudaGraphLaunch(peer): ") + cudaGetErrorString(e);
+                    }
+                }
+                ok = rok;
+                if (!rok) err = std::move(rerr);
+                busy_flag.store(false, std::memory_order_seq_cst);
+                if (caller_sleeping.load(std::memory_order_seq_cst)) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cv_done.notify_all();
+                }
+            }
+        });
+    }
+
+    void shutdown() {
+        if (!thr.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop_flag.store(true, std::memory_order_seq_cst);
+            cv_work.notify_all();
+        }
+        thr.join();
+    }
+
+    bool wait_idle() {
+        if (busy_flag.load(std::memory_order_acquire)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int iter = 0; busy_flag.load(std::memory_order_acquire); ++iter) {
+                basalt::platform::cpu_relax();
+                if ((iter & 63) == 63) {
+                    const auto dt = std::chrono::steady_clock::now() - t0;
+                    if (std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count() >= kSpinNs) break;
+                }
+            }
+        }
+        if (busy_flag.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(mu);
+            caller_sleeping.store(true, std::memory_order_seq_cst);
+            cv_done.wait(lk, [&] { return !busy_flag.load(std::memory_order_seq_cst); });
+            caller_sleeping.store(false, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+    bool submit_captured(const core::CapturedGraph& cg, cudaStream_t st, std::string& prev_err) {
+        wait_idle();
+        if (!ok) {
+            prev_err = std::move(err);
+            ok = true;
+            err.clear();
+            return false;
+        }
+        task = {Task::Kind::Captured, &cg, nullptr, st};
+        busy_flag.store(true, std::memory_order_seq_cst);
+        if (worker_sleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(mu);
+            cv_work.notify_one();
+        }
+        return true;
+    }
+
+    bool submit_raw(cudaGraphExec_t exec, cudaStream_t st) {
+        wait_idle();
+        if (!ok) {
+            ok = true;
+            err.clear();
+            return false;
+        }
+        task = {Task::Kind::RawExec, nullptr, exec, st};
+        busy_flag.store(true, std::memory_order_seq_cst);
+        if (worker_sleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(mu);
+            cv_work.notify_one();
+        }
+        return true;
+    }
+
+    bool wait(std::string& out_err) {
+        wait_idle();
+        if (!ok) {
+            out_err = std::move(err);
+            ok = true;
+            err.clear();
+            return false;
+        }
+        return true;
+    }
+};
+#endif
+
 class Session final : public model::ModelSession {
 public:
     explicit Session(InklingModel& m) : m_(m), g_(m.geo()), dev0_(m.device()) {}
@@ -650,6 +858,11 @@ public:
         cudaSetDevice(dev0_);
         if (stream_) cudaStreamSynchronize(stream_);
 #if defined(BASALT_HIP)
+        if (tp2_) {
+            std::string par_err;
+            (void) par_launch_.wait(par_err);
+            par_launch_.shutdown();
+        }
         if (tp2_ && peer_.stream) {
             cudaSetDevice(dev1_);
             cudaStreamSynchronize(peer_.stream);
@@ -657,11 +870,15 @@ public:
         }
 #endif
         prompt_.reset();   // it synchronizes the session's streams as it goes, so before those streams are destroyed
+        graphs_.clear();
+        batch_graphs_.clear();
 #if defined(BASALT_HIP)
         if (tp2_) {
-            graphs_.clear();
             cudaSetDevice(dev1_);
             peer_.graphs.clear();
+            peer_.batch_graphs.clear();
+            if (draft_ev1_) cudaEventDestroy(draft_ev1_);
+            draft_ev1_ = nullptr;
             cudaSetDevice(dev0_);
             comm_.close();
             if (logits_) {
@@ -694,6 +911,7 @@ public:
         for (void* p : pinned_) cudaFreeHost(p);
         for (cudaEvent_t e : stage_ev_)
             if (e) cudaEventDestroy(e);
+        if (draft_ev0_) cudaEventDestroy(draft_ev0_);
         for (cudaEvent_t e : {ra_ev_, ra_join_, gs_ev_, pf_ev_, pf_join_})
             if (e) cudaEventDestroy(e);
         if (ra_st_) cudaStreamDestroy(ra_st_);
@@ -708,9 +926,16 @@ public:
             return def;
         };
         opt_tp2_fast_kv_xfer_ = env_bool("BASALT_TP2_FAST_KV_XFER", true);
+        opt_batch_graphs_ = env_bool("BASALT_BATCH_GRAPHS", true);
+        if (const char* e = std::getenv("BASALT_BATCH_ROWS")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 1) opt_batch_rows_ = (int) std::min<long>(v, kMaxRows);
+        }
 #if defined(BASALT_HIP)
         tp2_ = m_.tp2();
         dev1_ = m_.peer_device();
+        opt_tp2_par_launch_ = env_bool("BASALT_TP2_PAR_LAUNCH", false);
         if (const char* e = std::getenv("BASALT_DECODE_FP8_DENSE")) {
             char* end = nullptr;
             const long v = std::strtol(e, &end, 10);
@@ -735,6 +960,18 @@ public:
         opt_tp2_head_fuse_scatter_ = env_bool("BASALT_TP2_HEAD_FUSE_SCATTER", true);
         opt_soa_head_ = env_bool("BASALT_DECODE_SOA_HEAD", true);
         opt_tp2_fuse_moe_mix_ = env_bool("BASALT_TP2_FUSE_MOE_MIX", true);
+        opt_two_stage_head_ = env_bool("BASALT_TWO_STAGE_HEAD", true);
+        opt_flash_screen_head_ = env_bool("BASALT_FLASH_SCREEN_HEAD", false);
+        if (const char* e = std::getenv("BASALT_FLASH_SCREEN_MARGIN")) {
+            char* end = nullptr;
+            const float v = std::strtof(e, &end);
+            if (end != e && v >= 0.0f) opt_flash_screen_margin_ = v;
+        }
+        if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_TAU")) {
+            char* end = nullptr;
+            const float v = std::strtof(e, &end);
+            if (end != e && v >= 0.0f && v <= 1.0f) opt_flash_moe_tail_tau_ = v;
+        }
 #endif
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&ra_st_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -794,8 +1031,8 @@ public:
         q_ = f(R * nh * kHeadDim); r_ = f(R * nh * kRel); sink_ = f(R * nh);
         o_ = f(R * E); resid_ = f(R * E); fin_ = f(R * E);
         att_scr_ = alloc(attention_decode_scratch(kMaxRows, std::max<int64_t>(ctx, g_.window), kvh), ok);
-        for (void*& x : xq_) x = alloc(bk::native_q8_1_bytes((int) E, kMaxRows), ok);
-        xo_ = alloc(bk::native_q8_1_bytes(out_w, kMaxRows), ok);
+        for (void*& x : xq_) x = alloc(q8_1_scratch_bytes((int) E, kMaxRows), ok);
+        xo_ = alloc(q8_1_scratch_bytes(out_w, kMaxRows), ok);
 #if defined(BASALT_HIP)
         xo_f32_ = f(R * out_w);
         for (float*& p : nrm_qkv_) p = f(R * E);
@@ -841,11 +1078,20 @@ public:
         } else {
             logits_ = f(R * (int64_t) g_.n_vocab);
         }
+        {
+            const int n_out0 = tp2_ ? (int) m_.head_v0() : g_.n_vocab;
+            size_t hs0 = 0;
+            if (m_.head_q8_p() != nullptr) hs0 = std::max(hs0, q8_soa_head_two_stage_scratch_bytes(n_out0, (int) E, kMaxRows));
+            if (m_.head_2bit() != nullptr) hs0 = std::max(hs0, q8_soa_head_screen_scratch_bytes(n_out0, (int) E, kMaxRows));
+            if (hs0 > 0) head_scr_ = alloc(hs0, ok);
+            head_xq_ = alloc(q8_1_scratch_bytes((int) E, kMaxRows), ok);
+        }
 #else
         logits_ = f(R * (int64_t) g_.n_vocab);
 #endif
         lp_ = f((int64_t) bk::row_logprobs_scratch_floats(kMaxRows, g_.n_vocab) + R * (bk::kLogprobStride + 1));
-        pick_ = (int32_t*) alloc(4 * 32, ok);
+        pick_ = (int32_t*) alloc(4 * 128, ok);
+        d_qprob_ = f(R);
         io_d_ = (int32_t*) alloc((size_t) 2 * R * 4, ok);   // a window's tokens, then its positions
         tok_d_ = io_d_;
         pos_d_ = io_d_ + R;
@@ -853,6 +1099,7 @@ public:
         else if (ok) pinned_.push_back(io_h_);
         for (cudaEvent_t& e : stage_ev_)
             if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        if (ok && cudaEventCreateWithFlags(&draft_ev0_, cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (!ok) {
             err = "out of device memory for the session";
             return false;
@@ -924,8 +1171,8 @@ public:
             peer_.resid = pf(R * E);
             peer_.fin = pf(R * E);
             peer_.att_scr = palloc(attention_decode_scratch(kMaxRows, std::max<int64_t>(ctx, g_.window), kvh));
-            for (void*& x : peer_.xq) x = palloc(bk::native_q8_1_bytes((int) E, kMaxRows));
-            peer_.xo = palloc(bk::native_q8_1_bytes(out_w, kMaxRows));
+            for (void*& x : peer_.xq) x = palloc(q8_1_scratch_bytes((int) E, kMaxRows));
+            peer_.xo = palloc(q8_1_scratch_bytes(out_w, kMaxRows));
             peer_.xo_f32 = pf(R * out_w);
             for (float*& p : peer_.nrm_qkv) p = pf(R * E);
             peer_.prep_scr = palloc(prep_scr_bytes);
@@ -943,6 +1190,13 @@ public:
             peer_.ex_done = static_cast<int32_t*>(palloc(16));
             peer_.moe_part = pf(R * E);
             peer_.logits_p1 = pf(R * m_.head_v1());
+            size_t hs1 = 0;
+            if (m_.head_peer_q8_p() != nullptr)
+                hs1 = std::max(hs1, q8_soa_head_two_stage_scratch_bytes((int) m_.head_v1(), (int) E, kMaxRows));
+            if (m_.head_peer_2bit() != nullptr)
+                hs1 = std::max(hs1, q8_soa_head_screen_scratch_bytes((int) m_.head_v1(), (int) E, kMaxRows));
+            if (hs1 > 0) peer_.head_scr = palloc(hs1);
+            peer_.head_xq = palloc(q8_1_scratch_bytes((int) E, kMaxRows));
             peer_.ex_tally = static_cast<uint32_t*>(palloc((size_t) expert_pairs() * 4));
             peer_.rec_blobs = static_cast<unsigned long long*>(palloc((size_t) g_.visits.size() * kAheadExperts * 8));
             peer_.rec_n = static_cast<int32_t*>(palloc((size_t) g_.visits.size() * 4));
@@ -951,6 +1205,7 @@ public:
             peer_.pos_d = peer_.io_d + R;
             for (cudaEvent_t& e : peer_.stage_ev)
                 if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            if (ok && cudaEventCreateWithFlags(&draft_ev1_, cudaEventDisableTiming) != cudaSuccess) ok = false;
             if (!ok) {
                 cudaSetDevice(dev0_);
                 err = "out of peer device memory for the session";
@@ -975,12 +1230,17 @@ public:
 #endif
 #if defined(BASALT_HIP)
         if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err,
-                          dev0_, tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr))   // DSPARK HOOK
+                          dev0_, tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr, m_.cache_fp8()))   // DSPARK HOOK
             return false;
+        if (tp2_ && opt_tp2_par_launch_) {
+            par_launch_.start(dev1_);
+            dspark_.set_peer_launcher(&Session::dspark_peer_launch_cb, this);
+        }
         prompt_ = make_prompt(m_, vc_, dspark_, stream_, err, tp2_ ? &comm_ : nullptr, tp2_ ? peer_.stream : nullptr,
                               tp2_ ? &peer_.vc : nullptr);   // PROMPT HOOK
 #else
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err))   // DSPARK HOOK
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err,
+                          0, -1, nullptr, m_.cache_fp8()))   // DSPARK HOOK
             return false;
         prompt_ = make_prompt(m_, vc_, dspark_, stream_, err);   // PROMPT HOOK
 #endif
@@ -999,22 +1259,59 @@ public:
         return {};
     }
 
+    static int request_head_top_k(const model::DecodeRequest& r, bool bias_on) {
+        if (r.logits != nullptr || bias_on) return 0;
+        if (r.sampling == nullptr) return 1;
+        if (r.sampling->penalty_last_n > 0 &&
+            (r.sampling->penalty_repeat != 1.0f || r.sampling->penalty_freq != 0.0f ||
+             r.sampling->penalty_present != 0.0f))
+            return 0;
+        if (r.sampling->greedy || r.sampling->temperature <= 0.0f) return 1;
+        return r.sampling->top_k;
+    }
+
+    int resolve_head_mode(int head, int head_top_k) const {
+#if defined(BASALT_HIP)
+        if (head <= 0 || g_.logit_softcap <= 0.0f || !opt_soa_head_ || m_.head_q8_soa() == nullptr) return 0;
+        if (opt_flash_screen_head_ && m_.head_2bit() != nullptr && head_scr_ != nullptr &&
+            (!tp2_ || (m_.head_peer_2bit() != nullptr && m_.head_peer_q8_soa() != nullptr &&
+                       peer_.head_scr != nullptr))) {
+            return 2;
+        }
+        if (opt_two_stage_head_ && head_top_k >= 1 && head_top_k <= 64 && m_.head_q8_p() != nullptr &&
+            head_scr_ != nullptr &&
+            (!tp2_ || (m_.head_peer_q8_p() != nullptr && m_.head_peer_q8_soa() != nullptr &&
+                       peer_.head_scr != nullptr))) {
+            return 1;
+        }
+#else
+        (void) head;
+        (void) head_top_k;
+#endif
+        return 0;
+    }
+
     model::Result decode_window(const model::DecodeRequest& r) override {
         if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the window runs past the context"};
         std::string err;
         if (!ensure_positions(r.pos + r.n_tokens, err)) return {model::Status::Refused, "inkling2: " + err};
         hist_.resize((size_t) r.pos);
+        const int head_top_k = request_head_top_k(r, bias_on_);
         bool synced0 = false;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxRows) {
             const int n = std::min(kMaxRows, r.n_tokens - t0);
             const bool last = t0 + n == r.n_tokens;
             const bool want = r.row_tokens || (last && (r.next_token || r.logits));
             const int head = !want ? 0 : r.row_tokens ? n : 1;
-            if (!forward(r.tokens + t0, nullptr, n, r.pos + t0, head, err)) return {model::Status::Error, "inkling2: " + err};
+            const int mode = resolve_head_mode(head, head_top_k);
+            if (!forward(r.tokens + t0, nullptr, n, r.pos + t0, head, mode, head_top_k, err))
+                return {model::Status::Error, "inkling2: " + err};
             lookups_ += (int64_t) n * g_.n_used * (int64_t) g_.visits.size();
             for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
             head_rows_ = head;
+            head_pruned_ = (mode != 0 && head > 0);
+            head_mode_last_ = mode;
             if (!want) {
                 synced0 = false;
                 continue;
@@ -1042,6 +1339,196 @@ public:
         return {};
     }
 
+    int batch_rows() const override { return opt_batch_rows_; }
+
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
+                              const int* n, int count) override {
+        for (int i = 0; i < count; ++i) {
+            if (peers[i] == nullptr) return {model::Status::Error, "inkling2: null session in draft_batch"};
+            const auto* s = static_cast<const Session*>(peers[i]);
+            if (&s->m_ != &m_) return {model::Status::Error, "inkling2: foreign session in draft_batch"};
+        }
+        for (int i = 0; i < count; ++i) {
+            auto* cur = static_cast<Session*>(peers[i]);
+#if defined(BASALT_HIP)
+            if (tp2_ && i > 0) {
+                auto* prev = static_cast<Session*>(peers[i - 1]);
+                std::string pe;
+                if (!prev->par_launch_.wait(pe)) return {model::Status::Error, "inkling2: " + pe};
+                cudaSetDevice(dev0_);
+                cudaEventRecord(prev->draft_ev0_, prev->stream_);
+                cudaStreamWaitEvent(cur->stream_, prev->draft_ev0_, 0);
+                cudaSetDevice(dev1_);
+                cudaEventRecord(prev->draft_ev1_, prev->peer_.stream);
+                cudaStreamWaitEvent(cur->peer_.stream, prev->draft_ev1_, 0);
+                cudaSetDevice(dev0_);
+            }
+#endif
+            if (model::Result r = cur->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+        }
+        return {};
+    }
+
+    model::Result decode_batch(model::ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override {
+        if (n <= 0) return {};
+        if (n == 1) {
+            if (peers[0] == nullptr) return {model::Status::Error, "inkling2: null session in decode_batch"};
+            return peers[0]->decode_window(reqs[0]);
+        }
+        if (n > kMaxRows) return {model::Status::Refused, "inkling2: batch exceeds max rows"};
+        Session* ss[kMaxRows] = {};
+        int t_of[kMaxRows] = {};
+        int off_of[kMaxRows] = {};
+        int64_t fk_of[kMaxRows] = {};
+        int total = 0;
+        bool want_any = false;
+        for (int i = 0; i < n; ++i) {
+            if (peers[i] == nullptr) return {model::Status::Error, "inkling2: null session in decode_batch"};
+            auto* s = static_cast<Session*>(peers[i]);
+            if (&s->m_ != &m_) return {model::Status::Error, "inkling2: foreign session in decode_batch"};
+            const model::DecodeRequest& r = reqs[i];
+            if (r.n_tokens < 1) return {model::Status::Error, "inkling2: empty request in decode_batch"};
+            if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
+                return {model::Status::Refused, "inkling2: the window runs past the context"};
+            ss[i] = s;
+            t_of[i] = r.n_tokens;
+            off_of[i] = total;
+            total += r.n_tokens;
+            int64_t fk =
+#if defined(BASALT_HIP)
+                512;
+#else
+                1024;
+#endif
+            while (fk < r.pos + r.n_tokens) fk <<= 1;
+            fk_of[i] = std::min<int64_t>(fk, m_.context());
+            if (r.row_tokens || r.next_token || r.logits) want_any = true;
+        }
+        if (total > batch_rows()) return {model::Status::Refused, "inkling2: batch exceeds batch_rows"};
+        std::string err;
+        for (int i = 0; i < n; ++i) {
+            if (!ss[i]->ensure_positions(reqs[i].pos + t_of[i], err))
+                return {model::Status::Refused, "inkling2: " + err};
+            ss[i]->hist_.resize((size_t) reqs[i].pos);
+        }
+        // Ensure every participating slot's streams are idle before ss[0] reads/writes their vc_ / dspark_.
+        cudaSetDevice(dev0_);
+        for (int i = 0; i < n; ++i) {
+            if (cudaStreamQuery(ss[i]->stream_) == cudaErrorNotReady) (void) cudaStreamSynchronize(ss[i]->stream_);
+        }
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            cudaSetDevice(dev1_);
+            for (int i = 0; i < n; ++i) {
+                if (cudaStreamQuery(ss[i]->peer_.stream) == cudaErrorNotReady)
+                    (void) cudaStreamSynchronize(ss[i]->peer_.stream);
+            }
+            cudaSetDevice(dev0_);
+        }
+#endif
+        (void) cudaGetLastError();
+        int head_top_k = 1;
+        for (int i = 0; i < n; ++i) {
+            const int tk = request_head_top_k(reqs[i], ss[i]->bias_on_);
+            if (tk <= 0 || tk > 64) {
+                head_top_k = 0;
+                break;
+            }
+            head_top_k = std::max(head_top_k, tk);
+        }
+        const int head_total = want_any ? total : 0;
+        const int head_mode = ss[0]->resolve_head_mode(head_total, head_top_k);
+        if (!ss[0]->forward_batch(ss, reqs, t_of, off_of, fk_of, n, total, head_total, head_mode, head_top_k, err))
+            return {model::Status::Error, "inkling2: " + err};
+        const int64_t per_row_lookups = (int64_t) g_.n_used * (int64_t) g_.visits.size();
+        for (int i = 0; i < n; ++i) {
+            ss[i]->lookups_ += (int64_t) t_of[i] * per_row_lookups;
+            for (int t = 0; t < t_of[i]; ++t) ss[i]->hist_.push_back(reqs[i].tokens[t]);
+            ss[i]->dspark_.note(reqs[i].pos, t_of[i]);
+        }
+        int head_of[kMaxRows] = {};
+        if (head_total > 0) {
+            cudaSetDevice(dev0_);
+            const size_t q8_row = (size_t) g_.n_embd / 32 * 36;
+            for (int i = n - 1; i >= 0; --i) {
+                const model::DecodeRequest& r = reqs[i];
+                const bool want_i = r.row_tokens || r.next_token || r.logits;
+                const int head_i = !want_i ? 0 : r.row_tokens ? t_of[i] : 1;
+                head_of[i] = head_i;
+                ss[i]->head_rows_ = head_i;
+                ss[i]->head_pruned_ = (head_mode != 0 && head_i > 0);
+                ss[i]->head_mode_last_ = head_mode;
+                if (head_i <= 0) continue;
+                const int src_row0 = off_of[i] + t_of[i] - head_i;
+                if (!(i == 0 && src_row0 == 0)) {
+                    if (cudaMemcpyAsync(ss[i]->logits_, ss[0]->logits_ + (size_t) src_row0 * g_.n_vocab,
+                                        (size_t) head_i * g_.n_vocab * 4, cudaMemcpyDeviceToDevice,
+                                        ss[0]->stream_) != cudaSuccess) {
+                        return {model::Status::Error, "inkling2: copying batch logits failed"};
+                    }
+                }
+#if defined(BASALT_HIP)
+                if (head_mode != 0 && !(i == 0 && src_row0 == 0)) {
+                    cudaMemcpyAsync(ss[i]->head_xq_,
+                                    static_cast<const uint8_t*>(ss[0]->head_xq_) + (size_t) src_row0 * q8_row,
+                                    (size_t) head_i * q8_row, cudaMemcpyDeviceToDevice, ss[0]->stream_);
+                    if (tp2_) {
+                        cudaSetDevice(dev1_);
+                        cudaMemcpyAsync(ss[i]->peer_.head_xq,
+                                        static_cast<const uint8_t*>(ss[0]->peer_.head_xq) + (size_t) src_row0 * q8_row,
+                                        (size_t) head_i * q8_row, cudaMemcpyDeviceToDevice, ss[0]->peer_.stream);
+                        cudaSetDevice(dev0_);
+                    }
+                } else if (head_mode != 0 && i == 0 && src_row0 == 0) {
+                    // head_xq_ already holds rows 0..total-1 on dev0_ (and peer_.head_xq on dev1_)
+                }
+#else
+                (void) q8_row;
+#endif
+            }
+            for (int i = 0; i < n; ++i) {
+                const int head_i = head_of[i];
+                if (head_i <= 0) continue;
+                const int hist_row0 = reqs[i].row_tokens ? 0 : (t_of[i] - head_i);
+                if (!ss[i]->pick(reqs[i], hist_row0, head_i, err, ss[0]->stream_, false))
+                    return {model::Status::Error, "inkling2: " + err};
+                if (reqs[i].logits) {
+                    if (cudaMemcpyAsync(reqs[i].logits, ss[i]->logits_ + (size_t) (head_i - 1) * g_.n_vocab,
+                                        (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost,
+                                        ss[0]->stream_) != cudaSuccess) {
+                        return {model::Status::Error, "inkling2: reading batch logits failed"};
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                ss[i]->head_rows_ = 0;
+                ss[i]->head_pruned_ = false;
+                ss[i]->head_mode_last_ = 0;
+            }
+        }
+        const cudaError_t e0 = cudaStreamSynchronize(ss[0]->stream_);
+        cudaError_t e1 = cudaSuccess;
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            cudaSetDevice(dev1_);
+            e1 = cudaStreamSynchronize(ss[0]->peer_.stream);
+            cudaSetDevice(dev0_);
+        }
+#endif
+        if (e0 != cudaSuccess || e1 != cudaSuccess)
+            return {model::Status::Error, "inkling2: the batch window failed"};
+        for (int i = 0; i < n; ++i) {
+            const int head_i = head_of[i];
+            if (head_i <= 0) continue;
+            if (reqs[i].row_tokens) {
+                for (int t = 0; t < t_of[i]; ++t) reqs[i].row_tokens[t] = ss[i]->picks_[(size_t) t];
+            }
+            if (reqs[i].next_token) *reqs[i].next_token = ss[i]->picks_[(size_t) head_i - 1];
+        }
+        return {};
+    }
+
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the prompt runs past the context"};
         if (r.pos == 0) restart_positions(r.n_tokens);
@@ -1052,7 +1539,7 @@ public:
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxRows) {
             if (r.stop && r.stop()) break;
             const int n = std::min(kMaxRows, r.n_tokens - t0);
-            if (!forward(r.tokens + t0, nullptr, n, r.pos + t0, 0, err)) return {model::Status::Error, "inkling2: " + err};
+            if (!forward(r.tokens + t0, nullptr, n, r.pos + t0, 0, 0, 0, err)) return {model::Status::Error, "inkling2: " + err};
             for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
             if (r.progress && ((t0 / kMaxRows) % 64 == 63 || t0 + n == r.n_tokens)) {
                 cudaStreamSynchronize(stream_);
@@ -1099,7 +1586,7 @@ public:
         std::string err;
         for (int at = 0; at < n_rows; at += kMaxRows) {
             const int n = std::min(kMaxRows, n_rows - at);
-            if (!forward(nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, 0, err)) return {model::Status::Error, "inkling2: " + err};
+            if (!forward(nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, 0, 0, 0, err)) return {model::Status::Error, "inkling2: " + err};
             for (int i = 0; i < n; ++i) hist_.push_back(g_.image_token);
         }
         const cudaError_t e0 = cudaStreamSynchronize(stream_);
@@ -1123,25 +1610,122 @@ public:
         return {};
     }
 
+    bool recompute_full_head_if_pruned(std::string& err) {
+        if (!head_pruned_ || head_rows_ <= 0) return true;
+#if defined(BASALT_HIP)
+        const int E = g_.n_embd;
+        if (tp2_) {
+            cudaSetDevice(dev0_);
+            if (opt_tp2_head_fuse_scatter_) {
+                if (opt_soa_head_ && m_.head_q8_soa() != nullptr) {
+                    q8_soa_head_scatter_decode_hip(m_.head_q8_soa(), head_xq_, logits_, E, (int) m_.head_v0(),
+                                                   head_rows_, g_.logit_softcap, g_.n_vocab, 0, stream_);
+                } else {
+                    q8_0_mmvq_softcap_scatter_chunked(m_.head(), head_xq_, logits_, E, (int) m_.head_v0(),
+                                                      head_rows_, g_.logit_softcap, g_.n_vocab, 0, stream_);
+                }
+            } else {
+                q8_0_mmvq_chunked(m_.head(), head_xq_, logits_p0_, E, (int) m_.head_v0(), head_rows_, stream_);
+                comm_.head_store_rank0(logits_p0_, logits_, head_rows_, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
+                                       stream_);
+            }
+            cudaSetDevice(dev1_);
+            if (opt_tp2_head_fuse_scatter_) {
+                if (opt_soa_head_ && m_.head_peer_q8_soa() != nullptr) {
+                    q8_soa_head_scatter_decode_hip(m_.head_peer_q8_soa(), peer_.head_xq, logits_, E, (int) m_.head_v1(),
+                                                   head_rows_, g_.logit_softcap, g_.n_vocab, (int) m_.head_v0(),
+                                                   peer_.stream);
+                } else {
+                    q8_0_mmvq_softcap_scatter_chunked(m_.head_peer(), peer_.head_xq, logits_, E,
+                                                      (int) m_.head_v1(), head_rows_, g_.logit_softcap, g_.n_vocab,
+                                                      (int) m_.head_v0(), peer_.stream);
+                }
+                comm_.head_signal_rank1(logits_, head_rows_, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
+                                        peer_.stream);
+            } else {
+                q8_0_mmvq_chunked(m_.head_peer(), peer_.head_xq, peer_.logits_p1, E, (int) m_.head_v1(), head_rows_,
+                                  peer_.stream);
+                comm_.head_push_rank1(peer_.logits_p1, logits_, head_rows_, (int) m_.head_v0(), (int) m_.head_v1(),
+                                      g_.n_vocab, g_.logit_softcap, peer_.stream);
+            }
+            cudaSetDevice(dev0_);
+            comm_.head_wait_rank0(stream_);
+        } else {
+            if (opt_soa_head_ && m_.head_q8_soa() != nullptr) {
+                q8_soa_head_scatter_decode_hip(m_.head_q8_soa(), head_xq_, logits_, E, g_.n_vocab, head_rows_,
+                                               g_.logit_softcap, g_.n_vocab, 0, stream_);
+            } else {
+                q8_0_mmvq_softcap_scatter_chunked(m_.head(), head_xq_, logits_, E, g_.n_vocab, head_rows_,
+                                                  g_.logit_softcap, g_.n_vocab, 0, stream_);
+            }
+        }
+        if (!check(err)) return false;
+        const cudaError_t se0 = cudaStreamSynchronize(stream_);
+        cudaError_t se1 = cudaSuccess;
+        if (tp2_) {
+            cudaSetDevice(dev1_);
+            se1 = cudaStreamSynchronize(peer_.stream);
+            cudaSetDevice(dev0_);
+        }
+        if (se0 != cudaSuccess || se1 != cudaSuccess) {
+            err = "recomputing full head logits failed";
+            return false;
+        }
+#else
+        (void) err;
+#endif
+        head_pruned_ = false;
+        head_mode_last_ = 0;
+        return true;
+    }
+
     // a draw of one row again, with the tokens the mask bans
     model::Result resample_row(int row, const float* bias, int32_t& token) override {
         std::string e;
         if (row < 0 || row >= head_rows_) return {model::Status::Error, "inkling2: the row is not in the last window"};
+        if (!recompute_full_head_if_pruned(e)) return {model::Status::Error, "inkling2: " + e};
         if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, "inkling2: " + e};
         bk::SamplerParams sp = sampling_;
         sp.logit_bias = d_mask_;
         sp.counter += (uint64_t) row;
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
-                          history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, stream_);
+                          history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 32, stream_);
         int32_t t = 0;
-        if (cudaMemcpyAsync(&t, pick_ + 24, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(&t, pick_ + 32, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "inkling2: the masked draw failed"};
         token = t;
         return {};
     }
 
+    model::Result draft_probs(const int32_t* query_tokens, int n, float* out_probs) override {
+        if (n <= 0) return {};
+        if (query_tokens == nullptr || out_probs == nullptr)
+            return {model::Status::Error, "inkling2: invalid draft_probs buffer"};
+        if (n > head_rows_) return {model::Status::Error, "inkling2: no logits for draft_probs"};
+        if (sampling_.greedy || sampling_.temperature <= 0.0f) {
+            for (int i = 0; i < n; ++i)
+                out_probs[i] = (i < (int) picks_.size() && picks_[(size_t) i] == query_tokens[i]) ? 1.0f : 0.0f;
+            return {};
+        }
+        if (head_pruned_ && (head_mode_last_ == 2 || sampling_.top_k <= 0 || sampling_.top_k > 64)) {
+            std::string e;
+            if (!recompute_full_head_if_pruned(e)) return {model::Status::Error, "inkling2: " + e};
+        }
+        int32_t* d_query = pick_ + 48;
+        int32_t* d_dummy = pick_ + 64;
+        if (cudaMemcpyAsync(d_query, query_tokens, (size_t) n * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "inkling2: uploading draft_probs tokens failed"};
+        bk::sample_tokens_probe(logits_, n, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
+                                d_dummy, d_query, n, d_qprob_, stream_);
+        if (cudaMemcpyAsync(out_probs, d_qprob_, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+            cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "inkling2: reading draft_probs failed"};
+        return {};
+    }
+
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
         if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "inkling2: the session keeps the last window's logits only"};
+        if (std::string e; !recompute_full_head_if_pruned(e)) return {model::Status::Error, "inkling2: " + e};
         float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
         int32_t* d_pick = pick_ + 16;
         cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
@@ -1154,6 +1738,7 @@ public:
 
     model::Result copy_logits(int row, float* out) override {
         if (row < 0 || row >= head_rows_) return {model::Status::Error, "inkling2: no logits for that row"};
+        if (std::string e; !recompute_full_head_if_pruned(e)) return {model::Status::Error, "inkling2: " + e};
         if (cudaMemcpy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "inkling2: copying the logits failed"};
         return {};
@@ -1169,7 +1754,24 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override { return dspark_.draft_begin(anchor, pos, n, stream_); }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
-        return dspark_.draft_end(ids, conf, max_n, n, need, stream_);
+#if defined(BASALT_HIP)
+        if (tp2_ && opt_tp2_par_launch_) {
+            std::string e;
+            if (!par_launch_.wait(e)) return {model::Status::Error, "inkling2: " + e};
+        }
+#endif
+        model::Result r = dspark_.draft_end(ids, conf, max_n, n, need, stream_);
+#if defined(BASALT_HIP)
+        if (tp2_ && dspark_.on()) {
+            cudaSetDevice(dev1_);
+            const cudaError_t pe = cudaStreamSynchronize(peer_.stream);
+            cudaSetDevice(dev0_);
+            if (pe != cudaSuccess && r.ok()) {
+                return {model::Status::Error, std::string("inkling2: the drafter peer stream failed: ") + cudaGetErrorString(pe)};
+            }
+        }
+#endif
+        return r;
     }
 
     // ---- conversations: the full-attention visits' cells by position (save_cells / restore_cells), the window rings and
@@ -1649,7 +2251,7 @@ private:
         } else
 #endif
         if (!full && !msgs) {
-            bk::native_q8_0_mmvq(w.proj, xq_[0], y_, E, kProj, rows, stream_);
+            q8_0_mmvq_chunked(w.proj, xq_[0], y_, E, kProj, rows, stream_);
         } else {
             // the three products in one launch, each row range with its own input (the same bits as three calls)
             bk::Q80Segments sg;
@@ -1658,7 +2260,7 @@ private:
             sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
             sg.x[0] = xq_[0], sg.x[1] = xq_[1], sg.x[2] = xq_[2];
             sg.y[0] = y_, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_0_mmvq_segments(w.proj, sg, E, rows, stream_);
+            q8_0_mmvq_segments_chunked(w.proj, sg, E, rows, stream_);
         }
         // a window of up to kGuessRows rows: the experts guessed for this visit beside the visit before's router (each row's
         // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
@@ -1715,11 +2317,11 @@ private:
             Q8SoaOutDirectPush no_push;
             q8_soa_out_decode_hip(w.out_q8_soa, xo_, o_, kOutRows, rows, no_push, stream_);
         } else {
-            bk::native_q8_0_mmvq(w.out, xo_, o_, kOutRows, E, rows, stream_);
+            q8_0_mmvq_chunked(w.out, xo_, o_, kOutRows, E, rows, stream_);
         }
 #else
         attention_window(ap, aa, rows, max_keys, att_scr_, stream_);
-        bk::native_q8_0_mmvq(w.out, xo_, o_, kOutRows, E, rows, stream_);
+        q8_0_mmvq_chunked(w.out, xo_, o_, kOutRows, E, rows, stream_);
 #endif
 #if !defined(BASALT_HIP)
         // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
@@ -1752,7 +2354,7 @@ private:
 #if defined(BASALT_HIP)
         const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
         const bool router_geom_ok = (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 &&
-                                     rows >= 1 && rows <= 8 && ex_done_ != nullptr);
+                                     rows >= 1 && rows <= kDecodeRows && ex_done_ != nullptr);
         const bool fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr);
         const bool fuse_pa_router = opt_fuse_post_attn_router_ && router_geom_ok && (msgs == nullptr);
         const bool fused_router = fuse_ctrl_router || fuse_pa_router;
@@ -1778,6 +2380,7 @@ private:
             rf.rec_blobs = nullptr;
             rf.rec_n = nullptr;
             rf.bias_pct = 100;
+            rf.moe_tail_tau = opt_flash_moe_tail_tau_;
         }
         if (fuse_pa_router) {
             post_attn_router_hip(pa, rf, rows, stream_);
@@ -1837,11 +2440,12 @@ private:
                                   ex_rows_, stream_);
 #else
         if (!fused_router) {
-            if (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= 8 && ex_done_) {
+            if (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= kDecodeRows && ex_done_) {
                 router_moe_plan_ep2_balanced(nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
                                              g_.expert_scale, btab, /*rank=*/-1, rlog_, ids_, rw_, ex_ptr_, ex_start_,
                                              ex_ng_, ex_dst_, ex_tok_, /*owner_mask=*/nullptr, ex_done_, stream_,
-                                             ex_tally_ + (size_t) l * g_.n_expert, nullptr, nullptr);
+                                             ex_tally_ + (size_t) l * g_.n_expert, nullptr, nullptr,
+                                             opt_flash_moe_tail_tau_);
             } else {
                 bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
                 moe_plan(ids_, rows, g_.n_used, g_.n_expert, btab, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_,
@@ -1890,7 +2494,8 @@ private:
 
     // The forward of `rows` rows at positions pos0.. (tokens, or host embedding rows when `emb` is set, which must stay
     // as they are until the window's sync); then the head over the last `head` rows (0: none).
-    bool forward(const int32_t* tokens, const float* emb, int rows, int64_t pos0, int head, std::string& err) {
+    bool forward(const int32_t* tokens, const float* emb, int rows, int64_t pos0, int head, int head_mode,
+                 int head_top_k, std::string& err) {
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
         // the tokens and positions through a ring of pinned slots: a slot is written again once its copy has run
@@ -1934,41 +2539,905 @@ private:
 #endif
         while (full_keys < pos0 + rows) full_keys <<= 1;
         full_keys = std::min<int64_t>(full_keys, m_.context());
-        if (!layers(rows, head, full_keys, embed_in_graph, err) || !check(err)) return false;
+        if (!layers(rows, head, full_keys, embed_in_graph, head_mode, head_top_k, err) || !check(err)) return false;
         dspark_.note(pos0, rows);   // DSPARK HOOK: the host's record of the rows the drafter took
         return true;
     }
 
+    struct BatchCtx {
+        int rank = -1;   // -1: 1-GPU; 0/1: TP2 rank
+        int dev = 0;
+        cudaStream_t stream = nullptr;
+        std::vector<VisitCache>* const* slot_vc = nullptr;
+        float* const* role = nullptr;
+        float *mix = nullptr, *msg = nullptr, *ctrl_scr = nullptr, *nrm = nullptr;
+        float *y = nullptr, *q = nullptr, *r = nullptr, *sink = nullptr, *o = nullptr, *resid = nullptr, *fin = nullptr;
+        void* att_scr = nullptr;
+        void* const* xq = nullptr;
+        void* xo = nullptr;
+        float* xo_f32 = nullptr;
+        float* const* nrm_qkv = nullptr;
+        void* prep_scr = nullptr;
+        float *rlog = nullptr, *rw = nullptr;
+        int32_t* ids = nullptr;
+        unsigned long long* ex_ptr = nullptr;
+        int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
+        void* ex_scr = nullptr;
+        float* ex_rows = nullptr;
+        uint32_t* ex_owner = nullptr;
+        int32_t* ex_done = nullptr;
+        float* moe_part = nullptr;
+        uint32_t* ex_tally = nullptr;
+        int32_t* pos_d = nullptr;
+    };
+
+    void batch_phase_a(const BatchCtx& bc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
+                       const float* msgs, int n, const int* t_of, const int* off_of, const int64_t* fk_of, int total) {
+        const int l = v.layer;
+#if defined(BASALT_HIP)
+        const LayerWeights& w = (bc.rank == 1) ? m_.peer_layer(l) : m_.layer(l);
+#else
+        const LayerWeights& w = m_.layer(l);
+#endif
+        const bool full = !g_.swa[(size_t) l];
+        const int E = g_.n_embd;
+        const size_t RE = (size_t) total * E;
+        const bool is_tp2 = bc.rank >= 0;
+        const int kv_h = is_tp2 ? (kKvHeads / 2) : kKvHeads;
+        const int nh = kv_h * 3;
+        const int out_w = nh * kHeadDim;
+        const int proj_q = is_tp2 ? (kProjQ / 2) : kProjQ;
+        const int proj_kv = is_tp2 ? (kProjKV / 2) : kProjKV;
+        const int row_k = is_tp2 ? (kRowK / 2) : kRowK;
+        const int row_v = is_tp2 ? (kRowV / 2) : kRowV;
+        const int proj_w = is_tp2 ? (kProj / 2) : kProj;
+        const int off_gate = nh * (kHeadDim + kRel);
+        const float* norms[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
+        const int n_in = full ? 3 : 1;
+#if defined(BASALT_HIP)
+        const bool can_fp8_geom = (E == kWidth && total >= 1 && total <= kDecodeRows);
+        const bool can_soa_geom = can_fp8_geom && total <= opt_soa_dense_max_t_;
+        const bool use_fp8_qkv = can_fp8_geom && opt_fp8_qkv() && w.proj_fp8 && w.proj_fp8_scale;
+        const bool use_soa_qkv = can_soa_geom && !use_fp8_qkv && opt_soa_dense_ && w.proj_q8_soa != nullptr;
+        const bool use_fp8_out = can_fp8_geom && opt_fp8_out() && w.out_fp8 && w.out_fp8_scale;
+        const bool use_soa_out = can_soa_geom && !use_fp8_out && opt_soa_dense_ && w.out_q8_soa != nullptr;
+#else
+        const bool use_fp8_qkv = false, use_soa_qkv = false, use_fp8_out = false, use_soa_out = false;
+        (void) use_soa_qkv;
+        (void) use_soa_out;
+#endif
+        MixNorm mn;
+        for (int i = 0; i < n_blocks; ++i) mn.st.s[mn.st.n++] = blocks[i];
+        mn.st.s[mn.st.n++] = hid;
+        mn.queries = w.attn_query;
+        mn.eps = g_.rms_eps;
+        if (!msgs) {
+            for (int j = 0; j < n_in; ++j) {
+                mn.norm[j] = norms[j];
+                mn.q8[j] = use_fp8_qkv ? nullptr : bc.xq[j];
+#if defined(BASALT_HIP)
+                if (use_fp8_qkv) mn.norm_out_arr[j] = bc.nrm_qkv[j];
+#endif
+            }
+            mix_norm(mn, n_in, total, bc.stream);
+        } else {
+            mn.mix_out = bc.mix;
+            mn.out_stride = (int64_t) RE;
+            mix_norm(mn, n_in, total, bc.stream);
+            CtrlArgs ca;
+            for (int s = 0; s < 3; ++s) {
+                ca.dest[s] = bc.mix + (full ? s : 0) * RE;
+                ca.msg[s] = msgs + s * RE;
+                ca.down[s] = w.ctrl_down[s];
+                ca.up[s] = w.ctrl_gf[s];
+                ca.norm[s] = norms[s];
+                ca.q8[s] = use_fp8_qkv ? nullptr : bc.xq[s];
+#if defined(BASALT_HIP)
+                if (use_fp8_qkv) ca.norm_out_arr[s] = bc.nrm_qkv[s];
+#endif
+            }
+            ca.scratch = bc.ctrl_scr;
+            ca.rank = g_.gate_rank;
+            ca.eps = g_.rms_eps;
+            ca.fuse_mix = false;
+            controllers(ca, 3, total, bc.stream);
+        }
+
+        AttnPrep ap;
+        float* yk = (!full && !msgs) ? (bc.y + proj_q) : (bc.y + (size_t) total * proj_q);
+        float* yv = (!full && !msgs) ? (bc.y + proj_q + proj_kv) : (yk + (size_t) total * proj_kv);
+        ap.yq = bc.y;
+        ap.yk = yk;
+        ap.yv = yv;
+        ap.ldq = (!full && !msgs) ? proj_w : proj_q;
+        ap.ldk = ap.ldv = (!full && !msgs) ? proj_w : proj_kv;
+        ap.pos = bc.pos_d;
+        ap.full = full;
+        ap.k_conv = w.k_conv;
+        ap.v_conv = w.v_conv;
+        ap.q_scale = w.q_clip;
+        ap.r_scale = w.r_clip;
+        ap.qk_clip = g_.qk_clip;
+        ap.rel_clip = g_.rel_clip;
+        ap.eps = g_.rms_eps;
+        ap.log_floor = g_.log_floor;
+        ap.log_alpha = g_.log_alpha;
+        ap.fp8 = m_.cache_fp8();
+        ap.kv_heads = kv_h;
+
+#if defined(BASALT_HIP)
+        if (use_fp8_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            fp8_qkv_prep_decode_hip(w.proj_fp8, w.proj_fp8_scale,
+                                    bc.nrm_qkv[0], seg_inputs ? bc.nrm_qkv[1] : bc.nrm_qkv[0],
+                                    seg_inputs ? bc.nrm_qkv[2] : bc.nrm_qkv[0],
+                                    seg_inputs, ap, total, /*fuse_prep=*/false, bc.prep_scr, bc.stream);
+        } else if (use_soa_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            q8_soa_qkv_prep_decode_hip(w.proj_q8_soa,
+                                       bc.xq[0], seg_inputs ? bc.xq[1] : bc.xq[0], seg_inputs ? bc.xq[2] : bc.xq[0],
+                                       seg_inputs, ap, total, /*fuse_prep=*/false, bc.prep_scr, bc.stream);
+        } else
+#endif
+        if (!full && !msgs) {
+            q8_0_mmvq_chunked(w.proj, bc.xq[0], bc.y, E, proj_w, total, bc.stream);
+        } else {
+            bk::Q80Segments sg;
+            sg.n = 3;
+            sg.row0[0] = 0, sg.row0[1] = row_k, sg.row0[2] = row_v;
+            sg.n_out[0] = proj_q, sg.n_out[1] = sg.n_out[2] = proj_kv;
+            sg.x[0] = bc.xq[0], sg.x[1] = bc.xq[1], sg.x[2] = bc.xq[2];
+            sg.y[0] = bc.y, sg.y[1] = yk, sg.y[2] = yv;
+            q8_0_mmvq_segments_chunked(w.proj, sg, E, total, bc.stream);
+        }
+
+        const size_t q8_xo_stride = (size_t) out_w / 32 * 36;
+        for (int i = 0; i < n; ++i) {
+            const int off = off_of[i];
+            const int Ti = t_of[i];
+            const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+            AttnPrep api = ap;
+            api.yq = ap.yq + (size_t) off * ap.ldq;
+            api.yk = ap.yk + (size_t) off * ap.ldk;
+            api.yv = ap.yv + (size_t) off * ap.ldv;
+            api.pos = bc.pos_d + off;
+            api.k_ring = ci.k_ring;
+            api.v_ring = ci.v_ring;
+            api.k_cache = ci.k;
+            api.v_cache = ci.v;
+            api.cap = ci.cap;
+            api.q = bc.q + (size_t) off * (nh * kHeadDim);
+            api.r = bc.r + (size_t) off * (nh * kRel);
+            api.sink = bc.sink + (size_t) off * nh;
+
+            AttnArgs aai;
+            aai.q = api.q;
+            aai.r = api.r;
+            aai.sink = api.sink;
+            aai.rel_table = w.rel_table;
+            aai.pos = api.pos;
+            aai.k_cache = ci.k;
+            aai.v_cache = ci.v;
+            aai.cap = ci.cap;
+            aai.fp8 = m_.cache_fp8();
+            aai.window = ci.ring ? g_.window : 0;
+            aai.scale = 1.0f / std::sqrt((float) kHeadDim);
+            aai.gate = api.yq + off_gate;
+            aai.gate_ld = api.ldq;
+            aai.q8 = use_fp8_out ? nullptr : (static_cast<uint8_t*>(bc.xo) + (size_t) off * q8_xo_stride);
+            aai.kv_heads = kv_h;
+#if defined(BASALT_HIP)
+            const int64_t max_keys = ci.ring ? std::min<int64_t>((int64_t) g_.window, fk_of[i]) : fk_of[i];
+#else
+            const int64_t max_keys = ci.ring ? (int64_t) g_.window : fk_of[i];
+#endif
+            if (use_fp8_out) {
+                decode_prepare(api, Ti, bc.stream);
+                attention_decode(aai, Ti, max_keys, bc.att_scr, bc.xo_f32 + (size_t) off * out_w, bc.stream);
+            } else {
+                attention_window(api, aai, Ti, max_keys, bc.att_scr, bc.stream);
+            }
+        }
+
+#if defined(BASALT_HIP)
+        if (use_fp8_out) {
+            Fp8OutDirectPush no_push;
+            fp8_out_decode_hip(w.out_fp8, w.out_fp8_scale, bc.xo_f32, bc.o, out_w, total, no_push, bc.stream);
+        } else if (use_soa_out) {
+            Q8SoaOutDirectPush no_push;
+            q8_soa_out_decode_hip(w.out_q8_soa, bc.xo, bc.o, out_w, total, no_push, bc.stream);
+        } else {
+            q8_0_mmvq_chunked(w.out, bc.xo, bc.o, out_w, E, total, bc.stream);
+        }
+        if (is_tp2) comm_.allreduce_decode(bc.rank, bc.o, bc.o, total * E, bc.stream);
+#else
+        q8_0_mmvq_chunked(w.out, bc.xo, bc.o, out_w, E, total, bc.stream);
+#endif
+    }
+
+    void batch_phase_b(const BatchCtx& bc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
+                       const float* msgs, int n, const int* t_of, const int* off_of, int total) {
+        const int l = v.layer;
+#if defined(BASALT_HIP)
+        const LayerWeights& w = (bc.rank == 1) ? m_.peer_layer(l) : m_.layer(l);
+#else
+        const LayerWeights& w = m_.layer(l);
+#endif
+        const int E = g_.n_embd;
+        const size_t RE = (size_t) total * E;
+        const bool is_tp2 = bc.rank >= 0;
+#if defined(BASALT_HIP)
+        const bool use_fp8_moe = (E == kWidth && g_.n_ff_exp == 1152 && total >= 1 && total <= kDecodeRows) &&
+                                 opt_fp8_moe_ && w.experts_fp8 && w.blob_table_fp8;
+        const bool rep_ep2 = is_tp2 && m_.tp2_replicated_experts();
+        const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
+#else
+        const bool use_fp8_moe = false;
+#endif
+        const size_t q8_E_stride = (size_t) E / 32 * 36;
+        for (int i = 0; i < n; ++i) {
+            const int off = off_of[i];
+            const int Ti = t_of[i];
+            const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+            PostAttn pa;
+            pa.o = bc.o + (size_t) off * E;
+            pa.pos = bc.pos_d + off;
+            pa.taps = w.attn_post_conv;
+            pa.ring = ci.a_ring;
+            pa.hid = hid + (size_t) off * E;
+            pa.boundary = g_.boundary(l);
+            pa.resid = bc.resid + (size_t) off * E;
+            for (int b = 0; b < n_blocks; ++b) pa.blocks[pa.n_blocks++] = blocks[b] + (size_t) off * E;
+            pa.query = w.ffn_query;
+            pa.norm = w.ffn_norm;
+            pa.eps = g_.rms_eps;
+            pa.q8 = use_fp8_moe ? nullptr : (static_cast<uint8_t*>(bc.xq[0]) + (size_t) off * q8_E_stride);
+            pa.norm_out = bc.nrm + (size_t) off * E;
+            if (msgs) pa.mix_out = bc.mix + (size_t) off * E;
+            post_attn(pa, Ti, bc.stream);
+        }
+        uint32_t* tally_ptr = bc.ex_tally ? (bc.ex_tally + (size_t) l * g_.n_expert) : nullptr;
+        bool fuse_ctrl_router = false;
+#if defined(BASALT_HIP)
+        const bool router_geom_ok = (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 &&
+                                     total >= 1 && total <= kDecodeRows && bc.ex_done != nullptr);
+        fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr) && (!is_tp2 || rep_ep2);
+        RouterFuseArgs rf;
+        if (fuse_ctrl_router) {
+            rf.gate = w.router;
+            rf.bias = w.router_bias;
+            rf.k = g_.n_used;
+            rf.weight_scale = g_.expert_scale;
+            rf.blobs = btab;
+            rf.rank = is_tp2 ? bc.rank : -1;
+            rf.logits = bc.rlog;
+            rf.ids = bc.ids;
+            rf.rw = bc.rw;
+            rf.ptr = bc.ex_ptr;
+            rf.start = bc.ex_start;
+            rf.n_groups = bc.ex_ng;
+            rf.dst = bc.ex_dst;
+            rf.tok = bc.ex_tok;
+            rf.owner_mask = is_tp2 ? bc.ex_owner : nullptr;
+            rf.done_cnt = bc.ex_done;
+            rf.tally = tally_ptr;
+            rf.rec_blobs = nullptr;
+            rf.rec_n = nullptr;
+            rf.bias_pct = is_tp2 ? 0 : 100;
+            rf.moe_tail_tau = opt_flash_moe_tail_tau_;
+        }
+#endif
+        if (msgs) {
+            CtrlArgs ca;
+            ca.dest[0] = bc.mix;
+            ca.msg[0] = msgs + 3 * RE;
+            ca.down[0] = w.ctrl_down[3];
+            ca.up[0] = w.ctrl_gf[3];
+            ca.norm[0] = w.ffn_norm;
+            ca.q8[0] = use_fp8_moe ? nullptr : bc.xq[0];
+            ca.norm_out = bc.nrm;
+            ca.scratch = bc.ctrl_scr;
+            ca.rank = g_.gate_rank;
+            ca.eps = g_.rms_eps;
+#if defined(BASALT_HIP)
+            if (fuse_ctrl_router) {
+                ca.router = rf;
+                ca.fuse_router = true;
+            }
+#endif
+            controllers(ca, 1, total, bc.stream);
+        }
+#if defined(BASALT_HIP)
+        if (!fuse_ctrl_router) {
+            if (router_geom_ok && (!is_tp2 || rep_ep2)) {
+                router_moe_plan_ep2_balanced(bc.nrm, w.router, w.router_bias, total, g_.n_used, g_.n_expert,
+                                             g_.expert_scale, btab, is_tp2 ? bc.rank : -1, bc.rlog, bc.ids, bc.rw,
+                                             bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok,
+                                             is_tp2 ? bc.ex_owner : nullptr, bc.ex_done, bc.stream, tally_ptr, nullptr,
+                                             nullptr, opt_flash_moe_tail_tau_);
+            } else {
+                bk::RouterArgs ra;
+                ra.n_expert = g_.n_expert;
+                ra.n_embd = E;
+                ra.k = g_.n_used;
+                ra.weight_scale = g_.expert_scale;
+                ra.gate = bk::RouterGate::Sigmoid;
+                bk::router(bc.nrm, w.router, w.router_bias, total, ra, bc.rlog, bc.ids, bc.rw, bc.stream);
+                if (rep_ep2) {
+                    moe_plan_ep2_balanced(bc.ids, total, g_.n_used, g_.n_expert, btab, bc.rank, bc.ex_ptr, bc.ex_start,
+                                          bc.ex_ng, bc.ex_dst, bc.ex_tok, bc.ex_owner, bc.stream, tally_ptr, nullptr,
+                                          nullptr);
+                } else {
+                    moe_plan(bc.ids, total, g_.n_used, g_.n_expert, btab, bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst,
+                             bc.ex_tok, bc.stream, tally_ptr, nullptr, nullptr);
+                }
+            }
+        }
+        const int pairs = total * g_.n_used;
+        const int n_local_ex = (!is_tp2 || rep_ep2) ? g_.n_expert
+                                                    : (bc.rank ? m_.tp2_n1_experts() : m_.tp2_n0_experts());
+        const int grid_groups = std::min(pairs, n_local_ex);
+        if (use_fp8_moe) {
+            fp8_moe_coda_decode_hip(bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok, grid_groups, pairs,
+                                    bc.nrm, bc.ex_scr, bc.ex_rows, g_.gate_softcap, g_.up_softcap, bc.stream);
+        } else if (w.nvfp4_soa_) {
+            nvfp4_soa_moe_decode_hip(bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok, grid_groups, pairs,
+                                     bc.xq[0], bc.ex_scr, bc.ex_rows, g_.gate_softcap, g_.up_softcap, bc.stream);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gate_softcap = g_.gate_softcap;
+            L.up_softcap = g_.up_softcap;
+            bk::native_expert_grouped(L, bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok, grid_groups, pairs,
+                                      bc.xq[0], bc.ex_scr, bc.ex_rows, bc.stream);
+        }
+#else
+        bk::RouterArgs ra;
+        ra.n_expert = g_.n_expert;
+        ra.n_embd = E;
+        ra.k = g_.n_used;
+        ra.weight_scale = g_.expert_scale;
+        ra.gate = bk::RouterGate::Sigmoid;
+        bk::router(bc.nrm, w.router, w.router_bias, total, ra, bc.rlog, bc.ids, bc.rw, bc.stream);
+        moe_plan(bc.ids, total, g_.n_used, g_.n_expert, w.blob_table, bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst,
+                 bc.ex_tok, bc.stream, tally_ptr, nullptr, nullptr);
+        bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+        L.gate_softcap = g_.gate_softcap;
+        L.up_softcap = g_.up_softcap;
+        const int pairs = total * g_.n_used;
+        bk::native_expert_grouped(L, bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok,
+                                  std::min(pairs, g_.n_expert), pairs, bc.xq[0], bc.ex_scr, bc.ex_rows, bc.stream);
+#endif
+    }
+
+    void batch_phase_c(const BatchCtx& bc, const Visit& v, float* out, float* tap, int n, const int* t_of,
+                       const int* off_of, int total) {
+        const int l = v.layer;
+        const int E = g_.n_embd;
+#if defined(BASALT_HIP)
+        const LayerWeights& w = (bc.rank == 1) ? m_.peer_layer(l) : m_.layer(l);
+        if (bc.rank >= 0) {
+            const uint32_t* owner_mask =
+                (m_.tp2_replicated_experts() || m_.tp2_asym_experts()) ? bc.ex_owner : nullptr;
+            moe_combine_ep2(bc.ex_rows, bc.rw, bc.ids, total, g_.n_used, bc.rank, bc.moe_part, bc.stream, owner_mask);
+            comm_.allreduce_decode(bc.rank, bc.moe_part, bc.moe_part, total * E, bc.stream);
+            for (int i = 0; i < n; ++i) {
+                const int off = off_of[i];
+                const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+                float* tap_i = (bc.rank == 0 && tap) ? (tap + (size_t) off * E) : nullptr;
+                moe_post_conv_decode(bc.moe_part + (size_t) off * E, bc.pos_d + off, w.ffn_post_conv, ci.m_ring,
+                                     bc.resid + (size_t) off * E, t_of[i], out + (size_t) off * E, tap_i,
+                                     bc.stream);
+            }
+            return;
+        }
+#else
+        const LayerWeights& w = m_.layer(l);
+        (void) total;
+#endif
+        for (int i = 0; i < n; ++i) {
+            const int off = off_of[i];
+            const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+            MoeFinish mf;
+            mf.rows = bc.ex_rows + (size_t) off * g_.n_used * E;
+            mf.w = bc.rw + (size_t) off * g_.n_used;
+            mf.k = g_.n_used;
+            mf.pos = bc.pos_d + off;
+            mf.taps = w.ffn_post_conv;
+            mf.ring = ci.m_ring;
+            mf.resid = bc.resid + (size_t) off * E;
+            mf.out = out + (size_t) off * E;
+            mf.tap = tap ? (tap + (size_t) off * E) : nullptr;
+            moe_finish(mf, t_of[i], bc.stream);
+        }
+    }
+
+    bool forward_batch(Session* const* ss, const model::DecodeRequest* reqs, const int* t_of, const int* off_of,
+                       const int64_t* fk_of, int n, int total, int head, int head_mode, int head_top_k,
+                       std::string& err) {
+        const int E = g_.n_embd;
+        const size_t RE = (size_t) total * E;
+        const int slot = (int) (stage_n_++ % kStage);
+        cudaSetDevice(dev0_);
+        cudaEventSynchronize(stage_ev_[slot]);
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            cudaSetDevice(dev1_);
+            cudaEventSynchronize(peer_.stage_ev[slot]);
+            cudaSetDevice(dev0_);
+        }
+#endif
+        int32_t* io = io_h_ + (size_t) slot * 2 * kMaxRows;
+        for (int i = 0; i < n; ++i) {
+            const int off = off_of[i];
+            const int Ti = t_of[i];
+            for (int t = 0; t < Ti; ++t) {
+                io[off + t] = reqs[i].tokens[t];
+                io[kMaxRows + off + t] = (int32_t) (reqs[i].pos + t);
+            }
+        }
+        cudaMemcpyAsync(io_d_, io, (size_t) 2 * kMaxRows * 4, cudaMemcpyHostToDevice, stream_);
+        cudaEventRecord(stage_ev_[slot], stream_);
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            cudaSetDevice(dev1_);
+            cudaMemcpyAsync(peer_.io_d, io, (size_t) 2 * kMaxRows * 4, cudaMemcpyHostToDevice, peer_.stream);
+            cudaEventRecord(peer_.stage_ev[slot], peer_.stream);
+            cudaSetDevice(dev0_);
+        }
+#endif
+        std::vector<VisitCache>* vc0[kMaxRows];
+        for (int i = 0; i < n; ++i) vc0[i] = &ss[i]->vc_;
+        BatchCtx b0;
+        b0.dev = dev0_;
+        b0.stream = stream_;
+        b0.slot_vc = vc0;
+        b0.role = role_;
+        b0.mix = mix_;
+        b0.msg = msg_;
+        b0.ctrl_scr = ctrl_scr_;
+        b0.nrm = nrm_;
+        b0.y = y_;
+        b0.q = q_;
+        b0.r = r_;
+        b0.sink = sink_;
+        b0.o = o_;
+        b0.resid = resid_;
+        b0.fin = fin_;
+        b0.att_scr = att_scr_;
+        b0.xq = xq_;
+        b0.xo = xo_;
+        b0.rlog = rlog_;
+        b0.rw = rw_;
+        b0.ids = ids_;
+        b0.ex_ptr = ex_ptr_;
+        b0.ex_start = ex_start_;
+        b0.ex_ng = ex_ng_;
+        b0.ex_dst = ex_dst_;
+        b0.ex_tok = ex_tok_;
+        b0.ex_scr = ex_scr_;
+        b0.ex_rows = ex_rows_;
+        b0.ex_tally = ex_tally_;
+        b0.pos_d = pos_d_;
+#if defined(BASALT_HIP)
+        b0.xo_f32 = xo_f32_;
+        b0.nrm_qkv = nrm_qkv_;
+        b0.prep_scr = prep_scr_;
+        b0.ex_owner = ex_owner_;
+        b0.ex_done = ex_done_;
+        b0.moe_part = moe_part_;
+        auto run_tp2_rank = [&](int rank, const BatchCtx& bc) {
+            bk::PdlScope pdl(true);
+            if (rank == 0) {
+                bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, total, E, emb_, stream_);
+                bk::rms_norm_rows(emb_, m_.embed_norm(), total, E, g_.rms_eps, buf(Buf::X0), stream_);
+            } else {
+                bk::iq_embed_rows(kTypeBF16, m_.embedding_peer(), (size_t) E * 2, peer_.tok_d, total, E, peer_.emb,
+                                  peer_.stream);
+                bk::rms_norm_rows(peer_.emb, m_.embed_norm_peer(), total, E, g_.rms_eps, peer_.role[(int) Buf::X0],
+                                  peer_.stream);
+            }
+            const float* blocks[kMaxMix];
+            bool tapped_in = false;
+            const bool tapped = dspark_.on();
+            for (size_t si = 0; si < walk_.steps.size(); ++si) {
+                const Step& s = walk_.steps[si];
+                const Visit& v = g_.visits[(size_t) s.visit];
+                const float* msgs = nullptr;
+                if (s.msgs) {
+                    if (v.layer == g_.loop_start) tp2_step_msgs(rank_ctx(rank), s, total);
+                    const size_t moff = (size_t) (v.layer - g_.loop_start) * kStreams * RE;
+                    msgs = bc.msg + moff;
+                }
+                for (int i = 0; i < s.n_blocks; ++i) blocks[i] = bc.role[(int) s.blocks[i]];
+                float* tap = nullptr;
+                if (rank == 0) {
+                    if (int k = dspark_.slot_of_visit(s.visit); k >= 0 && !tapped_in)
+                        cudaMemcpyAsync(dspark_.tap(k), buf(s.hid), RE * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (si + 1 < walk_.steps.size()) {
+                        const Step& nx = walk_.steps[si + 1];
+                        if (int k = dspark_.slot_of_visit(nx.visit); k >= 0 && nx.hid == s.out) tap = dspark_.tap(k);
+                    }
+                    tapped_in = tap != nullptr;
+                }
+                batch_phase_a(bc, v, bc.role[(int) s.hid], blocks, s.n_blocks, msgs, n, t_of, off_of, fk_of, total);
+                batch_phase_b(bc, v, bc.role[(int) s.hid], blocks, s.n_blocks, msgs, n, t_of, off_of, total);
+                batch_phase_c(bc, v, bc.role[(int) s.out], tap, n, t_of, off_of, total);
+            }
+            if (rank == 0) {
+                if (head > 0 || tapped) {
+                    tp2_final_head_rank0_pre(total, head, tapped, /*skip_head_mix=*/false, /*commit_dspark=*/false,
+                                             head_mode, head_top_k);
+                    if (tapped) {
+                        for (int i = 0; i < n; ++i) {
+                            const float* taps[kDsTargets];
+                            for (int k = 0; k < kDsTargets; ++k) taps[k] = dspark_.tap(k) + (size_t) off_of[i] * E;
+                            ss[i]->dspark_.commit_from(taps, pos_d_ + off_of[i], t_of[i], stream_);
+                        }
+                    }
+                    if (head > 0) comm_.head_wait_rank0(stream_);
+                }
+            } else if (head > 0) {
+                tp2_final_head_rank1(total, head, /*skip_head_mix=*/false, head_mode, head_top_k);
+            }
+        };
+#endif
+        auto run_1gpu = [&]() {
+            bk::PdlScope pdl(true);
+            bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, total, E, emb_, stream_);
+            bk::rms_norm_rows(emb_, m_.embed_norm(), total, E, g_.rms_eps, buf(Buf::X0), stream_);
+            const float* blocks[kMaxMix];
+            bool tapped_in = false;
+            const bool tapped = dspark_.on();
+            for (size_t si = 0; si < walk_.steps.size(); ++si) {
+                const Step& s = walk_.steps[si];
+                const Visit& v = g_.visits[(size_t) s.visit];
+                const float* msgs = nullptr;
+                if (s.msgs) {
+                    if (v.layer == g_.loop_start) {
+                        const int core = g_.loop_end - g_.loop_start;
+                        MixNorm mm;
+                        mm.st.s[mm.st.n++] = buf(s.bank[0]);
+                        mm.st.s[mm.st.n++] = buf(s.bank[1]);
+                        mm.queries = m_.msg_queries();
+                        mm.mix_out = msg_;
+                        mm.out_stride = (int64_t) RE;
+                        mix_norm(mm, core * kStreams, total, stream_);
+                    }
+                    msgs = msg_ + (size_t) (v.layer - g_.loop_start) * kStreams * RE;
+                }
+                for (int i = 0; i < s.n_blocks; ++i) blocks[i] = buf(s.blocks[i]);
+                if (int k = dspark_.slot_of_visit(s.visit); k >= 0 && !tapped_in)
+                    cudaMemcpyAsync(dspark_.tap(k), buf(s.hid), RE * 4, cudaMemcpyDeviceToDevice, stream_);
+                float* tap = nullptr;
+                if (si + 1 < walk_.steps.size()) {
+                    const Step& nx = walk_.steps[si + 1];
+                    if (int k = dspark_.slot_of_visit(nx.visit); k >= 0 && nx.hid == s.out) tap = dspark_.tap(k);
+                }
+                tapped_in = tap != nullptr;
+                batch_phase_a(b0, v, buf(s.hid), blocks, s.n_blocks, msgs, n, t_of, off_of, fk_of, total);
+                batch_phase_b(b0, v, buf(s.hid), blocks, s.n_blocks, msgs, n, t_of, off_of, total);
+                batch_phase_c(b0, v, buf(s.out), tap, n, t_of, off_of, total);
+            }
+            if (head > 0 || tapped) {
+                MixNorm hn;
+                for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = buf(walk_.blocks[i]);
+                hn.st.s[hn.st.n++] = buf(walk_.final_hid);
+                hn.queries = m_.output_query();
+                hn.norm[0] = m_.output_norm();
+                hn.q8[0] = xq_[0];
+                hn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
+                hn.eps = g_.rms_eps;
+                mix_norm(hn, 1, total, stream_);
+                if (tapped) {
+                    for (int i = 0; i < n; ++i) {
+                        const float* taps[kDsTargets];
+                        for (int k = 0; k < kDsTargets; ++k) taps[k] = dspark_.tap(k) + (size_t) off_of[i] * E;
+                        ss[i]->dspark_.commit_from(taps, pos_d_ + off_of[i], t_of[i], stream_);
+                    }
+                }
+                if (head > 0) {
+#if defined(BASALT_HIP)
+                    const size_t q8_row = (size_t) E / 32 * 36;
+                    if (head_mode != 0 && head_xq_ != nullptr) {
+                        cudaMemcpyAsync(head_xq_, xq_[0], (size_t) head * q8_row, cudaMemcpyDeviceToDevice, stream_);
+                    }
+                    if (g_.logit_softcap > 0.f) {
+                        if (head_mode == 2 && m_.head_2bit() != nullptr && m_.head_q8_soa() != nullptr &&
+                            head_scr_ != nullptr) {
+                            q8_soa_head_screen_decode_hip(m_.head_2bit(), m_.head_q8_soa(), xq_[0], logits_, E,
+                                                          g_.n_vocab, head, head_top_k, opt_flash_screen_margin_,
+                                                          g_.logit_softcap, g_.n_vocab, 0, head_scr_, stream_);
+                        } else if (head_mode == 1 && m_.head_q8_p() != nullptr && m_.head_q8_soa() != nullptr &&
+                                   head_scr_ != nullptr) {
+                            q8_soa_head_two_stage_decode_hip(m_.head_q8_p(), m_.head_q8_soa(), xq_[0], logits_, E,
+                                                             g_.n_vocab, head, head_top_k, g_.logit_softcap,
+                                                             g_.n_vocab, 0, head_scr_, stream_);
+                        } else if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_q8_soa() != nullptr) {
+                            q8_soa_head_scatter_decode_hip(m_.head_q8_soa(), xq_[0], logits_, E, g_.n_vocab, head,
+                                                           g_.logit_softcap, g_.n_vocab, 0, stream_);
+                        } else {
+                            q8_0_mmvq_softcap_scatter_chunked(m_.head(), xq_[0], logits_, E, g_.n_vocab, head,
+                                                              g_.logit_softcap, g_.n_vocab, 0, stream_);
+                        }
+                    } else {
+                        q8_0_mmvq_chunked(m_.head(), xq_[0], logits_, E, g_.n_vocab, head, stream_);
+                        softcap(logits_, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
+                    }
+#else
+                    q8_0_mmvq_chunked(m_.head(), xq_[0], logits_, E, g_.n_vocab, head, stream_);
+                    softcap(logits_, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
+#endif
+                }
+            }
+        };
+
+        BatchGraphKey bkey;
+        bkey.n = n;
+        bkey.want_head = (head > 0);
+        bkey.head_mode = head_mode;
+        bkey.head_top_k = (head_mode == 0) ? 0 : std::clamp(head_top_k, 1, 64);
+        bkey.tapped = dspark_.on();
+        for (int i = 0; i < n; ++i) {
+            bkey.sess[(size_t) i] = reinterpret_cast<uintptr_t>(ss[i]);
+            bkey.t[(size_t) i] = static_cast<uint8_t>(t_of[i]);
+            bkey.fk[(size_t) i] = fk_of[i];
+        }
+
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            b0.rank = 0;
+            b0.ex_tally = m_.spill().any() ? ex_tally_ : nullptr;
+            std::vector<VisitCache>* vc1[kMaxRows];
+            for (int i = 0; i < n; ++i) vc1[i] = &ss[i]->peer_.vc;
+            BatchCtx b1{1, dev1_, peer_.stream, vc1, peer_.role, peer_.mix, peer_.msg, peer_.ctrl_scr, peer_.nrm,
+                        peer_.y, peer_.q, peer_.r, peer_.sink, peer_.o, peer_.resid, peer_.fin, peer_.att_scr,
+                        peer_.xq, peer_.xo, peer_.xo_f32, peer_.nrm_qkv, peer_.prep_scr, peer_.rlog, peer_.rw,
+                        peer_.ids, peer_.ex_ptr, peer_.ex_start, peer_.ex_ng, peer_.ex_dst, peer_.ex_tok,
+                        peer_.ex_scr, peer_.ex_rows, peer_.ex_owner, peer_.ex_done, peer_.moe_part,
+                        m_.spill().any() ? peer_.ex_tally : nullptr, peer_.pos_d};
+
+            auto run_tp2_lockstep = [&]() {
+                bk::PdlScope pdl(true);
+                cudaSetDevice(dev0_);
+                bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, total, E, emb_, stream_);
+                bk::rms_norm_rows(emb_, m_.embed_norm(), total, E, g_.rms_eps, buf(Buf::X0), stream_);
+                cudaSetDevice(dev1_);
+                bk::iq_embed_rows(kTypeBF16, m_.embedding_peer(), (size_t) E * 2, peer_.tok_d, total, E, peer_.emb,
+                                  peer_.stream);
+                bk::rms_norm_rows(peer_.emb, m_.embed_norm_peer(), total, E, g_.rms_eps, peer_.role[(int) Buf::X0],
+                                  peer_.stream);
+                cudaSetDevice(dev0_);
+
+                const float *blocks0[kMaxMix], *blocks1[kMaxMix];
+                bool tapped_in = false;
+                const bool tapped = dspark_.on();
+                for (size_t si = 0; si < walk_.steps.size(); ++si) {
+                    const Step& s = walk_.steps[si];
+                    const Visit& v = g_.visits[(size_t) s.visit];
+                    const float *msgs0 = nullptr, *msgs1 = nullptr;
+                    if (s.msgs) {
+                        if (v.layer == g_.loop_start) {
+                            cudaSetDevice(dev0_);
+                            tp2_step_msgs(rank_ctx(0), s, total);
+                            cudaSetDevice(dev1_);
+                            tp2_step_msgs(rank_ctx(1), s, total);
+                        }
+                        const size_t moff = (size_t) (v.layer - g_.loop_start) * kStreams * RE;
+                        msgs0 = b0.msg + moff;
+                        msgs1 = b1.msg + moff;
+                    }
+                    for (int i = 0; i < s.n_blocks; ++i) {
+                        blocks0[i] = b0.role[(int) s.blocks[i]];
+                        blocks1[i] = b1.role[(int) s.blocks[i]];
+                    }
+                    cudaSetDevice(dev0_);
+                    if (int k = dspark_.slot_of_visit(s.visit); k >= 0 && !tapped_in)
+                        cudaMemcpyAsync(dspark_.tap(k), buf(s.hid), RE * 4, cudaMemcpyDeviceToDevice, stream_);
+                    float* tap = nullptr;
+                    if (si + 1 < walk_.steps.size()) {
+                        const Step& nx = walk_.steps[si + 1];
+                        if (int k = dspark_.slot_of_visit(nx.visit); k >= 0 && nx.hid == s.out) tap = dspark_.tap(k);
+                    }
+                    tapped_in = tap != nullptr;
+
+                    batch_phase_a(b0, v, b0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, n, t_of, off_of, fk_of, total);
+                    cudaSetDevice(dev1_);
+                    batch_phase_a(b1, v, b1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, n, t_of, off_of, fk_of, total);
+
+                    cudaSetDevice(dev0_);
+                    batch_phase_b(b0, v, b0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, n, t_of, off_of, total);
+                    cudaSetDevice(dev1_);
+                    batch_phase_b(b1, v, b1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, n, t_of, off_of, total);
+
+                    cudaSetDevice(dev0_);
+                    batch_phase_c(b0, v, b0.role[(int) s.out], tap, n, t_of, off_of, total);
+                    cudaSetDevice(dev1_);
+                    batch_phase_c(b1, v, b1.role[(int) s.out], nullptr, n, t_of, off_of, total);
+                }
+                cudaSetDevice(dev0_);
+                if (head > 0 || tapped) {
+                    tp2_final_head_rank0_pre(total, head, tapped, /*skip_head_mix=*/false, /*commit_dspark=*/false,
+                                             head_mode, head_top_k);
+                    if (tapped) {
+                        for (int i = 0; i < n; ++i) {
+                            const float* taps[kDsTargets];
+                            for (int k = 0; k < kDsTargets; ++k) taps[k] = dspark_.tap(k) + (size_t) off_of[i] * E;
+                            ss[i]->dspark_.commit_from(taps, pos_d_ + off_of[i], t_of[i], stream_);
+                        }
+                    }
+                    if (head > 0) {
+                        cudaSetDevice(dev1_);
+                        tp2_final_head_rank1(total, head, /*skip_head_mix=*/false, head_mode, head_top_k);
+                        cudaSetDevice(dev0_);
+                        comm_.head_wait_rank0(stream_);
+                    }
+                }
+            };
+
+            auto launch_tp2_graphs = [&](const core::CapturedGraph& cg0, const core::CapturedGraph& cg1) -> bool {
+                if (opt_tp2_par_launch_) {
+                    if (!par_launch_.submit_captured(cg1, peer_.stream, err)) return false;
+                    const bool ok0 = cg0.launch(stream_, err);
+                    std::string err1;
+                    const bool ok1 = par_launch_.wait(err1);
+                    if (!ok0) return false;
+                    if (!ok1) {
+                        err = std::move(err1);
+                        return false;
+                    }
+                    return check(err);
+                }
+                if (!cg0.launch(stream_, err)) return false;
+                cudaSetDevice(dev1_);
+                const bool ok1 = cg1.launch(peer_.stream, err);
+                cudaSetDevice(dev0_);
+                return ok1 && check(err);
+            };
+
+            if (!opt_batch_graphs_ || batch_seen_.insert(bkey).second) {
+                run_tp2_lockstep();
+                return check(err);
+            }
+            auto it = batch_graphs_.find(bkey);
+            if (it != batch_graphs_.end()) {
+                batch_graph_lru_[bkey] = ++batch_graph_tick_;
+                return launch_tp2_graphs(it->second, peer_.batch_graphs.at(bkey));
+            }
+            if (batch_graphs_.size() >= kMaxBatchGraphs) {
+                auto victim_it = batch_graph_lru_.begin();
+                for (auto cur_it = batch_graph_lru_.begin(); cur_it != batch_graph_lru_.end(); ++cur_it) {
+                    if (cur_it->second < victim_it->second) victim_it = cur_it;
+                }
+                if (victim_it != batch_graph_lru_.end()) {
+                    const BatchGraphKey vkey = victim_it->first;
+                    (void) cudaStreamSynchronize(stream_);
+                    cudaSetDevice(dev1_);
+                    (void) cudaStreamSynchronize(peer_.stream);
+                    cudaSetDevice(dev0_);
+                    batch_graphs_.erase(vkey);
+                    cudaSetDevice(dev1_);
+                    peer_.batch_graphs.erase(vkey);
+                    cudaSetDevice(dev0_);
+                    batch_graph_lru_.erase(victim_it);
+                }
+            }
+            core::CapturedGraph g0, g1;
+            std::string cap_err;
+            cudaSetDevice(dev0_);
+            bool cap_ok = g0.begin(stream_, cap_err);
+            if (cap_ok) {
+                run_tp2_rank(0, b0);
+                cap_ok = g0.end(stream_, cap_err);
+            }
+            if (cap_ok) {
+                cudaSetDevice(dev1_);
+                cap_ok = g1.begin(peer_.stream, cap_err);
+                if (cap_ok) {
+                    run_tp2_rank(1, b1);
+                    cap_ok = g1.end(peer_.stream, cap_err);
+                }
+                cudaSetDevice(dev0_);
+            }
+            if (!cap_ok) {
+                (void) cudaGetLastError();
+                opt_batch_graphs_ = false;
+                basalt::log::warn("basalt inkling2", "batch graph capture failed (%s); falling back to direct batch",
+                                  cap_err.c_str());
+                run_tp2_lockstep();
+                return check(err);
+            }
+            auto& cg0 = batch_graphs_.emplace(bkey, std::move(g0)).first->second;
+            cudaSetDevice(dev1_);
+            auto& cg1 = peer_.batch_graphs.emplace(bkey, std::move(g1)).first->second;
+            cudaSetDevice(dev0_);
+            batch_graph_lru_[bkey] = ++batch_graph_tick_;
+            return launch_tp2_graphs(cg0, cg1);
+        }
+#endif
+        if (!opt_batch_graphs_ || batch_seen_.insert(bkey).second) {
+            run_1gpu();
+            return check(err);
+        }
+        auto it = batch_graphs_.find(bkey);
+        if (it != batch_graphs_.end()) {
+            batch_graph_lru_[bkey] = ++batch_graph_tick_;
+            return it->second.launch(stream_, err) && check(err);
+        }
+        if (batch_graphs_.size() >= kMaxBatchGraphs) {
+            auto victim_it = batch_graph_lru_.begin();
+            for (auto cur_it = batch_graph_lru_.begin(); cur_it != batch_graph_lru_.end(); ++cur_it) {
+                if (cur_it->second < victim_it->second) victim_it = cur_it;
+            }
+            if (victim_it != batch_graph_lru_.end()) {
+                (void) cudaStreamSynchronize(stream_);
+                batch_graphs_.erase(victim_it->first);
+                batch_graph_lru_.erase(victim_it);
+            }
+        }
+        core::CapturedGraph g;
+        std::string cap_err;
+        if (g.begin(stream_, cap_err)) {
+            run_1gpu();
+            if (g.end(stream_, cap_err)) {
+                auto& cg = batch_graphs_.emplace(bkey, std::move(g)).first->second;
+                batch_graph_lru_[bkey] = ++batch_graph_tick_;
+                return cg.launch(stream_, err) && check(err);
+            }
+        }
+        (void) cudaGetLastError();
+        opt_batch_graphs_ = false;
+        basalt::log::warn("basalt inkling2", "batch graph capture failed (%s); falling back to direct batch",
+                          cap_err.c_str());
+        run_1gpu();
+        return check(err);
+    }
+
     // The layers and the head of a window of `rows` rows: replayed from its shape's graph, captured on the shape's second
     // window (its first runs direct, outside a capture).
-    bool layers(int rows, int head, int64_t full_keys, bool embed_in_graph, std::string& err) {
-        const uint64_t key =
-            ((uint64_t) full_keys << 17) | ((uint64_t) (embed_in_graph ? 1 : 0) << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    bool layers(int rows, int head, int64_t full_keys, bool embed_in_graph, int head_mode, int head_top_k,
+                std::string& err) {
+        const int key_topk = (head_mode == 0) ? 0 : std::clamp(head_top_k, 1, 64);
+        const uint64_t key = ((uint64_t) full_keys << 26) | ((uint64_t) key_topk << 19) |
+                             ((uint64_t) head_mode << 17) | ((uint64_t) (embed_in_graph ? 1 : 0) << 16) |
+                             ((uint64_t) head << 8) | (uint64_t) rows;
 #if defined(BASALT_HIP)
         if (tp2_) {
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
+                const auto& cg1 = peer_.graphs.at(key);
+                if (opt_tp2_par_launch_) {
+                    if (!par_launch_.submit_captured(cg1, peer_.stream, err)) return false;
+                    const bool ok0 = it->second.launch(stream_, err);
+                    std::string err1;
+                    const bool ok1 = par_launch_.wait(err1);
+                    if (!ok0) return false;
+                    if (!ok1) {
+                        err = std::move(err1);
+                        return false;
+                    }
+                    return true;
+                }
                 if (!it->second.launch(stream_, err)) return false;
                 cudaSetDevice(dev1_);
-                const bool ok = peer_.graphs.at(key).launch(peer_.stream, err);
+                const bool ok = cg1.launch(peer_.stream, err);
                 cudaSetDevice(dev0_);
                 return ok;
             }
             if (direct_.insert(key).second) {
-                visits_and_head_tp2_lockstep(rows, head, full_keys, embed_in_graph);
+                visits_and_head_tp2_lockstep(rows, head, full_keys, embed_in_graph, head_mode, head_top_k);
                 return true;
             }
             core::CapturedGraph g0, g1;
             cudaSetDevice(dev0_);
             if (!g0.begin(stream_, err)) return false;
-            visits_and_head_tp2_rank(0, rows, head, full_keys, embed_in_graph);
+            visits_and_head_tp2_rank(0, rows, head, full_keys, embed_in_graph, head_mode, head_top_k);
             if (!g0.end(stream_, err)) return false;
             cudaSetDevice(dev1_);
             if (!g1.begin(peer_.stream, err)) {
                 cudaSetDevice(dev0_);
                 return false;
             }
-            visits_and_head_tp2_rank(1, rows, head, full_keys, embed_in_graph);
+            visits_and_head_tp2_rank(1, rows, head, full_keys, embed_in_graph, head_mode, head_top_k);
             if (!g1.end(peer_.stream, err)) {
                 cudaSetDevice(dev0_);
                 return false;
@@ -1978,6 +3447,18 @@ private:
             cudaSetDevice(dev1_);
             auto& cg1 = peer_.graphs.emplace(key, std::move(g1)).first->second;
             cudaSetDevice(dev0_);
+            if (opt_tp2_par_launch_) {
+                if (!par_launch_.submit_captured(cg1, peer_.stream, err)) return false;
+                const bool ok0 = cg0.launch(stream_, err);
+                std::string err1;
+                const bool ok1 = par_launch_.wait(err1);
+                if (!ok0) return false;
+                if (!ok1) {
+                    err = std::move(err1);
+                    return false;
+                }
+                return true;
+            }
             if (!cg0.launch(stream_, err)) return false;
             cudaSetDevice(dev1_);
             const bool ok = cg1.launch(peer_.stream, err);
@@ -1988,12 +3469,12 @@ private:
         auto it = graphs_.find(key);
         if (it != graphs_.end()) return it->second.launch(stream_, err);
         if (direct_.insert(key).second) {
-            body(rows, head, full_keys, embed_in_graph);
+            body(rows, head, full_keys, embed_in_graph, head_mode, head_top_k);
             return true;
         }
         core::CapturedGraph g;
         if (!g.begin(stream_, err)) return false;
-        body(rows, head, full_keys, embed_in_graph);
+        body(rows, head, full_keys, embed_in_graph, head_mode, head_top_k);
         if (!g.end(stream_, err)) return false;
         return graphs_.emplace(key, std::move(g)).first->second.launch(stream_, err);
     }
@@ -2144,7 +3625,7 @@ private:
                                        rc.xq[0], seg_inputs ? rc.xq[1] : rc.xq[0], seg_inputs ? rc.xq[2] : rc.xq[0],
                                        seg_inputs, ap, rows, fuse_qkv_prep, rc.prep_scr, rc.stream);
         } else if (!full && !msgs) {
-            bk::native_q8_0_mmvq(w.proj, rc.xq[0], rc.y, E, kProj_h, rows, rc.stream);
+            q8_0_mmvq_chunked(w.proj, rc.xq[0], rc.y, E, kProj_h, rows, rc.stream);
         } else {
             bk::Q80Segments sg;
             sg.n = 3;
@@ -2152,7 +3633,7 @@ private:
             sg.n_out[0] = kProjQ_h, sg.n_out[1] = sg.n_out[2] = kProjKV_h;
             sg.x[0] = rc.xq[0], sg.x[1] = rc.xq[1], sg.x[2] = rc.xq[2];
             sg.y[0] = rc.y, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_0_mmvq_segments(w.proj, sg, E, rows, rc.stream);
+            q8_0_mmvq_segments_chunked(w.proj, sg, E, rows, rc.stream);
         }
 
         AttnArgs aa;
@@ -2212,7 +3693,7 @@ private:
             }
             q8_soa_out_decode_hip(w.out_q8_soa, rc.xo, rc.o, kOutH, rows, push, rc.stream);
         } else {
-            bk::native_q8_0_mmvq(w.out, rc.xo, rc.o, kOutH, E, rows, rc.stream);
+            q8_0_mmvq_chunked(w.out, rc.xo, rc.o, kOutH, E, rows, rc.stream);
         }
         if (rows > kDecodeRows) comm_.allreduce_decode(rc.rank, rc.o, rc.o, rows * E, rc.stream);
         return use_direct_push;
@@ -2232,7 +3713,7 @@ private:
         const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
         uint32_t* tally_ptr = m_.spill().any() ? (rc.ex_tally + (size_t) l * g_.n_expert) : nullptr;
         const bool router_geom_ok = rep_ep2 && E == 2304 && g_.n_expert == 128 &&
-                                    g_.n_used <= 16 && rows >= 1 && rows <= 8 && rc.ex_done != nullptr;
+                                    g_.n_used <= 16 && rows >= 1 && rows <= kDecodeRows && rc.ex_done != nullptr;
         const bool fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr);
         const bool fuse_pa_router = opt_fuse_post_attn_router_ && router_geom_ok && (msgs == nullptr);
         const bool fused_router = fuse_ctrl_router || fuse_pa_router;
@@ -2258,6 +3739,7 @@ private:
             rf.rec_blobs = nullptr;
             rf.rec_n = nullptr;
             rf.bias_pct = 0;
+            rf.moe_tail_tau = opt_flash_moe_tail_tau_;
         }
 
         PostAttn pa;
@@ -2299,11 +3781,11 @@ private:
         }
 
         if (!fused_router) {
-            if (rep_ep2 && E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= 8) {
+            if (rep_ep2 && E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= kDecodeRows) {
                 router_moe_plan_ep2_balanced(rc.nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
                                              g_.expert_scale, btab, rc.rank, rc.rlog, rc.ids, rc.rw, rc.ex_ptr,
                                              rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok, rc.ex_owner, rc.ex_done,
-                                             rc.stream, tally_ptr, nullptr, nullptr);
+                                             rc.stream, tally_ptr, nullptr, nullptr, opt_flash_moe_tail_tau_);
             } else {
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert;
@@ -2323,9 +3805,8 @@ private:
             }
         }
         const int pairs = rows * g_.n_used;
-        const int n_local_ex = rep_ep2 ? (g_.n_expert / 2) : (rc.rank ? m_.tp2_n1_experts() : m_.tp2_n0_experts());
-        const int grid_groups = rep_ep2 ? std::min(std::max(1, (pairs + 1) / 2), n_local_ex)
-                                        : std::min(pairs, n_local_ex);
+        const int n_local_ex = rep_ep2 ? g_.n_expert : (rc.rank ? m_.tp2_n1_experts() : m_.tp2_n0_experts());
+        const int grid_groups = std::min(pairs, n_local_ex);
         if (use_fp8_moe) {
             fp8_moe_coda_decode_hip(rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok,
                                     grid_groups, pairs, rc.nrm, rc.ex_scr, rc.ex_rows,
@@ -2407,7 +3888,8 @@ private:
         }
     }
 
-    void tp2_final_head_rank0_pre(int rows, int head, bool tapped, bool skip_head_mix = false) {
+    void tp2_final_head_rank0_pre(int rows, int head, bool tapped, bool skip_head_mix = false,
+                                  bool commit_dspark = true, int head_mode = 0, int head_top_k = 0) {
         const int E = g_.n_embd;
         const int first = (tapped || skip_head_mix) ? 0 : rows - head, n_fin = rows - first;
         if (!skip_head_mix) {
@@ -2424,26 +3906,38 @@ private:
         if (head > 0) {
             const size_t q8_row = (size_t) E / 32 * 36;
             const uint8_t* x_head = (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row;
-            if (opt_tp2_head_fuse_scatter_) {
+            if (head_mode != 0 && head_xq_ != nullptr) {
+                cudaMemcpyAsync(head_xq_, x_head, (size_t) head * q8_row, cudaMemcpyDeviceToDevice, stream_);
+            }
+            if (head_mode == 2 && m_.head_2bit() != nullptr && m_.head_q8_soa() != nullptr && head_scr_ != nullptr) {
+                q8_soa_head_screen_decode_hip(m_.head_2bit(), m_.head_q8_soa(), x_head, logits_, E,
+                                              (int) m_.head_v0(), head, head_top_k, opt_flash_screen_margin_,
+                                              g_.logit_softcap, g_.n_vocab, 0, head_scr_, stream_);
+            } else if (head_mode == 1 && m_.head_q8_p() != nullptr && m_.head_q8_soa() != nullptr &&
+                       head_scr_ != nullptr) {
+                q8_soa_head_two_stage_decode_hip(m_.head_q8_p(), m_.head_q8_soa(), x_head, logits_, E,
+                                                 (int) m_.head_v0(), head, head_top_k, g_.logit_softcap, g_.n_vocab,
+                                                 0, head_scr_, stream_);
+            } else if (opt_tp2_head_fuse_scatter_) {
                 if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_q8_soa() != nullptr) {
                     q8_soa_head_scatter_decode_hip(
                         m_.head_q8_soa(), x_head, logits_, E, (int) m_.head_v0(), head, g_.logit_softcap, g_.n_vocab,
                         0, stream_);
                 } else {
-                    bk::native_q8_0_mmvq_softcap_scatter(
+                    q8_0_mmvq_softcap_scatter_chunked(
                         m_.head(), x_head, logits_, E, (int) m_.head_v0(), head, g_.logit_softcap, g_.n_vocab, 0,
                         stream_);
                 }
             } else {
-                bk::native_q8_0_mmvq(m_.head(), x_head, logits_p0_, E, (int) m_.head_v0(), head, stream_);
+                q8_0_mmvq_chunked(m_.head(), x_head, logits_p0_, E, (int) m_.head_v0(), head, stream_);
                 comm_.head_store_rank0(logits_p0_, logits_, head, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
                                        stream_);
             }
         }
-        if (tapped) dspark_.commit(pos_d_, rows, stream_);
+        if (tapped && commit_dspark) dspark_.commit(pos_d_, rows, stream_);
     }
 
-    void tp2_final_head_rank1(int rows, int head, bool skip_head_mix = false) {
+    void tp2_final_head_rank1(int rows, int head, bool skip_head_mix = false, int head_mode = 0, int head_top_k = 0) {
         if (head <= 0) return;
         const int E = g_.n_embd;
         const int first = rows - head;
@@ -2460,19 +3954,35 @@ private:
         }
         const size_t q8_row = (size_t) E / 32 * 36;
         const uint8_t* x_head = (const uint8_t*) peer_.xq[0] + (size_t) (skip_head_mix ? first : 0) * q8_row;
-        if (opt_tp2_head_fuse_scatter_) {
+        if (head_mode != 0 && peer_.head_xq != nullptr) {
+            cudaMemcpyAsync(peer_.head_xq, x_head, (size_t) head * q8_row, cudaMemcpyDeviceToDevice, peer_.stream);
+        }
+        if (head_mode == 2 && m_.head_peer_2bit() != nullptr && m_.head_peer_q8_soa() != nullptr &&
+            peer_.head_scr != nullptr) {
+            q8_soa_head_screen_decode_hip(m_.head_peer_2bit(), m_.head_peer_q8_soa(), x_head, logits_, E,
+                                          (int) m_.head_v1(), head, head_top_k, opt_flash_screen_margin_,
+                                          g_.logit_softcap, g_.n_vocab, (int) m_.head_v0(), peer_.head_scr,
+                                          peer_.stream);
+            comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
+        } else if (head_mode == 1 && m_.head_peer_q8_p() != nullptr && m_.head_peer_q8_soa() != nullptr &&
+                   peer_.head_scr != nullptr) {
+            q8_soa_head_two_stage_decode_hip(m_.head_peer_q8_p(), m_.head_peer_q8_soa(), x_head, logits_, E,
+                                             (int) m_.head_v1(), head, head_top_k, g_.logit_softcap, g_.n_vocab,
+                                             (int) m_.head_v0(), peer_.head_scr, peer_.stream);
+            comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
+        } else if (opt_tp2_head_fuse_scatter_) {
             if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_peer_q8_soa() != nullptr) {
                 q8_soa_head_scatter_decode_hip(
                     m_.head_peer_q8_soa(), x_head, logits_, E, (int) m_.head_v1(), head, g_.logit_softcap, g_.n_vocab,
                     (int) m_.head_v0(), peer_.stream);
             } else {
-                bk::native_q8_0_mmvq_softcap_scatter(
+                q8_0_mmvq_softcap_scatter_chunked(
                     m_.head_peer(), x_head, logits_, E, (int) m_.head_v1(), head, g_.logit_softcap, g_.n_vocab,
                     (int) m_.head_v0(), peer_.stream);
             }
             comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
         } else {
-            bk::native_q8_0_mmvq(m_.head_peer(), x_head, peer_.logits_p1, E, (int) m_.head_v1(), head, peer_.stream);
+            q8_0_mmvq_chunked(m_.head_peer(), x_head, peer_.logits_p1, E, (int) m_.head_v1(), head, peer_.stream);
             comm_.head_push_rank1(peer_.logits_p1, logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
                                   g_.logit_softcap, peer_.stream);
         }
@@ -2490,7 +4000,8 @@ private:
         mix_norm(mm, core * kStreams, rows, rc.stream);
     }
 
-    void visits_and_head_tp2_lockstep(int rows, int head, int64_t full_keys, bool embed_in_graph) {
+    void visits_and_head_tp2_lockstep(int rows, int head, int64_t full_keys, bool embed_in_graph, int head_mode,
+                                      int head_top_k) {
         bk::PdlScope pdl(true);
         const RankCtx r0 = rank_ctx(0), r1 = rank_ctx(1);
         const int E = g_.n_embd;
@@ -2569,17 +4080,18 @@ private:
             return;
         }
         cudaSetDevice(dev0_);
-        tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head0);
+        tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head0, /*commit_dspark=*/true, head_mode, head_top_k);
         if (head > 0) {
             cudaSetDevice(dev1_);
-            tp2_final_head_rank1(rows, head, fused_final_head1);
+            tp2_final_head_rank1(rows, head, fused_final_head1, head_mode, head_top_k);
             cudaSetDevice(dev0_);
             comm_.head_wait_rank0(stream_);
         }
         cudaSetDevice(dev0_);
     }
 
-    void visits_and_head_tp2_rank(int rank, int rows, int head, int64_t full_keys, bool embed_in_graph) {
+    void visits_and_head_tp2_rank(int rank, int rows, int head, int64_t full_keys, bool embed_in_graph, int head_mode,
+                                  int head_top_k) {
         bk::PdlScope pdl(true);
         const RankCtx rc = rank_ctx(rank);
         const int E = g_.n_embd;
@@ -2627,19 +4139,20 @@ private:
         }
         if (rank == 0) {
             if (head <= 0 && !tapped) return;
-            tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head);
+            tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head, /*commit_dspark=*/true, head_mode,
+                                     head_top_k);
             if (head > 0) comm_.head_wait_rank0(stream_);
         } else {
-            tp2_final_head_rank1(rows, head, fused_final_head);
+            tp2_final_head_rank1(rows, head, fused_final_head, head_mode, head_top_k);
         }
     }
 #endif
 
     // Launches only: the visits, then the head. Each kernel may start while the one before it finishes (it waits for it
     // before reading what it wrote), so a product streams its first weights during the glue before it.
-    void body(int rows, int head, int64_t full_keys, bool embed_in_graph) {
+    void body(int rows, int head, int64_t full_keys, bool embed_in_graph, int head_mode, int head_top_k) {
         ra_on_ = pf_on_ = false;
-        visits_and_head(rows, head, full_keys, embed_in_graph);
+        visits_and_head(rows, head, full_keys, embed_in_graph, head_mode, head_top_k);
         if (ra_on_) {   // the side streams join the window's
             cudaEventRecord(ra_join_, ra_st_);
             cudaStreamWaitEvent(stream_, ra_join_, 0);
@@ -2650,7 +4163,7 @@ private:
         }
     }
 
-    void visits_and_head(int rows, int head, int64_t full_keys, bool embed_in_graph) {
+    void visits_and_head(int rows, int head, int64_t full_keys, bool embed_in_graph, int head_mode, int head_top_k) {
         bk::PdlScope pdl(true);
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
@@ -2759,21 +4272,35 @@ private:
 #if defined(BASALT_HIP)
         if (g_.logit_softcap > 0.f) {
             const uint8_t* x_head = (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row;
-            if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_q8_soa() != nullptr) {
+            if (head_mode != 0 && head_xq_ != nullptr) {
+                cudaMemcpyAsync(head_xq_, x_head, (size_t) head * q8_row, cudaMemcpyDeviceToDevice, stream_);
+            }
+            if (head_mode == 2 && m_.head_2bit() != nullptr && m_.head_q8_soa() != nullptr && head_scr_ != nullptr) {
+                q8_soa_head_screen_decode_hip(m_.head_2bit(), m_.head_q8_soa(), x_head, logits_, E, g_.n_vocab, head,
+                                              head_top_k, opt_flash_screen_margin_, g_.logit_softcap, g_.n_vocab, 0,
+                                              head_scr_, stream_);
+            } else if (head_mode == 1 && m_.head_q8_p() != nullptr && m_.head_q8_soa() != nullptr &&
+                       head_scr_ != nullptr) {
+                q8_soa_head_two_stage_decode_hip(m_.head_q8_p(), m_.head_q8_soa(), x_head, logits_, E, g_.n_vocab,
+                                                 head, head_top_k, g_.logit_softcap, g_.n_vocab, 0, head_scr_,
+                                                 stream_);
+            } else if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_q8_soa() != nullptr) {
                 q8_soa_head_scatter_decode_hip(
                     m_.head_q8_soa(), x_head, logits_, E, g_.n_vocab, head, g_.logit_softcap, g_.n_vocab, 0, stream_);
             } else {
-                bk::native_q8_0_mmvq_softcap_scatter(
+                q8_0_mmvq_softcap_scatter_chunked(
                     m_.head(), x_head, logits_, E, g_.n_vocab, head, g_.logit_softcap, g_.n_vocab, 0, stream_);
             }
         } else {
-            bk::native_q8_0_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_, E, g_.n_vocab, head,
-                                 stream_);
+            q8_0_mmvq_chunked(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_, E, g_.n_vocab, head,
+                              stream_);
             softcap(logits_, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
         }
 #else
-        bk::native_q8_0_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_, E, g_.n_vocab, head,
-                             stream_);
+        (void) head_mode;
+        (void) head_top_k;
+        q8_0_mmvq_chunked(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_, E, g_.n_vocab, head,
+                          stream_);
         softcap(logits_, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
 #endif
     }
@@ -2814,7 +4341,9 @@ private:
         return true;
     }
 
-    bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
+    bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err,
+              cudaStream_t custom_stream = nullptr, bool sync = true) {
+        cudaStream_t st = custom_stream ? custom_stream : stream_;
         bk::SamplerParams sp;
         if (r.sampling) sp = *r.sampling;
         else sp.greedy = true;
@@ -2834,13 +4363,13 @@ private:
                 }
                 d_hist_len_ = n;
             }
-            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
         }
         sampling_ = sp;
-        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, stream_);
+        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
         picks_.assign((size_t) rows, 0);
-        if (cudaMemcpyAsync(picks_.data(), pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess) {
+        if (cudaMemcpyAsync(picks_.data(), pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            (sync && cudaStreamSynchronize(st) != cudaSuccess)) {
             err = "the pick failed";
             return false;
         }
@@ -2850,7 +4379,28 @@ private:
     InklingModel& m_;
     const Geometry& g_;
     int dev0_ = 0;
+    struct BatchGraphKey {
+        int n = 0;
+        bool want_head = false;
+        int head_mode = 0;
+        int head_top_k = 0;
+        bool tapped = false;
+        std::array<uintptr_t, kMaxRows> sess{};
+        std::array<uint8_t, kMaxRows> t{};
+        std::array<int64_t, kMaxRows> fk{};
+        bool operator<(const BatchGraphKey& o) const {
+            return std::tie(n, want_head, head_mode, head_top_k, tapped, sess, t, fk) <
+                   std::tie(o.n, o.want_head, o.head_mode, o.head_top_k, o.tapped, o.sess, o.t, o.fk);
+        }
+    };
+    static constexpr size_t kMaxBatchGraphs = 128;
 #if defined(BASALT_HIP)
+    static bool dspark_peer_launch_cb(void* ctx, int peer_dev, void* peer_stream, void* graph_exec) {
+        auto* self = static_cast<Session*>(ctx);
+        if (!self || peer_dev != self->dev1_ || !self->opt_tp2_par_launch_) return false;
+        return self->par_launch_.submit_raw(static_cast<cudaGraphExec_t>(graph_exec),
+                                            static_cast<cudaStream_t>(peer_stream));
+    }
     bool opt_fp8_qkv() const { return opt_fp8_dense_ == 1 || opt_fp8_dense_ == 2; }
     bool opt_fp8_out() const { return opt_fp8_dense_ == 1 || opt_fp8_dense_ == 3; }
 
@@ -2859,6 +4409,7 @@ private:
         std::vector<void*> bufs;
         std::vector<VisitCache> vc;
         std::map<uint64_t, core::CapturedGraph> graphs;
+        std::map<BatchGraphKey, core::CapturedGraph> batch_graphs;
         float* role[kBufs] = {};
         float* emb = nullptr;
         float *mix = nullptr, *msg = nullptr, *ctrl_scr = nullptr, *nrm = nullptr;
@@ -2879,6 +4430,8 @@ private:
         int32_t* ex_done = nullptr;
         float* moe_part = nullptr;
         float* logits_p1 = nullptr;
+        void* head_scr = nullptr;
+        void* head_xq = nullptr;
         uint32_t* ex_tally = nullptr;
         unsigned long long* rec_blobs = nullptr;
         int32_t* rec_n = nullptr;
@@ -2899,8 +4452,17 @@ private:
     bool opt_tp2_head_fuse_scatter_ = true;
     bool opt_soa_head_ = true;
     bool opt_tp2_fuse_moe_mix_ = true;
+    bool opt_tp2_par_launch_ = false;
+    bool opt_two_stage_head_ = true;
+    bool opt_flash_screen_head_ = false;
+    float opt_flash_screen_margin_ = 4.0f;
+    float opt_flash_moe_tail_tau_ = 0.0f;
+    void* head_scr_ = nullptr;
+    void* head_xq_ = nullptr;
+    ParPeerLaunch par_launch_;
     Tp2Comm comm_;
     PeerState peer_;
+    cudaEvent_t draft_ev1_ = nullptr;
     float* xo_f32_ = nullptr;
     float* nrm_qkv_[3] = {};
     void* prep_scr_ = nullptr;
@@ -2910,15 +4472,23 @@ private:
     int32_t* ex_done_ = nullptr;
 #endif
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t draft_ev0_ = nullptr;
     std::vector<void*> bufs_, pinned_;
     KvXferStaging* kv_staging_ = nullptr;
     bool opt_tp2_fast_kv_xfer_ = true;
+    bool opt_batch_graphs_ = true;
+    int opt_batch_rows_ = kMaxRows;
+    float* d_qprob_ = nullptr;
     std::vector<VisitCache> vc_;
     std::unique_ptr<PromptRunner> prompt_;   // PROMPT HOOK
     DsparkHook dspark_;                      // DSPARK HOOK
     Walk walk_;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: rows, head rows, the full visits' launch bound
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::map<BatchGraphKey, core::CapturedGraph> batch_graphs_;
+    std::map<BatchGraphKey, uint64_t> batch_graph_lru_;
+    uint64_t batch_graph_tick_ = 0;
+    std::set<BatchGraphKey> batch_seen_;
     float* role_[kBufs] = {};
     float* emb_ = nullptr;
     float *mix_ = nullptr, *msg_ = nullptr, *ctrl_scr_ = nullptr, *nrm_ = nullptr, *y_ = nullptr;
@@ -2965,6 +4535,8 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool head_pruned_ = false;
+    int head_mode_last_ = 0;
 };
 
 }  // namespace

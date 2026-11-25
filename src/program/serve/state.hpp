@@ -65,6 +65,8 @@ using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
+void set_session_relaxed_drafting(float p);
+float session_relaxed_drafting();
 
 enum class Flow { proceed, next, quit, error };
 
@@ -311,6 +313,10 @@ public:
         int sk = 0, smatch = 0;
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         bool from_sfx = false;
+        float relax = 0.0f;            ///< --relaxed-drafting / request relax=P (0: exact)
+        bool relax_on = false;         ///< true when slot's sampling admits relaxed draft acceptance
+        bool in_call = false;          ///< true inside tool-call tags (stay exact)
+        int64_t relaxed_kept = 0;
         double acc = 0.6;          ///< drafts accepted per offered, smoothed: who gets the free rows
         int64_t since_draft = 0;   ///< windows since the slot last drafted
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
