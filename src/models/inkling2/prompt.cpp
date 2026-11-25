@@ -1565,8 +1565,6 @@ private:
                     hipMemcpyPeerAsync(ds_.tap(dk) + (size_t) s * kPpMaxChunk * E, dev0_, pp_ds_s1_tmp_[s][(size_t) dk],
                                        dev1_, (size_t) rows * E * 4, p2p_s1_);
                 }
-                cudaEventRecord(ev_tap_sent_[s], p2p_s1_);
-                tap_armed[(size_t) s] = true;
             }
             for (int slot = 0; slot < (int) vc_.size(); ++slot) {
                 if (!pp_slot_stage1_[(size_t) slot]) continue;
@@ -1579,6 +1577,10 @@ private:
                                    static_cast<const uint8_t*>(sh.k) + off, dev1_, bytes, p2p_s1_);
                 hipMemcpyPeerAsync(static_cast<uint8_t*>(local_c.v) + off, dev0_,
                                    static_cast<const uint8_t*>(sh.v) + off, dev1_, bytes, p2p_s1_);
+            }
+            if (ds_.on()) {
+                cudaEventRecord(ev_tap_sent_[s], p2p_s1_);
+                tap_armed[(size_t) s] = true;
             }
 
             // --- GPU 0 DSpark commit (overlaps Stage 0 of chunk k+1!) ---

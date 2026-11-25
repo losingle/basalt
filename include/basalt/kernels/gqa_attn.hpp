@@ -74,6 +74,13 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
                      float* out, void* stream, bool block = false);
+/// Device-position form of `gqa_window_attn` (`pos_dev` holds `pos0` on device for graph capture). When `k_scale` and
+/// `v_scale` are non-null, `k_cache`/`v_cache` hold E4M3 FP8 bytes `[cap][n_kv][head_dim]` with per-`(pos, kv_head)`
+/// FP16 scales `[cap][n_kv]`.
+void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
+                         const int32_t* pos_dev, int T, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
+                         int splits_override, int32_t* tickets, float* out, void* stream, bool block = false,
+                         const uint16_t* k_scale = nullptr, const uint16_t* v_scale = nullptr);
 /// The device whose SM count plans the int8 prompt attention's launch (its key splits, so its rounding); -1 (the default):
 /// the current one.  A card that reads some of the main card's layers plans as the main card, so its rows are the main card's.
 void gqa_prompt_plan_device(int device);

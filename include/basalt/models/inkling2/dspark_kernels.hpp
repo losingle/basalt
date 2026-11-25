@@ -25,12 +25,58 @@ struct DsMixArgs {
     float eps = 1e-6f;
 };
 
+/// External per-target tap row pointers (`taps.p[k]` points to `rows * kWidth` fp32 values on device).
+struct DsTapPtrs {
+    const float* p[kDsTargets] = {};
+};
+
 /// For each of `rows` rows: mix j = rms(sum_k alpha[j][k] f_k) * norm[j], the targets summed in order in fp32, f_k = the
 /// row of target slot k at tap + k * tap_stride + r * kWidth. Mixes 0..2 go to out + j * out_stride + r * kWidth; mix 3
 /// (the Markov head's context) to the ring row of the row's position, fr + (pos[r] % fr_cap) * kWidth. pos3[r] gets
 /// {pos[r], pos[r], pos[r]}, the rotary positions attn_qk_prepare reads.
 void dspark_mix(const float* tap, int64_t tap_stride, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
                 const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream);
+void dspark_mix_ptrs(const DsTapPtrs& taps, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
+                     const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream);
+
+/// DSpark Q/K RMSNorm + NeoX RoPE + KV cache write (FP16 or E4M3 FP8 with per-(pos, kv_head) FP16 scale,
+/// optionally split 4+4 across DEV0 and DEV1 peer VRAM).
+struct DsQkPrepArgs {
+    const float* q = nullptr;
+    const float* k = nullptr;
+    const float* v = nullptr;
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    float eps = 1e-6f;
+    float rope_base = 1e6f;
+    const int32_t* pos = nullptr;
+    int64_t T = 0;
+    int n_head = 0;
+    int n_kv = 8;
+    float* q_out = nullptr;
+    void* k_cache0 = nullptr;
+    void* v_cache0 = nullptr;
+    uint16_t* k_scale0 = nullptr;
+    uint16_t* v_scale0 = nullptr;
+    void* k_cache1 = nullptr;
+    void* v_cache1 = nullptr;
+    uint16_t* k_scale1 = nullptr;
+    uint16_t* v_scale1 = nullptr;
+    int kv_heads0 = 8;
+    int64_t cell0 = 0;
+    int64_t cap = 0;
+    const int32_t* cell0_dev = nullptr;
+    bool fp8 = false;
+    bool peer_local_stage = false;
+};
+void dspark_qk_prepare(const DsQkPrepArgs& a, void* stream);
+
+#if defined(BASALT_HIP)
+void dspark_tp2_attn_prep_push(const float* qr_full, const int32_t* pos_d, int rows, float* q_lo, float* peer_qr,
+                                int32_t* peer_pos, uint32_t* seq_d, uint32_t* peer_flag, void* stream);
+void dspark_tp2_attn_wait_gather(uint32_t* seq_d, const uint32_t* my_flag, const float* attn_lo,
+                                  const float* attn_hi_recv, float* attn_out, int rows, void* stream);
+#endif
 
 /// A block's input rows, its anchor and position read from the device (meta = {anchor, pos0}, so a captured block takes any):
 /// row 0 = rms(embedding row anchor) * embed_norm (BF16 rows, device-readable), rows 1..block-1 = `mask`; pos3[t] =

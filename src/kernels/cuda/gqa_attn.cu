@@ -7,6 +7,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -91,6 +92,8 @@ struct DecSegs {
     int tile0[kMaxSegs + 1] = {};
     const __half* kc[kMaxSegs] = {};
     const __half* vc[kMaxSegs] = {};
+    const uint16_t* ks[kMaxSegs] = {};
+    const uint16_t* vs[kMaxSegs] = {};
     KvInt8 q8[kMaxSegs] = {};
     KvFar far_kv[kMaxSegs] = {};
     Range r[kMaxSegs];
@@ -102,11 +105,22 @@ struct MergeSegs {
 };
 #if defined(__HIP_PLATFORM_AMD__)
 struct FastDec1 {
-    const __half* kc = nullptr;
-    const __half* vc = nullptr;
+    const void* kc = nullptr;
+    const void* vc = nullptr;
+    const uint16_t* ks = nullptr;
+    const uint16_t* vs = nullptr;
     Range r;
     int T = 0;
+    bool nt_load = false;
 };
+
+inline bool gqa_nt_load_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_GQA_NT");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
 #endif
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
@@ -250,7 +264,7 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
 // fp32 accumulate), an online softmax per row over its cells, O = O alpha + P V (P in fp16) on mma; the rows' partials
 // {max, sum, O} go to the merge.  Every row's arithmetic is its own (mma columns and rows never meet), the chunks follow
 // positions and the splits the capacity, so a row's bits are the same at any window width.
-template <int HD, bool I8>
+template <int HD, bool I8, bool FP8_SC = false>
 // (launched through launch_pdl: q and the cache come from the kernels before, read after pdl_wait, so not __restrict__)
 __global__ void __launch_bounds__(128) decode_mma_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs, int n_chunks,
                                                          float scale, float* part_all) {
@@ -270,12 +284,26 @@ __global__ void __launch_bounds__(128) decode_mma_kernel(const float* q_all, int
     const Range r = segs.r[sk];
     const __half* kc = segs.kc[sk];
     const __half* vc = segs.vc[sk];
+    const uint16_t* ksc = segs.ks[sk];
+    const uint16_t* vsc = segs.vs[sk];
     const KvInt8 q8 = segs.q8[sk];
     const KvFar fr = segs.far_kv[sk];
     const float* q = q_all + (int64_t) row0 * n_head * HD;
     float* part = part_all + (int64_t) row0 * n_head * gx * (HD + 2);
     const int M = T * G, m0 = ((int) blockIdx.z - segs.tile0[sk]) * 16;
-    // the chunk's cells [from, to) of K and V as fp16 (int8: code x scale), zero past the last row's cells
+    const auto fp8_to_u4 = [&](uint2 u, float sc) -> uint4 {
+        __half2 h[4];
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&u);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            __nv_fp8_e4m3 q0, q1;
+            q0.__x = b[2 * e];
+            q1.__x = b[2 * e + 1];
+            h[e] = __floats2half2_rn((float) q0 * sc, (float) q1 * sc);
+        }
+        return *reinterpret_cast<uint4*>(h);
+    };
+    // the chunk's cells [from, to) of K and V as fp16 (int8: code x scale, fp8: code x per-head scale), zero past the last row's cells
     const auto load_kv = [&](int64_t c0, int64_t hi_max, int from, int to) {
         const int64_t cell0 = c0 % r.cap;
         for (int idx = tid; idx < CHUNK * HD / 8; idx += 128) {
@@ -287,7 +315,15 @@ __global__ void __launch_bounds__(128) decode_mma_kernel(const float* q_all, int
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
                 const int64_t row = ce * n_kv + kvh;
-                if (q8.k) {
+                if constexpr (FP8_SC) {
+                    const int64_t sc_idx = (int64_t) kvh * r.cap + ce;
+                    const float sk = __half2float(__ushort_as_half(ksc[sc_idx]));
+                    const float sv = __half2float(__ushort_as_half(vsc[sc_idx]));
+                    const uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + row * HD + d8);
+                    const uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + row * HD + d8);
+                    kw = fp8_to_u4(ku, sk);
+                    vw = fp8_to_u4(vu, sv);
+                } else if (q8.k) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     const float sk = __half2float(__ushort_as_half(c8.ks[row * (HD / 64) + d8 / 64]));
                     const float sv = __half2float(__ushort_as_half(c8.vs[row * (HD / 64) + d8 / 64]));
@@ -314,7 +350,7 @@ __global__ void __launch_bounds__(128) decode_mma_kernel(const float* q_all, int
     // the next chunk's cells are fetched into registers while this one is computed (the same values, the same order of
     // arithmetic: only when the loads are issued changes); an int8 cache's codes take the first two words
     constexpr int NI = CHUNK * HD / 8 / 128;
-    using Word = std::conditional_t<I8, uint2, uint4>;
+    using Word = std::conditional_t<I8 || FP8_SC, uint2, uint4>;
     Word pk[NI], pv[NI];
     uint16_t psk[NI], psv[NI];
     unsigned pmask = 0;
@@ -329,7 +365,13 @@ __global__ void __launch_bounds__(128) decode_mma_kernel(const float* q_all, int
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
                 const int64_t row = ce * n_kv + kvh;
-                if constexpr (I8) {
+                if constexpr (FP8_SC) {
+                    const int64_t sc_idx = (int64_t) kvh * r.cap + ce;
+                    psk[j] = ksc[sc_idx];
+                    psv[j] = vsc[sc_idx];
+                    pk[j] = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + row * HD + d8);
+                    pv[j] = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + row * HD + d8);
+                } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     psk[j] = c8.ks[row * (HD / 64) + d8 / 64];
                     psv[j] = c8.vs[row * (HD / 64) + d8 / 64];
@@ -349,7 +391,10 @@ __global__ void __launch_bounds__(128) decode_mma_kernel(const float* q_all, int
             const int idx = tid + j * 128, cell = idx / (HD / 8), d8 = (idx - cell * (HD / 8)) * 8;
             uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
             if ((pmask >> j) & 1u) {
-                if constexpr (I8) {
+                if constexpr (FP8_SC) {
+                    kw = fp8_to_u4(pk[j], __half2float(__ushort_as_half(psk[j])));
+                    vw = fp8_to_u4(pv[j], __half2float(__ushort_as_half(psv[j])));
+                } else if constexpr (I8) {
                     const float sk = __half2float(__ushort_as_half(psk[j]));
                     const float sv = __half2float(__ushort_as_half(psv[j]));
                     int8_t kb[8], vb[8];
@@ -511,7 +556,60 @@ __device__ __forceinline__ T __attribute__((address_space(1)))* gqa_as_gptr(T* p
     return (T __attribute__((address_space(1)))*) p;
 }
 
-template <int MTILES>
+template <bool NT>
+__device__ __forceinline__ uint32_t __attribute__((__vector_size__(16))) gqa_load_u32x4(
+    const uint32_t __attribute__((__vector_size__(16))) __attribute__((address_space(1)))* p) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    if constexpr (NT) return __builtin_nontemporal_load(p);
+#endif
+    return *p;
+}
+
+template <bool SCALE>
+__device__ __forceinline__ void gqa_unpack_fp8_16_to_lds(
+    uint32_t __attribute__((__vector_size__(16))) uval, float scale, int k_ld_row, int k_ld_col,
+    _Float16 (&s_dst)[16][128 + 8]) {
+    using u32x4_v = uint32_t __attribute__((__vector_size__(16)));
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const uint32_t w0 = uval[p * 2 + 0];
+        const uint32_t w1 = uval[p * 2 + 1];
+        auto a0 = __builtin_amdgcn_cvt_pk_f32_fp8(w0, false);
+        auto b0 = __builtin_amdgcn_cvt_pk_f32_fp8(w0, true);
+        auto a1 = __builtin_amdgcn_cvt_pk_f32_fp8(w1, false);
+        auto b1 = __builtin_amdgcn_cvt_pk_f32_fp8(w1, true);
+        if constexpr (SCALE) {
+            a0 *= scale;
+            b0 *= scale;
+            a1 *= scale;
+            b1 *= scale;
+        }
+        const auto h0 = __builtin_amdgcn_cvt_pkrtz(a0[0], a0[1]);
+        const auto h1 = __builtin_amdgcn_cvt_pkrtz(b0[0], b0[1]);
+        const auto h2 = __builtin_amdgcn_cvt_pkrtz(a1[0], a1[1]);
+        const auto h3 = __builtin_amdgcn_cvt_pkrtz(b1[0], b1[1]);
+        const u32x4_v out = {
+            *reinterpret_cast<const uint32_t*>(&h0),
+            *reinterpret_cast<const uint32_t*>(&h1),
+            *reinterpret_cast<const uint32_t*>(&h2),
+            *reinterpret_cast<const uint32_t*>(&h3),
+        };
+        *reinterpret_cast<u32x4_v*>(&s_dst[k_ld_row][k_ld_col * 16 + p * 8]) = out;
+    }
+#else
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&uval);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        __nv_fp8_e4m3 q;
+        q.__x = bytes[i];
+        const float v = SCALE ? ((float) q * scale) : (float) q;
+        s_dst[k_ld_row][k_ld_col * 16 + i] = static_cast<_Float16>(v);
+    }
+#endif
+}
+
+template <int MTILES, bool FP8_KV = false>
 __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const float* q_all, int n_head, int n_kv, const FastDec1 seg, int n_chunks, float scale, float* part_all,
     float* out_all) {
@@ -528,6 +626,8 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     __shared__ _Float16 s_k[16][kHD + 8];
     __shared__ _Float16 s_v[16][kHD + 8];
     __shared__ _Float16 s_p[kM][16];
+    __shared__ float s_ks[16];
+    __shared__ float s_vs[16];
     __shared__ float s_corr[kM];
     __shared__ float s_m[kM];
     __shared__ float s_l[kM];
@@ -539,8 +639,10 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const int kvh = (int) blockIdx.y, gx = (int) gridDim.x, G = n_head / n_kv;
     const int T = seg.T;
     const Range r = seg.r;
-    const __half* kc = seg.kc;
-    const __half* vc = seg.vc;
+    const void* kc = seg.kc;
+    const void* vc = seg.vc;
+    const uint16_t* ksc = seg.ks;
+    const uint16_t* vsc = seg.vs;
     const float* q = q_all;
     float* part = part_all;
     const int M = T * G;
@@ -597,8 +699,10 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const int m_loop_end = (M + 7) & ~7;
     const u32x4_v zero4 = u32x4_v{0u, 0u, 0u, 0u};
     const bool linear_kv = (r.window == 0) && (hi_max <= r.cap);
+    const bool nt_load = linear_kv && seg.nt_load;
 
-    const auto load_kv16 = [&](const __half* ptr, int64_t t0, u32x4_v& out0, u32x4_v& out1) {
+    const auto load_kv16 = [&](const void* ptr, const uint16_t* sc_ptr, int64_t t0,
+                               u32x4_v& out0, u32x4_v& out1, float& out_sc) {
         const int64_t pos_ld = t0 + k_ld_row;
         const bool ok = linear_kv
             ? ((t0 + 15 < hi_max) || (pos_ld < hi_max))
@@ -616,12 +720,31 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
                 }
             }
             const int64_t row_ld = ce_ld * n_kv + kvh;
-            const auto* p = gqa_as_gptr(reinterpret_cast<const u32x4_v*>(ptr + row_ld * kHD + k_ld_col * 8));
-            out0 = p[0];
-            out1 = p[8];
+            if constexpr (FP8_KV) {
+                const auto* p = gqa_as_gptr(reinterpret_cast<const u32x4_v*>(
+                    static_cast<const uint8_t*>(ptr) + row_ld * kHD + k_ld_col * 16));
+                out0 = nt_load ? gqa_load_u32x4<true>(p) : gqa_load_u32x4<false>(p);
+                out1 = zero4;
+                if (k_ld_col == 0) {
+                    const int64_t sc_idx = (int64_t) kvh * r.cap + ce_ld;
+                    out_sc = __half2float(__ushort_as_half(*gqa_as_gptr(sc_ptr + sc_idx)));
+                } else {
+                    out_sc = 0.0f;
+                }
+            } else {
+                const auto* p = gqa_as_gptr(reinterpret_cast<const u32x4_v*>(
+                    static_cast<const __half*>(ptr) + row_ld * kHD + k_ld_col * 8));
+                out0 = nt_load ? gqa_load_u32x4<true>(p) : gqa_load_u32x4<false>(p);
+                out1 = nt_load ? gqa_load_u32x4<true>(p + 8) : gqa_load_u32x4<false>(p + 8);
+                out_sc = 0.0f;
+            }
         } else {
             out0 = zero4;
             out1 = zero4;
+            out_sc = 0.0f;
+        }
+        if constexpr (FP8_KV) {
+            out_sc = __shfl(out_sc, lane & 24);
         }
     };
 
@@ -648,13 +771,23 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     int64_t t0_cur = 0;
     bool has_cur = advance_t0(t0_cur);
     u32x4_v rk0 = zero4, rk1 = zero4;
-    if (has_cur) load_kv16(kc, t0_cur, rk0, rk1);
+    float rk_sc = 0.0f;
+    if (has_cur) load_kv16(kc, ksc, t0_cur, rk0, rk1, rk_sc);
 
     while (has_cur) {
-        *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][k_ld_col * 8]) = rk0;
-        *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][(k_ld_col + 8) * 8]) = rk1;
+        if constexpr (FP8_KV) {
+            gqa_unpack_fp8_16_to_lds<false>(rk0, 1.0f, k_ld_row, k_ld_col, s_k);
+            if (k_ld_col == 0) s_ks[k_ld_row] = rk_sc;
+        } else {
+            *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][k_ld_col * 8]) = rk0;
+            *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][(k_ld_col + 8) * 8]) = rk1;
+        }
         u32x4_v rv0, rv1;
-        load_kv16(vc, t0_cur, rv0, rv1);
+        float rv_sc = 0.0f;
+        load_kv16(vc, vsc, t0_cur, rv0, rv1, rv_sc);
+        if constexpr (FP8_KV) {
+            if (k_ld_col == 0) s_vs[k_ld_row] = rv_sc;
+        }
         lds_barrier();
 
         const f16x8_v kb0 = *reinterpret_cast<const f16x8_v*>(&s_k[m_lane][d0 + k_half * 8]);
@@ -678,8 +811,10 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
             float sc = -INFINITY;
             if (m < M) {
                 const int64_t pos = t0_cur + j;
-                if (all_in_range || (pos >= rlo[m] && pos < rhi[m]))
+                if (all_in_range || (pos >= rlo[m] && pos < rhi[m])) {
                     sc = u.qkt[0][m][j] + u.qkt[1][m][j] + u.qkt[2][m][j] + u.qkt[3][m][j];
+                    if constexpr (FP8_KV) sc *= s_ks[j];
+                }
             }
             float mt_v = sc;
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
@@ -705,7 +840,7 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
 #endif
-            s_p[m][j] = static_cast<_Float16>(wp);
+            s_p[m][j] = static_cast<_Float16>(FP8_KV ? (wp * s_vs[j]) : wp);
             if (j == 0) {
                 s_corr[m] = corr;
                 s_m[m] = mn;
@@ -713,13 +848,17 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
             }
         }
 
-        *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][k_ld_col * 8]) = rv0;
-        *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][(k_ld_col + 8) * 8]) = rv1;
+        if constexpr (FP8_KV) {
+            gqa_unpack_fp8_16_to_lds<false>(rv0, 1.0f, k_ld_row, k_ld_col, s_v);
+        } else {
+            *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][k_ld_col * 8]) = rv0;
+            *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][(k_ld_col + 8) * 8]) = rv1;
+        }
         lds_barrier();
 
         int64_t t0_next = 0;
         const bool has_next = advance_t0(t0_next);
-        if (has_next) load_kv16(kc, t0_next, rk0, rk1);
+        if (has_next) load_kv16(kc, ksc, t0_next, rk0, rk1, rk_sc);
         __builtin_amdgcn_sched_barrier(0);
 
 #pragma unroll
@@ -797,16 +936,29 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                 FastDec1 seg1;
                 seg1.kc = segs.kc[0];
                 seg1.vc = segs.vc[0];
+                seg1.ks = segs.ks[0];
+                seg1.vs = segs.vs[0];
                 seg1.r = segs.r[0];
                 seg1.T = segs.row0[1] - segs.row0[0];
+                seg1.nt_load = gqa_nt_load_enabled();
                 const dim3 grid_f((unsigned) gx, (unsigned) n_kv, 1u);
                 const bool direct_out = (gx == 1);
-                if (m <= 16)
-                    launch_pdl(decode_wmma_fast_hd128_hip_kernel<1>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
-                               n_chunks, scale, scratch, direct_out ? out : nullptr);
-                else
-                    launch_pdl(decode_wmma_fast_hd128_hip_kernel<2>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
-                               n_chunks, scale, scratch, direct_out ? out : nullptr);
+                const bool fp8_sc = (seg1.ks != nullptr && seg1.vs != nullptr);
+                if (fp8_sc) {
+                    if (m <= 16)
+                        launch_pdl(decode_wmma_fast_hd128_hip_kernel<1, true>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                    else
+                        launch_pdl(decode_wmma_fast_hd128_hip_kernel<2, true>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                } else {
+                    if (m <= 16)
+                        launch_pdl(decode_wmma_fast_hd128_hip_kernel<1, false>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                    else
+                        launch_pdl(decode_wmma_fast_hd128_hip_kernel<2, false>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                }
                 check("gqa decode attention");
                 if (!direct_out) {
                     launch_pdl(decode_merge_single_kernel<HD>, dim3((unsigned) n_head, (unsigned) seg1.T), dim3(HD), 0,
@@ -822,8 +974,12 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     for (int k = 0; k < segs.n; ++k)
         segs.tile0[k + 1] = segs.tile0[k] + ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) segs.tile0[segs.n]);
-    if (segs.q8[0].k) launch_pdl(decode_mma_kernel<HD, true>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
-    else launch_pdl(decode_mma_kernel<HD, false>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    if (segs.ks[0] && segs.vs[0])
+        launch_pdl(decode_mma_kernel<HD, false, true>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    else if (segs.q8[0].k)
+        launch_pdl(decode_mma_kernel<HD, true, false>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    else
+        launch_pdl(decode_mma_kernel<HD, false, false>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     check("gqa decode attention");
     if (segs.n == 1) {
         launch_pdl(decode_merge_single_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[1]), dim3(HD), 0, s,
@@ -842,11 +998,14 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
 template <int HD>
 void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n_head, int n_kv, const Range& r, int T,
                    float* scratch, int n_chunks, float* out, cudaStream_t s, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                   uint16_t* gated16 = nullptr, KvFar far_kv = {}, int splits_override = 0, int32_t* tickets = nullptr) {
+                   uint16_t* gated16 = nullptr, KvFar far_kv = {}, int splits_override = 0, int32_t* tickets = nullptr,
+                   const uint16_t* ks = nullptr, const uint16_t* vs = nullptr) {
     DecSegs segs;
     segs.row0[1] = T;
     segs.kc[0] = (const __half*) kc;
     segs.vc[0] = (const __half*) vc;
+    segs.ks[0] = ks;
+    segs.vs[0] = vs;
     segs.q8[0] = q8;
     segs.far_kv[0] = far_kv;
     segs.r[0] = r;
@@ -1583,7 +1742,8 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 
 void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                          const int32_t* pos_dev, int T, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                         int splits_override, int32_t* tickets, float* out, void* stream, bool block) {
+                         int splits_override, int32_t* tickets, float* out, void* stream, bool block,
+                         const uint16_t* k_scale, const uint16_t* v_scale) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256) || !pos_dev) {
         basalt::log::error("basalt", "gqa_window_attn_dev: invalid arguments");
@@ -1602,10 +1762,10 @@ void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
     if (head_dim == 128)
         launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, {}, nullptr,
-                           nullptr, {}, splits_override, tickets);
+                           nullptr, {}, splits_override, tickets, k_scale, v_scale);
     else
         launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, {}, nullptr,
-                           nullptr, {}, splits_override, tickets);
+                           nullptr, {}, splits_override, tickets, k_scale, v_scale);
 }
 
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }

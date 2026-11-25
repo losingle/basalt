@@ -2,10 +2,12 @@
 // accumulation) at the drafter's geometry: the target features' mixes (and a row's bits alone), the block's inputs, the
 // Markov recurrence, the screened head over the whole vocabulary (against its exact rows, its tie rule), the head folds and
 // the recurrence's split. Each is timed. Exit 77 without a GPU.
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -245,7 +247,6 @@ void test_markov_step() {
     const auto ch = randn(kDsRnn), cf = randn(kDsRnn), b = randn(kDsRnn, 0.3f);
     uint16_t *d_wsp = dev(wsp), *d_w1 = dev(w1);
     float *d_ch = dev(ch), *d_cf = dev(cf), *d_b = dev(b), *d_state = dev(state);
-    int32_t* d_prev = dev(std::vector<int32_t>{prev});
     float* d_out = zeros<float>(kDsRank);
     float* d_lat = zeros<float>(kDsRank);
     dspark_markov_step(d_ch, d_cf, d_b, d_wsp, d_w1 + (size_t) prev * kDsRank, d_state, d_out, d_lat, nullptr);
@@ -588,6 +589,320 @@ void test_split() {
     check("recurrence split", ok);
 }
 
+void test_fp8_gqa_window() {
+    using basalt::kernels::gqa_decode_scratch_floats;
+    using basalt::kernels::gqa_window_attn_dev;
+
+    constexpr int n_head = 24;
+    constexpr int n_kv = kKvHeads;     // 8
+    constexpr int hd = kHeadDim;       // 128
+    constexpr int kv_split = 4;
+    constexpr int q_split = n_head / 2;  // 12
+    constexpr int64_t cap = 32768;       // >= 16384 exercises non-temporal linear loads on HIP
+    constexpr int pos0 = 2048;
+    constexpr int T_prep = 16;
+    constexpr int max_T = 8;
+
+    // 1. Verify dspark_qk_prepare (FP16 vs FP8+scale + TP2 4+4 split) on T_prep tokens.
+    const auto q_raw = randn((size_t) T_prep * n_head * hd, 1.5f);
+    const auto k_raw = randn((size_t) T_prep * n_kv * hd, 1.8f);
+    const auto v_raw = randn((size_t) T_prep * n_kv * hd, 1.2f);
+    auto qn = randn(hd, 0.3f, 1.0f);
+    auto kn = randn(hd, 0.3f, 1.0f);
+    std::vector<int32_t> pos_vec(T_prep);
+    for (int t = 0; t < T_prep; ++t) pos_vec[t] = pos0 + t;
+
+    float* d_q = dev(q_raw);
+    float* d_k = dev(k_raw);
+    float* d_v = dev(v_raw);
+    float* d_qn = dev(qn);
+    float* d_kn = dev(kn);
+    int32_t* d_pos = dev(pos_vec);
+    float* d_qo16 = zeros<float>((size_t) T_prep * n_head * hd);
+    float* d_qo8 = zeros<float>((size_t) T_prep * n_head * hd);
+
+    // Populate a prefix [0 .. pos0 - 1] with deterministic FP16 & matching FP8+scale K/V.
+    const int64_t cache_elems = cap * n_kv * hd;
+    const int64_t scale_elems = cap * n_kv;
+    std::vector<uint16_t> k16_init(cache_elems, 0), v16_init(cache_elems, 0);
+    std::vector<uint8_t> k8_init(cache_elems, 0), v8_init(cache_elems, 0);
+    std::vector<uint16_t> ks_init(scale_elems, 0), vs_init(scale_elems, 0);
+
+    const auto quantize_row = [](const float* src, int len, uint8_t* dst, uint16_t& scale_out) {
+        float amax = 0.f;
+        for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(src[i]));
+        const float sc = (amax > 0.f) ? (amax / 448.f) : 1e-6f;
+        const __half sc_h = __float2half(sc);
+        std::memcpy(&scale_out, &sc_h, 2);
+        const float inv = 1.f / __half2float(sc_h);
+        for (int i = 0; i < len; ++i) {
+            const float x = std::max(-448.f, std::min(448.f, src[i] * inv));
+            __nv_fp8_e4m3 qv(x);
+            std::memcpy(&dst[i], &qv, 1);
+        }
+    };
+
+    const auto pfx_k = randn((size_t) pos0 * n_kv * hd, 1.5f);
+    const auto pfx_v = randn((size_t) pos0 * n_kv * hd, 1.0f);
+    for (int p = 0; p < pos0; ++p) {
+        for (int h = 0; h < n_kv; ++h) {
+            const size_t base = ((size_t) p * n_kv + h) * hd;
+            const size_t sidx = (size_t) h * cap + p;
+            for (int d = 0; d < hd; ++d) {
+                const __half hk = __float2half(pfx_k[base + d]);
+                const __half hv = __float2half(pfx_v[base + d]);
+                std::memcpy(&k16_init[base + d], &hk, 2);
+                std::memcpy(&v16_init[base + d], &hv, 2);
+            }
+            quantize_row(&pfx_k[base], hd, &k8_init[base], ks_init[sidx]);
+            quantize_row(&pfx_v[base], hd, &v8_init[base], vs_init[sidx]);
+        }
+    }
+
+    uint16_t* d_kc16 = dev(k16_init);
+    uint16_t* d_vc16 = dev(v16_init);
+    uint8_t* d_kc8 = dev(k8_init);
+    uint8_t* d_vc8 = dev(v8_init);
+    uint16_t* d_ks = dev(ks_init);
+    uint16_t* d_vs = dev(vs_init);
+
+    // Separate peer-like half buffers (KV heads 4..7) on same device to verify 4+4 split write bit-exactness.
+    uint8_t* d_kc8_p1 = zeros<uint8_t>(cap * kv_split * hd);
+    uint8_t* d_vc8_p1 = zeros<uint8_t>(cap * kv_split * hd);
+    uint16_t* d_ks_p1 = zeros<uint16_t>(cap * kv_split);
+    uint16_t* d_vs_p1 = zeros<uint16_t>(cap * kv_split);
+    uint8_t* d_kc8_p0 = zeros<uint8_t>(cap * kv_split * hd);
+    uint8_t* d_vc8_p0 = zeros<uint8_t>(cap * kv_split * hd);
+    uint16_t* d_ks_p0 = zeros<uint16_t>(cap * kv_split);
+    uint16_t* d_vs_p0 = zeros<uint16_t>(cap * kv_split);
+    // Copy prefix [0..pos0) into split buffers (heads 0..3 -> p0, heads 4..7 -> p1).
+    std::vector<uint8_t> k8_lo((size_t) pos0 * kv_split * hd), v8_lo((size_t) pos0 * kv_split * hd);
+    std::vector<uint8_t> k8_hi((size_t) pos0 * kv_split * hd), v8_hi((size_t) pos0 * kv_split * hd);
+    std::vector<uint16_t> ks_lo((size_t) cap * kv_split), vs_lo((size_t) cap * kv_split);
+    std::vector<uint16_t> ks_hi((size_t) cap * kv_split), vs_hi((size_t) cap * kv_split);
+    for (int p = 0; p < pos0; ++p) {
+        std::memcpy(&k8_lo[(size_t) p * kv_split * hd], &k8_init[(size_t) p * n_kv * hd], kv_split * hd);
+        std::memcpy(&v8_lo[(size_t) p * kv_split * hd], &v8_init[(size_t) p * n_kv * hd], kv_split * hd);
+        std::memcpy(&k8_hi[(size_t) p * kv_split * hd], &k8_init[((size_t) p * n_kv + kv_split) * hd], kv_split * hd);
+        std::memcpy(&v8_hi[(size_t) p * kv_split * hd], &v8_init[((size_t) p * n_kv + kv_split) * hd], kv_split * hd);
+        for (int h = 0; h < kv_split; ++h) {
+            ks_lo[(size_t) h * cap + p] = ks_init[(size_t) h * cap + p];
+            vs_lo[(size_t) h * cap + p] = vs_init[(size_t) h * cap + p];
+            ks_hi[(size_t) h * cap + p] = ks_init[(size_t) (h + kv_split) * cap + p];
+            vs_hi[(size_t) h * cap + p] = vs_init[(size_t) (h + kv_split) * cap + p];
+        }
+    }
+    cudaMemcpy(d_kc8_p0, k8_lo.data(), k8_lo.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vc8_p0, v8_lo.data(), v8_lo.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ks_p0, ks_lo.data(), ks_lo.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vs_p0, vs_lo.data(), vs_lo.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_kc8_p1, k8_hi.data(), k8_hi.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vc8_p1, v8_hi.data(), v8_hi.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ks_p1, ks_hi.data(), ks_hi.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vs_p1, vs_hi.data(), vs_hi.size() * 2, cudaMemcpyHostToDevice);
+
+    DsQkPrepArgs pa16{};
+    pa16.q = d_q;
+    pa16.k = d_k;
+    pa16.v = d_v;
+    pa16.q_norm = d_qn;
+    pa16.k_norm = d_kn;
+    pa16.eps = 1e-6f;
+    pa16.rope_base = 1e6f;
+    pa16.pos = d_pos;
+    pa16.T = T_prep;
+    pa16.n_head = n_head;
+    pa16.n_kv = n_kv;
+    pa16.q_out = d_qo16;
+    pa16.k_cache0 = d_kc16;
+    pa16.v_cache0 = d_vc16;
+    pa16.kv_heads0 = n_kv;
+    pa16.cell0 = pos0;
+    pa16.cap = cap;
+    pa16.fp8 = false;
+    dspark_qk_prepare(pa16, nullptr);
+
+    DsQkPrepArgs pa8 = pa16;
+    pa8.q_out = d_qo8;
+    pa8.k_cache0 = d_kc8;
+    pa8.v_cache0 = d_vc8;
+    pa8.k_scale0 = d_ks;
+    pa8.v_scale0 = d_vs;
+    pa8.fp8 = true;
+    dspark_qk_prepare(pa8, nullptr);
+
+    DsQkPrepArgs pa8_tp2 = pa8;
+    pa8_tp2.k_cache0 = d_kc8_p0;
+    pa8_tp2.v_cache0 = d_vc8_p0;
+    pa8_tp2.k_scale0 = d_ks_p0;
+    pa8_tp2.v_scale0 = d_vs_p0;
+    pa8_tp2.k_cache1 = d_kc8_p1;
+    pa8_tp2.v_cache1 = d_vc8_p1;
+    pa8_tp2.k_scale1 = d_ks_p1;
+    pa8_tp2.v_scale1 = d_vs_p1;
+    pa8_tp2.kv_heads0 = kv_split;
+    dspark_qk_prepare(pa8_tp2, nullptr);
+
+    const auto qo16 = host(d_qo16, (size_t) T_prep * n_head * hd);
+    const auto qo8 = host(d_qo8, (size_t) T_prep * n_head * hd);
+    check("qk_prepare q_out bit-exact", std::memcmp(qo16.data(), qo8.data(), qo16.size() * sizeof(float)) == 0);
+
+    const auto kc16 = host(d_kc16 + (size_t) pos0 * n_kv * hd, (size_t) T_prep * n_kv * hd);
+    const auto vc16 = host(d_vc16 + (size_t) pos0 * n_kv * hd, (size_t) T_prep * n_kv * hd);
+    const auto kc8 = host(d_kc8 + (size_t) pos0 * n_kv * hd, (size_t) T_prep * n_kv * hd);
+    const auto vc8 = host(d_vc8 + (size_t) pos0 * n_kv * hd, (size_t) T_prep * n_kv * hd);
+    const auto ks8 = host(d_ks, (size_t) n_kv * cap);
+    const auto vs8 = host(d_vs, (size_t) n_kv * cap);
+
+    const auto kc8_p0 = host(d_kc8_p0 + (size_t) pos0 * kv_split * hd, (size_t) T_prep * kv_split * hd);
+    const auto kc8_p1 = host(d_kc8_p1 + (size_t) pos0 * kv_split * hd, (size_t) T_prep * kv_split * hd);
+    const auto ks_p1 = host(d_ks_p1, (size_t) kv_split * cap);
+    bool split_exact = true;
+    for (int t = 0; t < T_prep && split_exact; ++t) {
+        split_exact =
+            std::memcmp(&kc8_p0[(size_t) t * kv_split * hd], &kc8[(size_t) t * n_kv * hd], kv_split * hd) == 0 &&
+            std::memcmp(&kc8_p1[(size_t) t * kv_split * hd], &kc8[((size_t) t * n_kv + kv_split) * hd],
+                        kv_split * hd) == 0;
+        for (int h = 0; h < kv_split && split_exact; ++h) {
+            if (ks_p1[(size_t) h * cap + pos0 + t] != ks8[(size_t) (h + kv_split) * cap + pos0 + t])
+                split_exact = false;
+        }
+    }
+    check("qk_prepare tp2 4+4 split", split_exact);
+
+    double max_k_rel = 0.0, max_v_rel = 0.0;
+    for (int t = 0; t < T_prep; ++t) {
+        for (int h = 0; h < n_kv; ++h) {
+            __half hks, hvs;
+            std::memcpy(&hks, &ks8[(size_t) h * cap + pos0 + t], 2);
+            std::memcpy(&hvs, &vs8[(size_t) h * cap + pos0 + t], 2);
+            const float sk = __half2float(hks), sv = __half2float(hvs);
+            double amax_k = 0.0, amax_v = 0.0;
+            for (int d = 0; d < hd; ++d) {
+                __half hk16, hv16;
+                std::memcpy(&hk16, &kc16[((size_t) t * n_kv + h) * hd + d], 2);
+                std::memcpy(&hv16, &vc16[((size_t) t * n_kv + h) * hd + d], 2);
+                amax_k = std::max(amax_k, (double) std::fabs(__half2float(hk16)));
+                amax_v = std::max(amax_v, (double) std::fabs(__half2float(hv16)));
+            }
+            for (int d = 0; d < hd; ++d) {
+                __half hk16, hv16;
+                __nv_fp8_e4m3 fk, fv;
+                std::memcpy(&hk16, &kc16[((size_t) t * n_kv + h) * hd + d], 2);
+                std::memcpy(&hv16, &vc16[((size_t) t * n_kv + h) * hd + d], 2);
+                std::memcpy(&fk, &kc8[((size_t) t * n_kv + h) * hd + d], 1);
+                std::memcpy(&fv, &vc8[((size_t) t * n_kv + h) * hd + d], 1);
+                max_k_rel = std::max(max_k_rel, std::fabs((double) (float(fk) * sk) - __half2float(hk16)) /
+                                                    std::max(amax_k, 1e-6));
+                max_v_rel = std::max(max_v_rel, std::fabs((double) (float(fv) * sv) - __half2float(hv16)) /
+                                                    std::max(amax_v, 1e-6));
+            }
+        }
+    }
+    const bool qk_fp8_ok = (max_k_rel <= 0.07 && max_v_rel <= 0.07);
+    std::printf("%-34s max rel K %.3e  V %.3e  %s\n", "qk_prepare fp8+scale", max_k_rel, max_v_rel,
+                qk_fp8_ok ? "ok" : "FAIL");
+    failures += !qk_fp8_ok;
+
+    // 2. Verify gqa_window_attn_dev (FP8+scale vs FP16 GPU reference) on window=0 long cap=32768
+    //    for T=1 (fast WMMA kernel), T=8 (speculative block), and TP2 4+4 (n_head=12, n_kv=4).
+    const size_t scr_f = gqa_decode_scratch_floats(cap, max_T, n_head, hd);
+    float* d_scr = zeros<float>(scr_f);
+    int32_t* d_tix = zeros<int32_t>(max_T * n_head);
+    float* d_out16 = zeros<float>((size_t) max_T * n_head * hd);
+    float* d_out8 = zeros<float>((size_t) max_T * n_head * hd);
+    float* d_out8_p0 = zeros<float>((size_t) max_T * q_split * hd);
+    float* d_out8_p1 = zeros<float>((size_t) max_T * q_split * hd);
+    float* d_q_p1 = zeros<float>((size_t) max_T * q_split * hd);
+    int32_t* d_pos0 = dev(std::vector<int32_t>{pos0});
+
+    for (int T : {1, 8}) {
+        // Pack split Q for heads 12..23 into contiguous [T][12][128].
+        for (int t = 0; t < T; ++t) {
+            cudaMemcpy(d_q_p1 + (size_t) t * q_split * hd,
+                       d_qo16 + ((size_t) t * n_head + q_split) * hd,
+                       (size_t) q_split * hd * sizeof(float), cudaMemcpyDeviceToDevice);
+        }
+        // Pack contiguous Q for heads 0..11 cleanly into d_q_p0.
+        float* d_q_p0 = zeros<float>((size_t) T * q_split * hd);
+        for (int t = 0; t < T; ++t) {
+            cudaMemcpy(d_q_p0 + (size_t) t * q_split * hd,
+                       d_qo16 + (size_t) t * n_head * hd,
+                       (size_t) q_split * hd * sizeof(float), cudaMemcpyDeviceToDevice);
+        }
+
+        gqa_window_attn_dev(d_qo16, d_kc16, d_vc16, n_head, n_kv, hd, d_pos0, T, 0, cap, d_scr, pos0 + max_T, 0,
+                            d_tix, d_out16, nullptr, false, nullptr, nullptr);
+        gqa_window_attn_dev(d_qo16, reinterpret_cast<const uint16_t*>(d_kc8), reinterpret_cast<const uint16_t*>(d_vc8),
+                            n_head, n_kv, hd, d_pos0, T, 0, cap, d_scr, pos0 + max_T, 0, d_tix, d_out8, nullptr, false,
+                            d_ks, d_vs);
+        gqa_window_attn_dev(d_q_p0, reinterpret_cast<const uint16_t*>(d_kc8_p0),
+                            reinterpret_cast<const uint16_t*>(d_vc8_p0), q_split, kv_split, hd, d_pos0, T, 0, cap,
+                            d_scr, pos0 + max_T, 0, d_tix, d_out8_p0, nullptr, false, d_ks_p0, d_vs_p0);
+        gqa_window_attn_dev(d_q_p1, reinterpret_cast<const uint16_t*>(d_kc8_p1),
+                            reinterpret_cast<const uint16_t*>(d_vc8_p1), q_split, kv_split, hd, d_pos0, T, 0, cap,
+                            d_scr, pos0 + max_T, 0, d_tix, d_out8_p1, nullptr, false, d_ks_p1, d_vs_p1);
+
+        const auto o16 = host(d_out16, (size_t) T * n_head * hd);
+        const auto o8 = host(d_out8, (size_t) T * n_head * hd);
+        const auto o8_p0 = host(d_out8_p0, (size_t) T * q_split * hd);
+        const auto o8_p1 = host(d_out8_p1, (size_t) T * q_split * hd);
+
+        std::vector<double> o16_d(o16.begin(), o16.end());
+        char label[64];
+        std::snprintf(label, sizeof(label), "gqa fp8+scale T=%d vs fp16", T);
+        report(label, o8, o16_d, 0.08);
+
+        double tp2_diff = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < q_split * hd; ++i) {
+                tp2_diff = std::max(tp2_diff,
+                                    (double) std::fabs(o8_p0[(size_t) t * q_split * hd + i] -
+                                                       o8[(size_t) t * n_head * hd + i]));
+                tp2_diff = std::max(tp2_diff,
+                                    (double) std::fabs(o8_p1[(size_t) t * q_split * hd + i] -
+                                                       o8[((size_t) t * n_head + q_split) * hd + i]));
+            }
+        }
+        const bool tp2_ok = tp2_diff <= 1e-4 && std::isfinite(tp2_diff);
+        std::snprintf(label, sizeof(label), "gqa fp8 tp2 4+4 T=%d", T);
+        std::printf("%-34s max diff %.3e  %s\n", label, tp2_diff, tp2_ok ? "ok" : "FAIL");
+        failures += !tp2_ok;
+        cudaFree(d_q_p0);
+    }
+
+    cudaFree(d_pos0);
+    cudaFree(d_q_p1);
+    cudaFree(d_out8_p1);
+    cudaFree(d_out8_p0);
+    cudaFree(d_out8);
+    cudaFree(d_out16);
+    cudaFree(d_tix);
+    cudaFree(d_scr);
+    cudaFree(d_vs_p0);
+    cudaFree(d_ks_p0);
+    cudaFree(d_vc8_p0);
+    cudaFree(d_kc8_p0);
+    cudaFree(d_vs_p1);
+    cudaFree(d_ks_p1);
+    cudaFree(d_vc8_p1);
+    cudaFree(d_kc8_p1);
+    cudaFree(d_vs);
+    cudaFree(d_ks);
+    cudaFree(d_vc8);
+    cudaFree(d_kc8);
+    cudaFree(d_vc16);
+    cudaFree(d_kc16);
+    cudaFree(d_qo8);
+    cudaFree(d_qo16);
+    cudaFree(d_pos);
+    cudaFree(d_kn);
+    cudaFree(d_qn);
+    cudaFree(d_v);
+    cudaFree(d_k);
+    cudaFree(d_q);
+}
+
 }  // namespace
 
 int main() {
@@ -602,6 +917,7 @@ int main() {
     test_head();
     test_fold();
     test_split();
+    test_fp8_gqa_window();
     std::printf("inkling2_dspark_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

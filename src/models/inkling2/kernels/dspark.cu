@@ -7,9 +7,11 @@
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <climits>
+#include <cmath>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -82,7 +84,7 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 // ---- the mixes of the target's features -------------------------------------------------------------------------------
 
 // Row r's mix j.
-__device__ __forceinline__ void mix_stage(int r, int j, const float* __restrict__ tap, int64_t tap_stride, const DsMixArgs& a,
+__device__ __forceinline__ void mix_stage(int r, int j, const DsTapPtrs& taps, const DsMixArgs& a,
                                           float* __restrict__ out, int64_t out_stride, const int32_t* __restrict__ pos,
                                           float* __restrict__ fr, int fr_cap, int32_t* __restrict__ pos3, float* red) {
     float al[kDsTargets];
@@ -95,7 +97,7 @@ __device__ __forceinline__ void mix_stage(int r, int j, const float* __restrict_
         const int c = threadIdx.x + i * kThreads;
         float m = 0.f;
 #pragma unroll
-        for (int k = 0; k < kDsTargets; ++k) m += al[k] * tap[(int64_t) k * tap_stride + (int64_t) r * kWidth + c];
+        for (int k = 0; k < kDsTargets; ++k) m += al[k] * taps.p[k][(int64_t) r * kWidth + c];
         v[i] = m;
         ss += m * m;
     }
@@ -111,14 +113,174 @@ __device__ __forceinline__ void mix_stage(int r, int j, const float* __restrict_
     if (j == 0 && threadIdx.x < 3) pos3[r * 3 + threadIdx.x] = p;
 }
 
-__global__ void __launch_bounds__(kThreads) mix_kernel(const float* __restrict__ tap, int64_t tap_stride, DsMixArgs a,
+__global__ void __launch_bounds__(kThreads) mix_kernel(DsTapPtrs taps, DsMixArgs a,
                                                        float* __restrict__ out, int64_t out_stride,
                                                        const int32_t* __restrict__ pos, float* __restrict__ fr, int fr_cap,
                                                        int32_t* __restrict__ pos3) {
     if ((int) blockIdx.y == kDsMixes - 1 && (int) blockIdx.x + fr_cap < (int) gridDim.x) return;
     __shared__ float red[kThreads / 32];
-    mix_stage((int) blockIdx.x, (int) blockIdx.y, tap, tap_stride, a, out, out_stride, pos, fr, fr_cap, pos3, red);
+    mix_stage((int) blockIdx.x, (int) blockIdx.y, taps, a, out, out_stride, pos, fr, fr_cap, pos3, red);
 }
+
+struct DsRopeFreq {
+    float inv_freq[kHeadDim / 2];
+};
+
+__device__ __forceinline__ float block_sum_128(float v, float* red) {
+    v = warp_sum(v);
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) red[w] = v;
+    lds_barrier();
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) s += red[j];
+    lds_barrier();
+    return s;
+}
+
+__device__ __forceinline__ float block_max_128(float v, float* red) {
+    v = warp_max(v);
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) red[w] = v;
+    lds_barrier();
+    float m = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) m = fmaxf(m, red[j]);
+    lds_barrier();
+    return m;
+}
+
+__device__ __forceinline__ uint8_t ds_cvt_fp8_e4m3(float v) {
+    const float vc = fminf(fmaxf(v, -448.0f), 448.0f);
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__))
+    return static_cast<uint8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(vc, 0.0f, 0u, false) & 0xFFu);
+#else
+    __nv_fp8_e4m3 q(vc);
+    return *reinterpret_cast<const uint8_t*>(&q);
+#endif
+}
+
+template <bool FP8, bool HAS_PEER>
+__global__ void __launch_bounds__(kHeadDim) dspark_qk_prepare_kernel(DsQkPrepArgs a, DsRopeFreq rf) {
+    __shared__ float red[4], red2[4], xs[kHeadDim];
+    const int64_t t = blockIdx.x;
+    const int j = (int) blockIdx.y, d = (int) threadIdx.x;
+    const bool is_q = j < a.n_head;
+    const int head = is_q ? j : (j - a.n_head);
+    const float x = is_q ? a.q[(t * a.n_head + head) * kHeadDim + d] : a.k[(t * a.n_kv + head) * kHeadDim + d];
+    const float inv = rsqrtf(block_sum_128(x * x, red) / (float) kHeadDim + a.eps);
+    float y = x * inv * (is_q ? a.q_norm[d] : a.k_norm[d]);
+    constexpr int kHalf = kHeadDim / 2;
+    xs[d] = y;
+    lds_barrier();
+    {
+        const int i = d < kHalf ? d : (d - kHalf);
+        const float ang = (float) a.pos[t * 3] * rf.inv_freq[i];
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        y = d < kHalf ? (y * cs - xs[d + kHalf] * sn) : (y * cs + xs[d - kHalf] * sn);
+    }
+    if (is_q) {
+        a.q_out[(t * a.n_head + head) * kHeadDim + d] = y;
+        return;
+    }
+    const int64_t c0 = a.cell0_dev ? (int64_t) *a.cell0_dev : a.cell0;
+    const int64_t cell = a.cap > 0 ? (c0 + t) % a.cap : (c0 + t);
+    const float vv = a.v[(t * a.n_kv + head) * kHeadDim + d];
+    const bool is_peer = HAS_PEER && (head >= a.kv_heads0);
+    const int local_nkv = is_peer ? (a.n_kv - a.kv_heads0) : a.kv_heads0;
+    const int local_h = is_peer ? (head - a.kv_heads0) : head;
+    const int64_t dst_cell = (is_peer && a.peer_local_stage) ? t : cell;
+    const int64_t dst_cap = (is_peer && a.peer_local_stage) ? a.T : a.cap;
+    const int64_t row = dst_cell * local_nkv + local_h;
+    const int64_t at = row * kHeadDim + d;
+    if constexpr (!FP8) {
+        __half* kdst = static_cast<__half*>(is_peer ? a.k_cache1 : a.k_cache0);
+        __half* vdst = static_cast<__half*>(is_peer ? a.v_cache1 : a.v_cache0);
+        kdst[at] = __float2half_rn(y);
+        vdst[at] = __float2half_rn(vv);
+    } else {
+        const float ak = block_max_128(fabsf(y), red);
+        const float av = block_max_128(fabsf(vv), red2);
+        const __half hk = __float2half_rn(ak / 448.0f);
+        const __half hv = __float2half_rn(av / 448.0f);
+        const float sk = __half2float(hk);
+        const float sv = __half2float(hv);
+        const float ik = sk > 0.0f ? (1.0f / sk) : 0.0f;
+        const float iv = sv > 0.0f ? (1.0f / sv) : 0.0f;
+        uint8_t* kdst = static_cast<uint8_t*>(is_peer ? a.k_cache1 : a.k_cache0);
+        uint8_t* vdst = static_cast<uint8_t*>(is_peer ? a.v_cache1 : a.v_cache0);
+        kdst[at] = ds_cvt_fp8_e4m3(y * ik);
+        vdst[at] = ds_cvt_fp8_e4m3(vv * iv);
+        if (d == 0) {
+            uint16_t* ksc = is_peer ? a.k_scale1 : a.k_scale0;
+            uint16_t* vsc = is_peer ? a.v_scale1 : a.v_scale0;
+            const int64_t sc_idx = (int64_t) local_h * dst_cap + dst_cell;
+            ksc[sc_idx] = __half_as_ushort(hk);
+            vsc[sc_idx] = __half_as_ushort(hv);
+        }
+    }
+    if constexpr (HAS_PEER) {
+        if (is_peer && !a.peer_local_stage) {
+            __syncthreads();
+            if (d == 0) __threadfence_system();
+        }
+    }
+}
+
+#if defined(BASALT_HIP)
+__global__ void __launch_bounds__(256) dspark_tp2_attn_prep_push_kernel(
+    const float* __restrict__ qr_full, const int32_t* __restrict__ pos_d, int rows,
+    float* __restrict__ q_lo, float* __restrict__ peer_qr, int32_t* __restrict__ peer_pos,
+    uint32_t* __restrict__ seq_d, uint32_t* __restrict__ peer_flag) {
+    const int tid = (int) threadIdx.x;
+    constexpr int kHalfRow4 = (kHeads / 2) * kHeadDim / 4;   // 12 * 32 = 384 float4s
+    constexpr int kFullRow4 = kHeads * kHeadDim / 4;         // 24 * 32 = 768 float4s
+    const int total4 = rows * kHalfRow4;
+    const float4* src4 = reinterpret_cast<const float4*>(qr_full);
+    float4* lo4 = reinterpret_cast<float4*>(q_lo);
+    float4* hi4 = reinterpret_cast<float4*>(peer_qr);
+    for (int idx = tid; idx < total4; idx += 256) {
+        const int r = idx / kHalfRow4;
+        const int c = idx - r * kHalfRow4;
+        lo4[idx] = src4[r * kFullRow4 + c];
+        hi4[idx] = src4[r * kFullRow4 + kHalfRow4 + c];
+    }
+    if (tid == 0) *peer_pos = *pos_d;
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        const int32_t ack = __hip_atomic_load(peer_pos, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        asm volatile("" : : "r"(ack) : "memory");
+        const uint32_t s = ++(*seq_d);
+        __hip_atomic_store(peer_flag, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ void __launch_bounds__(256) dspark_tp2_attn_wait_gather_kernel(
+    uint32_t* __restrict__ seq_d, const uint32_t* __restrict__ my_flag,
+    const float* __restrict__ attn_lo, const float* __restrict__ attn_hi_recv,
+    float* __restrict__ attn_out, int rows) {
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
+        const uint32_t s = ++(*seq_d);
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+    }
+    __syncthreads();
+    constexpr int kHalfRow4 = (kHeads / 2) * kHeadDim / 4;
+    constexpr int kFullRow4 = kHeads * kHeadDim / 4;
+    const int total4 = rows * kHalfRow4;
+    const float4* lo4 = reinterpret_cast<const float4*>(attn_lo);
+    const float4* hi4 = reinterpret_cast<const float4*>(attn_hi_recv);
+    float4* out4 = reinterpret_cast<float4*>(attn_out);
+    for (int idx = tid; idx < total4; idx += 256) {
+        const int r = idx / kHalfRow4;
+        const int c = idx - r * kHalfRow4;
+        out4[r * kFullRow4 + c] = lo4[idx];
+        out4[r * kFullRow4 + kHalfRow4 + c] = hi4[idx];
+    }
+}
+#endif
 
 // ---- the block's inputs -------------------------------------------------------------------------------------------------
 
@@ -3917,10 +4079,53 @@ __global__ void __launch_bounds__(256) split_rnn_kernel(const uint16_t* __restri
 void dspark_mix(const float* tap, int64_t tap_stride, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
                 const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream) {
     if (rows <= 0) return;
-    mix_kernel<<<dim3((unsigned) rows, kDsMixes), kThreads, 0, (cudaStream_t) stream>>>(tap, tap_stride, a, out, out_stride, pos, fr,
+    DsTapPtrs taps;
+    for (int k = 0; k < kDsTargets; ++k) taps.p[k] = tap + (int64_t) k * tap_stride;
+    mix_kernel<<<dim3((unsigned) rows, kDsMixes), kThreads, 0, (cudaStream_t) stream>>>(taps, a, out, out_stride, pos, fr,
                                                                                          fr_cap, pos3);
     check("mix");
 }
+
+void dspark_mix_ptrs(const DsTapPtrs& taps, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
+                     const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream) {
+    if (rows <= 0) return;
+    mix_kernel<<<dim3((unsigned) rows, kDsMixes), kThreads, 0, (cudaStream_t) stream>>>(taps, a, out, out_stride, pos, fr,
+                                                                                         fr_cap, pos3);
+    check("mix ptrs");
+}
+
+void dspark_qk_prepare(const DsQkPrepArgs& a, void* stream) {
+    if (a.T <= 0) return;
+    DsRopeFreq rf{};
+    for (int i = 0; i < kHeadDim / 2; ++i) rf.inv_freq[i] = (float) std::pow((double) a.rope_base, -2.0 * (double) i / (double) kHeadDim);
+    const dim3 grid((unsigned) a.T, (unsigned) (a.n_head + a.n_kv));
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool has_peer = a.k_cache1 != nullptr && a.v_cache1 != nullptr && a.kv_heads0 < a.n_kv;
+    if (a.fp8) {
+        if (has_peer) launch_pdl(dspark_qk_prepare_kernel<true, true>, grid, dim3(kHeadDim), 0, s, a, rf);
+        else launch_pdl(dspark_qk_prepare_kernel<true, false>, grid, dim3(kHeadDim), 0, s, a, rf);
+    } else {
+        if (has_peer) launch_pdl(dspark_qk_prepare_kernel<false, true>, grid, dim3(kHeadDim), 0, s, a, rf);
+        else launch_pdl(dspark_qk_prepare_kernel<false, false>, grid, dim3(kHeadDim), 0, s, a, rf);
+    }
+    check("qk prepare");
+}
+
+#if defined(BASALT_HIP)
+void dspark_tp2_attn_prep_push(const float* qr_full, const int32_t* pos_d, int rows, float* q_lo, float* peer_qr,
+                                int32_t* peer_pos, uint32_t* seq_d, uint32_t* peer_flag, void* stream) {
+    dspark_tp2_attn_prep_push_kernel<<<dim3(1), dim3(256), 0, (cudaStream_t) stream>>>(
+        qr_full, pos_d, rows, q_lo, peer_qr, peer_pos, seq_d, peer_flag);
+    check("tp2 attn prep push");
+}
+
+void dspark_tp2_attn_wait_gather(uint32_t* seq_d, const uint32_t* my_flag, const float* attn_lo,
+                                  const float* attn_hi_recv, float* attn_out, int rows, void* stream) {
+    dspark_tp2_attn_wait_gather_kernel<<<dim3(1), dim3(256), 0, (cudaStream_t) stream>>>(
+        seq_d, my_flag, attn_lo, attn_hi_recv, attn_out, rows);
+    check("tp2 attn wait gather");
+}
+#endif
 
 void dspark_block_inputs(const uint16_t* embedding, const int32_t* meta, const float* embed_norm, float eps, const float* mask,
                          int block, float* x, int32_t* pos3, int32_t* prev, float* state, const float* fr, int fr_cap, float* fr_out,

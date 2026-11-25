@@ -96,6 +96,7 @@ public:
     /// After the start's reads have landed: the recurrence's projection split, the head folds made from the target's
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
+    const void* head_screen() const { return head_sc; }
 #if defined(BASALT_HIP)
     model::Result init_peer(int dev0, int dev1);
     bool peer_ready() const { return peer_dev_ >= 0 && head_sc_peer_ != nullptr && fold_sc_peer_ != nullptr; }
@@ -149,7 +150,7 @@ private:
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out);
 
 /// The device bytes a session's drafter takes for `context` positions with a tap of `tap_rows` rows (0 without a drafter).
-uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows);
+uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows, bool target_kv_fp8 = false);
 
 /// What a session holds of the drafter: the tap the target fills, the drafter's caches and scratch, and the calls the session
 /// forwards. Without a drafter every call does nothing and draft_begin says the model has none.
@@ -160,9 +161,14 @@ public:
     /// `dump` (--diag-dump's directory, may be empty): every committed run's features and the first blocks' outputs (their
     /// final rows, every draft's logits, the drafts) go to dspark.bin there in order, to replay against a reference.
     bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, const std::string& dump, std::string& err,
-              int dev0 = 0, int peer_dev = -1, void* peer_stream = nullptr);
+              int dev0 = 0, int peer_dev = -1, void* peer_stream = nullptr, bool target_kv_fp8 = false);
 #if defined(BASALT_HIP)
     bool attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err);
+    using PeerLaunchFn = bool (*)(void* ctx, int peer_dev, void* peer_stream, void* graph_exec);
+    void set_peer_launcher(PeerLaunchFn fn, void* ctx) {
+        peer_launcher_ = fn;
+        peer_launcher_ctx_ = ctx;
+    }
 #endif
     bool on() const { return w_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
@@ -172,6 +178,9 @@ public:
     /// Enqueues the context keys and values of the forward's `rows` rows (positions pos_d[0..rows), contiguous, on the
     /// device) from the tap. Only fixed addresses: a captured forward may hold it.
     void commit(const int32_t* pos_d, int rows, void* stream);
+    /// Enqueues the context keys and values of `rows` rows from external per-target tap pointers `taps[kDsTargets]`
+    /// (each pointing to `rows * kWidth` contiguous fp32 values on dev0). Used by batched decode (`decode_batch`).
+    void commit_from(const float* const* taps, const int32_t* pos_d, int rows, void* stream);
 #if defined(BASALT_HIP)
     /// Prompt prefill commit with tap offset (`tap_row_off`), optional sliding-window tail skipping before
     /// `prompt_end - (window + kDsBlock)`, and optional external tap pointers (defaults to `tap_` when `ext_taps` is null).
@@ -192,20 +201,26 @@ public:
 
 private:
     struct Cache {
-        uint16_t *k = nullptr, *v = nullptr;   ///< fp16 [cap][kv heads][head width], position p at cell p % cap
+        void *k = nullptr, *v = nullptr;         ///< [cap][kv_heads][head width], fp16 or E4M3 fp8, position p at cell p % cap
+        uint16_t *ks = nullptr, *vs = nullptr;   ///< [cap][kv_heads] fp16 scales when fp8, else nullptr
         int64_t cap = 0;
+        int kv_heads = kKvHeads;
         bool ring = false;
+        bool fp8 = false;
     };
     static constexpr int kAttBuckets = 6;   ///< power-of-2 split buckets: 1, 2, 4, 8, 16, 32
     void* dev(size_t bytes, bool& ok);
     void destroy_graphs();
+    void commit_taps(const DsTapPtrs& taps, const int32_t* pos_d, int rows, void* stream);
     void stage(int k, int n, void* stream);
     void run_full(int n, int bucket, void* stream);
     bool run_full_graph(int n, int bucket, void* stream);
+    model::Result run_block_once(int32_t anchor, int64_t pos, int n, bool use_es, void* stream);
 #if defined(BASALT_HIP)
     bool peer_ready() const { return peer_dev_ >= 0 && peer_stream_ != nullptr && w_ != nullptr && w_->peer_ready() && !dump_; }
     bool use_peer_for(int n) const;
     void stage_head_peer(int n, void* peer_stream);
+    void stage_peer_full(int n, int bucket, void* peer_stream);
 #endif
     const DsparkWeights* w_ = nullptr;
     std::vector<void*> allocs_, pinned_;
@@ -271,14 +286,29 @@ private:
     uint32_t *seq_0_sig_ = nullptr, *seq_0_wait_ = nullptr;
     uint32_t *seq_1_sig_ = nullptr, *seq_1_wait_ = nullptr;
     int32_t *ticket_0to1_ = nullptr, *ticket_1_ = nullptr;
-    cudaGraphExec_t g_head_peer_[kDsBlock] = {};
+    bool tp2_attn_ = false;
+    Cache peer_full_cache_;
+    void *peer_stage_k_ = nullptr, *peer_stage_v_ = nullptr;
+    uint16_t *peer_stage_ks_ = nullptr, *peer_stage_vs_ = nullptr;
+    float *q_lo_ = nullptr, *attn_lo_ = nullptr, *attn_hi_recv_ = nullptr;
+    float *peer_qr_ = nullptr, *peer_attn_ = nullptr, *peer_att_scr_ = nullptr;
+    int32_t* peer_pos_d_ = nullptr;
+    uint32_t *attn_flag_0to1_ = nullptr, *attn_flag_1to0_ = nullptr;
+    uint32_t *attn_seq_0_sig_ = nullptr, *attn_seq_0_wait_ = nullptr;
+    uint32_t *attn_seq_1_sig_ = nullptr, *attn_seq_1_wait_ = nullptr;
+    cudaGraphExec_t g_peer_[kDsBlock][kAttBuckets] = {};
+    PeerLaunchFn peer_launcher_ = nullptr;
+    void* peer_launcher_ctx_ = nullptr;
     std::vector<void*> peer_allocs_, uncached_allocs_, uncached_peer_allocs_;
 #endif
+    bool kv_fp8_ = false;
+    int full_kv_heads_dev0_ = kKvHeads;
     bool graphs_ = true;
     float* conf_h_ = nullptr;
     // the host's record: positions [lo_, hi_) have their context in the caches; a block is in flight
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
+    int chain_want_ = 0;
     // --diag-dump
     std::FILE* dump_ = nullptr;
     int dumped_ = 0;
