@@ -612,7 +612,12 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
 // `peer_slots[slot]` and `loc_slots[slot]`, drains with 1 single __threadfence_system() + 1 single non-posted
 // PCIe ack + 1 single peer_flag_base[0] release on the last arriving block, then stages min(r+1, 4) rows via
 // coalesced uint4/float4 into LDS for exact 4-tap post-conv + residual add + ring write.
-template <bool USE_FP16>
+struct BatchRingDescHip {
+    float* ring[kDecodeRows] = {};
+    uint32_t row_in_slot[kDecodeRows] = {};
+};
+
+template <bool USE_FP16, bool BATCH_RING = false>
 __global__ __launch_bounds__(glue_common::kThreads)
 void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
                                             const float* __restrict__ rw,
@@ -635,7 +640,8 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
                                             float* __restrict__ tap,
                                             const uint32_t* __restrict__ owner_mask,
                                             bool skip_ack,
-                                            bool sys_wb) {
+                                            bool sys_wb,
+                                            BatchRingDescHip br = {}) {
     using namespace glue_common;
     static_assert(kWidth == 576 * 4 && kWidth == 288 * 8, "expected kWidth == 2304");
     struct F32Only { float f32[kWidth]; };
@@ -778,6 +784,8 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
         tp[j][3] = t4.x;
     }
     const int pr = pos[r];
+    const int r_loc = BATCH_RING ? (int) br.row_in_slot[r] : r;
+    float* const ring_r = BATCH_RING ? br.ring[r] : ring;
     float xin[kPer][kConv];
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
@@ -789,10 +797,10 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
     }
 #pragma unroll
     for (int k = 1; k < kConv; ++k) {
-        if (r - k < 0) {
+        if (r_loc - k < 0) {
             const int pk = pr - k;
             if (pk >= 0) {
-                const float* __restrict__ rp = ring + (size_t) (pk % kConvRing) * kWidth;
+                const float* __restrict__ rp = ring_r + (size_t) (pk % kConvRing) * kWidth;
 #pragma unroll
                 for (int j = 0; j < kPer; ++j) xin[j][k] = rp[tid + j * kThreads];
             } else {
@@ -817,7 +825,7 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
     }
     __syncthreads();
 
-    const int n_tap = (r < kConv) ? (r + 1) : kConv;
+    const int n_tap = (r_loc < kConv) ? (r_loc + 1) : kConv;
     const int r_base = r - n_tap + 1;
     if constexpr (USE_FP16) {
         const uint16_t* __restrict__ msrc16 = reinterpret_cast<const uint16_t*>(my_slots.slots[slot]);
@@ -902,7 +910,7 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
         const float y = __fmul_rn(acc + xin[j][0], inv_norm) + rv[j];
         out[i] = y;
         if (tap) tap[i] = y;
-        ring[(size_t) ring_slot * kWidth + c] = xin[j][0];
+        ring_r[(size_t) ring_slot * kWidth + c] = xin[j][0];
     }
 }
 
@@ -1963,7 +1971,7 @@ tp2_allreduce_post_attn_1row_kernel(PostAttn a,
     tp2_norm_q8_lds(mixed, nw, a.eps, a.q8, a.norm_out, 0, red);
 }
 
-template <bool USE_FP16, bool ALREADY_PUSHED>
+template <bool USE_FP16, bool ALREADY_PUSHED, bool BATCH_RING = false>
 __global__ void __launch_bounds__(kThreads)
 tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
                                     int rows,
@@ -1974,7 +1982,8 @@ tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
                                     uint32_t* __restrict__ peer_flag_base,
                                     uint32_t* __restrict__ my_flag_base,
                                     bool skip_ack,
-                                    bool sys_wb) {
+                                    bool sys_wb,
+                                    BatchRingDescHip br = {}) {
     static_assert(kWidth == 576 * 4 && kWidth == 288 * 8, "expected kWidth == 2304");
     struct F32Only { float f32[kWidth]; };
     struct F16Only { uint16_t f16[kConv][kWidth]; };
@@ -2102,16 +2111,18 @@ tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
     }
 
     // Hoist uniform tap source pointers so all 9 conv-ring / local-o loads issue pipelined without serial waits.
+    const int r_loc = BATCH_RING ? (int) br.row_in_slot[r] : r;
+    float* const ring_r = BATCH_RING ? br.ring[r] : a.ring;
     const float* tap_ptr[kConv];
     bool tap_is_o[kConv];
 #pragma unroll
     for (int k = 1; k < kConv; ++k) {
-        if (r - k >= 0) {
+        if (r_loc - k >= 0) {
             tap_ptr[k] = a.o + (size_t) (r - k) * kWidth;
             tap_is_o[k] = true;
         } else {
             const int pk = pr - k;
-            tap_ptr[k] = (pk >= 0) ? (a.ring + (size_t) (pk % kConvRing) * kWidth) : nullptr;
+            tap_ptr[k] = (pk >= 0) ? (ring_r + (size_t) (pk % kConvRing) * kWidth) : nullptr;
             tap_is_o[k] = false;
         }
     }
@@ -2167,10 +2178,10 @@ tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
     __syncthreads();
 
     const int slot = (int) (sh_s & 3u);
+    const int n_tap = (r_loc < kConv) ? (r_loc + 1) : kConv;
     if constexpr (USE_FP16) {
         // Stage up to 4 contiguous uncached peer FP16 rows into LDS via coalesced uint4 (16B/thread) loads.
         const uint16_t* __restrict__ msrc16 = reinterpret_cast<const uint16_t*>(my_slots.slots[slot]);
-        const int n_tap = (r < kConv) ? (r + 1) : kConv;
         const int r_base = r - n_tap + 1;
         const int total_u4 = n_tap * 288;
         const uint4* __restrict__ src_u4 = reinterpret_cast<const uint4*>(msrc16 + (size_t) r_base * kWidth);
@@ -2193,7 +2204,6 @@ tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
         }
     } else {
         const float* __restrict__ msrc32 = my_slots.slots[slot];
-        const int n_tap = (r < kConv) ? (r + 1) : kConv;
 #pragma unroll
         for (int k = 0; k < kConv; ++k) {
             if (k < n_tap) {
@@ -2222,7 +2232,7 @@ tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
         const float conv = __fmul_rn(acc + xin[j][0], rsqrtf((float) kConv + 1.f));
         res[j] = a.boundary ? conv : conv + hres[j];
         a.resid[(size_t) r * kWidth + c] = res[j];
-        a.ring[(size_t) ring_slot * kWidth + c] = xin[j][0];
+        ring_r[(size_t) ring_slot * kWidth + c] = xin[j][0];
     }
 #pragma unroll
     for (int i = 0; i < kMaxMix; ++i)
@@ -2396,7 +2406,7 @@ tp2_allreduce_post_attn_1row_router_kernel(PostAttn a,
 // 64-CTA x 256-thread fused multi-row (T=2..8) Attention Output P2P AllReduce + PostAttn + 128-expert Router + EP2 LPT.
 // CTAs 0..rows-1 execute P2P AR (ALREADY_PUSHED supported) + post-conv + mix + norm -> SCOPE_AGENT norm_out + Q8_1,
 // while CTAs rows..63 preload their 2 router rows into VGPRs behind the 10-12 us PCIe RTT spin-wait!
-template <int RMAX, bool USE_FP16, bool ALREADY_PUSHED>
+template <int RMAX, bool USE_FP16, bool ALREADY_PUSHED, bool BATCH_RING = false>
 __global__ void __launch_bounds__(256, 2)
 tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                                            RouterFuseArgs rf,
@@ -2408,7 +2418,8 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                                            uint32_t* __restrict__ done_d,
                                            uint32_t* __restrict__ peer_flag_base,
                                            uint32_t* __restrict__ my_flag_base,
-                                           bool sys_wb) {
+                                           bool sys_wb,
+                                           BatchRingDescHip br = {}) {
     static_assert(kWidth == 576 * 4 && kWidth == 288 * 8, "expected kWidth == 2304");
     struct F32Only { float f32[kWidth]; };
     union F16Union {
@@ -2548,7 +2559,9 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
 
         const int slot = (int) (sh.pa.sh_s & 3u);
         const int pr = a.pos[r];
-        const int n_tap = (r < kConv) ? (r + 1) : kConv;
+        const int r_loc = BATCH_RING ? (int) br.row_in_slot[r] : r;
+        float* const ring_r = BATCH_RING ? br.ring[r] : a.ring;
+        const int n_tap = (r_loc < kConv) ? (r_loc + 1) : kConv;
         const int r_base = r - n_tap + 1;
         const float inv_norm = rsqrtf((float) kConv + 1.f);
         const int ring_slot = pr % kConvRing;
@@ -2566,11 +2579,11 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
             const float* tap_ptr[kConv];
 #pragma unroll
             for (int k = 1; k < kConv; ++k) {
-                if (r - k >= 0) {
+                if (r_loc - k >= 0) {
                     tap_ptr[k] = a.o + (size_t) (r - k) * kWidth;
                 } else {
                     const int pk = pr - k;
-                    tap_ptr[k] = (pk >= 0) ? (a.ring + (size_t) (pk % kConvRing) * kWidth) : nullptr;
+                    tap_ptr[k] = (pk >= 0) ? (ring_r + (size_t) (pk % kConvRing) * kWidth) : nullptr;
                 }
             }
 #pragma clang loop unroll(disable)
@@ -2594,7 +2607,7 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                 const float rv = a.boundary ? conv : conv + hrow[c];
                 res[j] = rv;
                 a.resid[(size_t) r * kWidth + c] = rv;
-                a.ring[(size_t) ring_slot * kWidth + c] = x0;
+                ring_r[(size_t) ring_slot * kWidth + c] = x0;
                 part[2 * nb] = fmaf(rv, rv, part[2 * nb]);
                 part[2 * nb + 1] = fmaf(qv[j], rv, part[2 * nb + 1]);
             }
@@ -2623,7 +2636,7 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                 } else {
                     const int pk = pr - k;
                     if (pk >= 0) {
-                        const float* rp = a.ring + (size_t) (pk % kConvRing) * kWidth;
+                        const float* rp = ring_r + (size_t) (pk % kConvRing) * kWidth;
 #pragma unroll
                         for (int j = 0; j < 9; ++j) {
                             const int c = tid + j * 256;
@@ -2640,7 +2653,7 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                 const float rv = a.boundary ? conv : conv + hrow[c];
                 res[j] = rv;
                 a.resid[(size_t) r * kWidth + c] = rv;
-                a.ring[(size_t) ring_slot * kWidth + c] = x0;
+                ring_r[(size_t) ring_slot * kWidth + c] = x0;
                 part[2 * nb] = fmaf(rv, rv, part[2 * nb]);
                 part[2 * nb + 1] = fmaf(qv[j], rv, part[2 * nb + 1]);
             }
@@ -2667,7 +2680,7 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
     router_ep_stage_256_hip<RMAX, true, true>(a.norm_out, w0, w1, rf, rows, bias_pct, e0, tid, sh.rtr);
 }
 
-template <typename KernelFn>
+template <int TAG, typename KernelFn>
 int64_t hip_tp2_pa_router_resident_cached(KernelFn fn) {
     static int64_t res_by_dev[16] = {};
     int dev = 0;
@@ -2682,6 +2695,68 @@ int64_t hip_tp2_pa_router_resident_cached(KernelFn fn) {
         }
     }
     return res_by_dev[dev];
+}
+
+template <bool BATCH_RING>
+void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, int rows, hipStream_t st, void* stream,
+                                P2pSlots ps, P2pSlots ms, uint32_t* seq_d, uint32_t* done_d,
+                                uint32_t* peer_flag_base, uint32_t* my_flag_base, bool decode_fp16,
+                                bool already_pushed, const RouterFuseArgs* router) {
+    const bool sys_wb = tp2_sys_wb_enabled();
+    const bool want_router = (router != nullptr) && !pa.mix_out && pa.norm_out && router->gate && router->done_cnt &&
+                             router->k > 0 && router->k <= 16;
+    if (want_router) {
+        const int bpct = (router->bias_pct >= 50 && router->bias_pct <= 200) ? router->bias_pct : ep2_bias_pct();
+        auto try_launch = [&](auto rmax_tag, auto fp16_tag, auto ap_tag) -> bool {
+            constexpr int kR = decltype(rmax_tag)::value;
+            constexpr bool kF16 = decltype(fp16_tag)::value;
+            constexpr bool kAP = decltype(ap_tag)::value;
+            constexpr int kTag = (kR << 3) | ((int) kF16 << 2) | ((int) kAP << 1) | (int) BATCH_RING;
+            auto fn = tp2_allreduce_post_attn_mrow_router_kernel<kR, kF16, kAP, BATCH_RING>;
+            if (hip_tp2_pa_router_resident_cached<kTag>(fn) < 64) return false;
+            hipLaunchKernelGGL(fn, dim3(64), dim3(256), 0, st, pa, *router, rows, bpct, ps, ms, seq_d, done_d,
+                               peer_flag_base, my_flag_base, sys_wb, br);
+            ck(hipGetLastError(), BATCH_RING ? "tp2_allreduce_post_attn_batch_router"
+                                             : "tp2_allreduce_post_attn_mrow_router");
+            return true;
+        };
+        auto dispatch_ap = [&](auto rmax_tag, auto fp16_tag) -> bool {
+            if (already_pushed) return try_launch(rmax_tag, fp16_tag, std::true_type{});
+            return try_launch(rmax_tag, fp16_tag, std::false_type{});
+        };
+        auto dispatch_fp16 = [&](auto rmax_tag) -> bool {
+            if (decode_fp16) return dispatch_ap(rmax_tag, std::true_type{});
+            return dispatch_ap(rmax_tag, std::false_type{});
+        };
+        const bool launched =
+            (rows <= 4) ? dispatch_fp16(std::integral_constant<int, 4>{})
+                        : (rows <= 8) ? dispatch_fp16(std::integral_constant<int, 8>{})
+                                      : dispatch_fp16(std::integral_constant<int, kDecodeRows>{});
+        if (launched) return;
+    }
+    const bool skip_ack = tp2_skip_ack();
+    auto launch_no_router = [&](auto fp16_tag, auto ap_tag) {
+        constexpr bool kF16 = decltype(fp16_tag)::value;
+        constexpr bool kAP = decltype(ap_tag)::value;
+        hipLaunchKernelGGL((tp2_allreduce_post_attn_mrow_kernel<kF16, kAP, BATCH_RING>), dim3((unsigned) rows),
+                           dim3(kThreads), 0, st, pa, rows, ps, ms, seq_d, done_d, peer_flag_base, my_flag_base,
+                           skip_ack, sys_wb, br);
+    };
+    if (decode_fp16) {
+        if (already_pushed) launch_no_router(std::true_type{}, std::true_type{});
+        else launch_no_router(std::true_type{}, std::false_type{});
+    } else {
+        if (already_pushed) launch_no_router(std::false_type{}, std::true_type{});
+        else launch_no_router(std::false_type{}, std::false_type{});
+    }
+    ck(hipGetLastError(), BATCH_RING ? "tp2_allreduce_post_attn_batch" : "tp2_allreduce_post_attn_mrow");
+    if (want_router) {
+        router_moe_plan_ep2_balanced(pa.norm_out, router->gate, router->bias, rows, router->k, 128,
+                                     router->weight_scale, router->blobs, router->rank, router->logits, router->ids,
+                                     router->rw, router->ptr, router->start, router->n_groups, router->dst,
+                                     router->tok, router->owner_mask, router->done_cnt, stream, router->tally,
+                                     router->rec_blobs, router->rec_n, router->moe_tail_tau);
+    }
 }
 
 }  // namespace
@@ -2974,8 +3049,8 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
                              router->k > 0 && router->k <= 16;
     if (want_router) {
         const int64_t resident =
-            already_pushed ? hip_tp2_pa_router_resident_cached(tp2_allreduce_post_attn_1row_router_kernel<true>)
-                           : hip_tp2_pa_router_resident_cached(tp2_allreduce_post_attn_1row_router_kernel<false>);
+            already_pushed ? hip_tp2_pa_router_resident_cached<1001>(tp2_allreduce_post_attn_1row_router_kernel<true>)
+                           : hip_tp2_pa_router_resident_cached<1000>(tp2_allreduce_post_attn_1row_router_kernel<false>);
         if (resident >= 64) {
             const int bpct =
                 (router->bias_pct >= 50 && router->bias_pct <= 200) ? router->bias_pct : ep2_bias_pct();
@@ -3024,67 +3099,39 @@ void Tp2Comm::allreduce_post_attn_mrow(int rank, const PostAttn& pa, int rows, v
         ps.slots[s] = pa1_in[peer][s];
         ms.slots[s] = pa1_in[rank][s];
     }
-    hipStream_t st = static_cast<hipStream_t>(stream);
-    const bool sys_wb = tp2_sys_wb_enabled();
-    const bool want_router = (router != nullptr) && !pa.mix_out && pa.norm_out && router->gate && router->done_cnt &&
-                             router->k > 0 && router->k <= 16;
-    if (want_router) {
-        const int bpct = (router->bias_pct >= 50 && router->bias_pct <= 200) ? router->bias_pct : ep2_bias_pct();
-        auto try_launch = [&](auto rmax_tag, auto fp16_tag, auto ap_tag) -> bool {
-            constexpr int kR = decltype(rmax_tag)::value;
-            constexpr bool kF16 = decltype(fp16_tag)::value;
-            constexpr bool kAP = decltype(ap_tag)::value;
-            auto fn = tp2_allreduce_post_attn_mrow_router_kernel<kR, kF16, kAP>;
-            if (hip_tp2_pa_router_resident_cached(fn) < 64) return false;
-            hipLaunchKernelGGL(fn, dim3(64), dim3(256), 0, st, pa, *router, rows, bpct, ps, ms, pa1_seq_d[rank],
-                               pa1_seq_d[rank] + 1, pa1_flag[peer], pa1_flag[rank], sys_wb);
-            ck(hipGetLastError(), "tp2_allreduce_post_attn_mrow_router");
-            return true;
-        };
-        auto dispatch_ap = [&](auto rmax_tag, auto fp16_tag) -> bool {
-            if (already_pushed) return try_launch(rmax_tag, fp16_tag, std::true_type{});
-            return try_launch(rmax_tag, fp16_tag, std::false_type{});
-        };
-        auto dispatch_fp16 = [&](auto rmax_tag) -> bool {
-            if (decode_fp16) return dispatch_ap(rmax_tag, std::true_type{});
-            return dispatch_ap(rmax_tag, std::false_type{});
-        };
-        const bool launched =
-            (rows <= 4) ? dispatch_fp16(std::integral_constant<int, 4>{})
-                        : (rows <= 8) ? dispatch_fp16(std::integral_constant<int, 8>{})
-                                      : dispatch_fp16(std::integral_constant<int, kDecodeRows>{});
-        if (launched) return;
+    const BatchRingDescHip unused_br{};
+    launch_post_attn_mrow_impl<false>(pa, unused_br, rows, static_cast<hipStream_t>(stream), stream, ps, ms,
+                                      pa1_seq_d[rank], pa1_seq_d[rank] + 1, pa1_flag[peer], pa1_flag[rank],
+                                      decode_fp16, already_pushed, router);
+}
+
+void Tp2Comm::allreduce_post_attn_batch(int rank, const PostAttn& pa, const BatchRingDesc& br, int rows, void* stream,
+                                        bool already_pushed, const RouterFuseArgs* router) {
+    if (rows <= 0) return;
+    if (rows == 1) {
+        PostAttn pa1 = pa;
+        pa1.ring = br.ring[0];
+        allreduce_post_attn_1row(rank, pa1, stream, already_pushed, router);
+        return;
     }
-    const bool skip_ack = tp2_skip_ack();
-    if (decode_fp16) {
-        if (already_pushed) {
-            hipLaunchKernelGGL((tp2_allreduce_post_attn_mrow_kernel<true, true>), dim3((unsigned) rows), dim3(kThreads),
-                               0, st, pa, rows, ps, ms, pa1_seq_d[rank], pa1_seq_d[rank] + 1, pa1_flag[peer],
-                               pa1_flag[rank], skip_ack, sys_wb);
-        } else {
-            hipLaunchKernelGGL((tp2_allreduce_post_attn_mrow_kernel<true, false>), dim3((unsigned) rows), dim3(kThreads),
-                               0, st, pa, rows, ps, ms, pa1_seq_d[rank], pa1_seq_d[rank] + 1, pa1_flag[peer],
-                               pa1_flag[rank], skip_ack, sys_wb);
-        }
-    } else {
-        if (already_pushed) {
-            hipLaunchKernelGGL((tp2_allreduce_post_attn_mrow_kernel<false, true>), dim3((unsigned) rows), dim3(kThreads),
-                               0, st, pa, rows, ps, ms, pa1_seq_d[rank], pa1_seq_d[rank] + 1, pa1_flag[peer],
-                               pa1_flag[rank], skip_ack, sys_wb);
-        } else {
-            hipLaunchKernelGGL((tp2_allreduce_post_attn_mrow_kernel<false, false>), dim3((unsigned) rows),
-                               dim3(kThreads), 0, st, pa, rows, ps, ms, pa1_seq_d[rank], pa1_seq_d[rank] + 1,
-                               pa1_flag[peer], pa1_flag[rank], skip_ack, sys_wb);
-        }
+    if (rows > kDecodeRows)
+        throw std::runtime_error("inkling2 tp2_comm allreduce_post_attn_batch: rows > kDecodeRows");
+    if (pa.n_blocks + (pa.boundary ? 1 : 0) + 1 > kMaxMix)
+        throw std::runtime_error("inkling2 tp2_comm allreduce_post_attn_batch: blocks");
+    BatchRingDescHip br_hip{};
+    for (int r = 0; r < rows; ++r) {
+        br_hip.ring[r] = br.ring[r];
+        br_hip.row_in_slot[r] = (uint32_t) br.row_in_slot[r];
     }
-    ck(hipGetLastError(), "tp2_allreduce_post_attn_mrow");
-    if (want_router) {
-        router_moe_plan_ep2_balanced(pa.norm_out, router->gate, router->bias, rows, router->k, 128,
-                                     router->weight_scale, router->blobs, router->rank, router->logits, router->ids,
-                                     router->rw, router->ptr, router->start, router->n_groups, router->dst,
-                                     router->tok, router->owner_mask, router->done_cnt, stream, router->tally,
-                                     router->rec_blobs, router->rec_n, router->moe_tail_tau);
+    P2pSlots ps, ms;
+    const int peer = 1 - rank;
+    for (int s = 0; s < 4; ++s) {
+        ps.slots[s] = pa1_in[peer][s];
+        ms.slots[s] = pa1_in[rank][s];
     }
+    launch_post_attn_mrow_impl<true>(pa, br_hip, rows, static_cast<hipStream_t>(stream), stream, ps, ms,
+                                     pa1_seq_d[rank], pa1_seq_d[rank] + 1, pa1_flag[peer], pa1_flag[rank],
+                                     decode_fp16, already_pushed, router);
 }
 
 void Tp2Comm::allreduce_moe_postconv_decode(int rank, const float* ex_rows, const float* rw, const int32_t* ids,
@@ -3150,6 +3197,47 @@ void Tp2Comm::allreduce_moe_postconv_decode(int rank, const float* ex_rows, cons
         }
     }
     ck(hipGetLastError(), "tp2_allreduce_moe_postconv");
+}
+
+void Tp2Comm::allreduce_moe_postconv_batch(int rank, const float* ex_rows, const float* rw, const int32_t* ids,
+                                           const BatchRingDesc& br, int rows, int k, const int32_t* pos,
+                                           const float* taps, const float* resid, float* out, float* tap, void* stream,
+                                           const uint32_t* owner_mask) {
+    if (rows <= 0) return;
+    if (rows == 1) {
+        allreduce_moe_postconv_decode(rank, ex_rows, rw, ids, 1, k, pos, taps, br.ring[0], resid, out, tap, stream,
+                                      owner_mask);
+        return;
+    }
+    if (rows > kDecodeRows)
+        throw std::runtime_error("inkling2 tp2_comm allreduce_moe_postconv_batch: rows > kDecodeRows");
+    BatchRingDescHip br_hip{};
+    for (int r = 0; r < rows; ++r) {
+        br_hip.ring[r] = br.ring[r];
+        br_hip.row_in_slot[r] = (uint32_t) br.row_in_slot[r];
+    }
+    const int peer = 1 - rank;
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    const bool skip_ack = tp2_skip_ack();
+    const bool sys_wb = tp2_sys_wb_enabled();
+    P2pSlots ps, ms, ls;
+    for (int s = 0; s < 4; ++s) {
+        ps.slots[s] = moe_in[peer][s];
+        ms.slots[s] = moe_in[rank][s];
+        ls.slots[s] = moe_loc[rank][s];
+    }
+    if (decode_fp16) {
+        hipLaunchKernelGGL((tp2_allreduce_moe_postconv_mrow_kernel<true, true>), dim3((unsigned) rows), dim3(kThreads),
+                           0, st, ex_rows, rw, ids, rows, k, rank, ps, ms, ls, moe_seq_d[rank],
+                           moe_seq_d[rank] + 1, moe_flag[peer], moe_flag[rank], pos, taps, nullptr, resid, out, tap,
+                           owner_mask, skip_ack, sys_wb, br_hip);
+    } else {
+        hipLaunchKernelGGL((tp2_allreduce_moe_postconv_mrow_kernel<false, true>), dim3((unsigned) rows), dim3(kThreads),
+                           0, st, ex_rows, rw, ids, rows, k, rank, ps, ms, ls, moe_seq_d[rank],
+                           moe_seq_d[rank] + 1, moe_flag[peer], moe_flag[rank], pos, taps, nullptr, resid, out, tap,
+                           owner_mask, skip_ack, sys_wb, br_hip);
+    }
+    ck(hipGetLastError(), "tp2_allreduce_moe_postconv_batch");
 }
 
 void Tp2Comm::allreduce_moe_postconv_mix_norm_decode(int rank, const float* ex_rows, const float* rw, const int32_t* ids,

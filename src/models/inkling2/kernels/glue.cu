@@ -1666,6 +1666,64 @@ __global__ void __launch_bounds__(128) prepare_kernel(AttnPrep a) {
 #endif
 }
 
+#if defined(BASALT_HIP)
+struct BatchAttnPrepHip {
+    AttnPrep base;
+    float* k_ring[kDecodeRows] = {};
+    float* v_ring[kDecodeRows] = {};
+    void* k_cache[kDecodeRows] = {};
+    void* v_cache[kDecodeRows] = {};
+    int64_t cap[kDecodeRows] = {};
+    uint32_t row_meta[kDecodeRows] = {};  // slot_of | (slot_off << 8) | (row_in_slot << 16)
+};
+
+__global__ void __launch_bounds__(128) prepare_batch_kernel(BatchAttnPrepHip bp) {
+    const int r = (int) blockIdx.x, g = (int) blockIdx.y, w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const uint32_t meta = bp.row_meta[r];
+    const int s = (int) (meta & 0xffu);
+    const int off = (int) ((meta >> 8) & 0xffu);
+    const int r_loc = (int) ((meta >> 16) & 0xffu);
+    const int kvh = bp.base.kv_heads;
+    const int ring_w = kvh * kHeadDim;
+    const int nh = kvh * 3;
+    AttnPrep ar = bp.base;
+    ar.yq = bp.base.yq + (size_t) off * bp.base.ldq;
+    ar.yk = bp.base.yk + (size_t) off * bp.base.ldk;
+    ar.yv = bp.base.yv + (size_t) off * bp.base.ldv;
+    ar.pos = bp.base.pos + off;
+    ar.k_ring = bp.k_ring[s];
+    ar.v_ring = bp.v_ring[s];
+    ar.k_cache = bp.k_cache[s];
+    ar.v_cache = bp.v_cache[s];
+    ar.cap = bp.cap[s];
+    ar.q = bp.base.q + (size_t) off * (nh * kHeadDim);
+    ar.r = bp.base.r + (size_t) off * (nh * kRel);
+    ar.sink = bp.base.sink + (size_t) off * nh;
+
+    const int p = ar.pos[r_loc];
+    if (w < 2) {
+        float wt[4][kConv];
+        prep::load_weights(ar, g, w, lane, wt);
+        float val[4], raw[4], f;
+        prep::kv_row(ar, r_loc, p, g, w, lane, wt, val, raw, f);
+        void* cache = w ? ar.v_cache : ar.k_cache;
+        const size_t cell = ((size_t) (p % ar.cap) * kvh + g) * kHeadDim + lane * 4;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) prep::store_kv(cache, ar.fp8, cell + u, val[u] * f);
+        float* ring = w ? ar.v_ring : ar.k_ring;
+        *reinterpret_cast<float4*>(ring + (size_t) (p % kConvRing) * ring_w + g * kHeadDim + lane * 4) =
+            make_float4(raw[0], raw[1], raw[2], raw[3]);
+        return;
+    }
+    float wt[4][kConv];
+    prep::load_weights(ar, g, w, lane, wt);
+    prep::q_heads(ar, r_loc, p, g, w, lane, wt,
+                  ar.q + ((size_t) r_loc * nh + g * 3) * kHeadDim,
+                  ar.r + ((size_t) r_loc * nh + g * 3) * kRel,
+                  ar.sink + (size_t) r_loc * nh + g * 3);
+}
+#endif
+
 // ---- after the attention -----------------------------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
@@ -2214,6 +2272,31 @@ void decode_prepare(const AttnPrep& a, int rows, void* stream) {
     bk::launch_pdl(prepare_kernel, dim3((unsigned) rows, (unsigned) a.kv_heads), dim3(128), 0, (cudaStream_t) stream, a);
     check("decode_prepare");
 }
+
+#if defined(BASALT_HIP)
+void decode_prepare_batch(const BatchAttnPrep& bp, int total_rows, void* stream) {
+    if (total_rows <= 0) return;
+    check_rows(total_rows, "decode_prepare_batch");
+    BatchAttnPrepHip bh{};
+    bh.base = bp.base;
+    for (int i = 0; i < kDecodeRows; ++i) {
+        bh.k_ring[i] = bp.k_ring[i];
+        bh.v_ring[i] = bp.v_ring[i];
+        bh.k_cache[i] = bp.k_cache[i];
+        bh.v_cache[i] = bp.v_cache[i];
+        bh.cap[i] = bp.cap[i];
+    }
+    for (int r = 0; r < total_rows; ++r) {
+        const uint32_t s = (uint32_t) bp.slot_of[r];
+        const uint32_t off = (uint32_t) bp.slot_off[s];
+        const uint32_t r_loc = (uint32_t) bp.row_in_slot[r];
+        bh.row_meta[r] = s | (off << 8) | (r_loc << 16);
+    }
+    bk::launch_pdl(prepare_batch_kernel, dim3((unsigned) total_rows, (unsigned) bp.base.kv_heads), dim3(128), 0,
+                   (cudaStream_t) stream, bh);
+    check("decode_prepare_batch");
+}
+#endif
 
 void post_attn(const PostAttn& a, int rows, void* stream) {
     if (rows <= 0) return;

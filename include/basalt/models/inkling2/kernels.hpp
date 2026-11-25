@@ -351,6 +351,37 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream);
 /// attn_prepare for a decode window: a block per row and key/value head.
 void decode_prepare(const AttnPrep& a, int rows, void* stream);
 
+#if defined(BASALT_HIP)
+/// Multi-slot batched attention preparation descriptor (up to `kDecodeRows` total rows).
+struct BatchAttnPrep {
+    AttnPrep base;
+    float* k_ring[kDecodeRows] = {};
+    float* v_ring[kDecodeRows] = {};
+    void* k_cache[kDecodeRows] = {};
+    void* v_cache[kDecodeRows] = {};
+    int64_t cap[kDecodeRows] = {};
+    uint8_t slot_off[kDecodeRows] = {};
+    uint8_t slot_of[kDecodeRows] = {};
+    uint8_t row_in_slot[kDecodeRows] = {};
+};
+/// Batched `decode_prepare` across multiple slots in one kernel launch.
+void decode_prepare_batch(const BatchAttnPrep& bp, int total_rows, void* stream);
+
+/// Multi-slot batched decode attention descriptor (`n_slots` slots packed into `total_rows <= kDecodeRows`).
+struct BatchAttnArgs {
+    AttnArgs base;
+    const void* k_cache[kDecodeRows] = {};
+    const void* v_cache[kDecodeRows] = {};
+    int64_t cap[kDecodeRows] = {};
+    int64_t max_keys[kDecodeRows] = {};
+    uint8_t slot_off[kDecodeRows] = {};
+    uint8_t slot_rows[kDecodeRows] = {};
+    int n_slots = 0;
+};
+/// Batched `attention_decode` across `ba.n_slots` (single fused 3D launch when co-resident, else per-slot fallback).
+void attention_decode_batch(const BatchAttnArgs& ba, int total_rows, void* scratch, float* out, void* stream);
+#endif
+
 /// A decode window's attention from its projections: decode_prepare(pa) then attention_decode(a) into a.q8 (which must be
 /// set; a's q, r and sink are pa's outputs), the same bits. A window of up to 3 rows whose keys split in at most 8 slices
 /// (max_keys up to 1024) runs as one kernel: a cluster of blocks a row and key/value head prepares, attends and merges.

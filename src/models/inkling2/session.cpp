@@ -2571,7 +2571,7 @@ private:
         int32_t* pos_d = nullptr;
     };
 
-    void batch_phase_a(const BatchCtx& bc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
+    bool batch_phase_a(const BatchCtx& bc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
                        const float* msgs, int n, const int* t_of, const int* off_of, const int64_t* fk_of, int total) {
         const int l = v.layer;
 #if defined(BASALT_HIP)
@@ -2691,72 +2691,150 @@ private:
             q8_0_mmvq_segments_chunked(w.proj, sg, E, total, bc.stream);
         }
 
-        const size_t q8_xo_stride = (size_t) out_w / 32 * 36;
-        for (int i = 0; i < n; ++i) {
-            const int off = off_of[i];
-            const int Ti = t_of[i];
-            const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
-            AttnPrep api = ap;
-            api.yq = ap.yq + (size_t) off * ap.ldq;
-            api.yk = ap.yk + (size_t) off * ap.ldk;
-            api.yv = ap.yv + (size_t) off * ap.ldv;
-            api.pos = bc.pos_d + off;
-            api.k_ring = ci.k_ring;
-            api.v_ring = ci.v_ring;
-            api.k_cache = ci.k;
-            api.v_cache = ci.v;
-            api.cap = ci.cap;
-            api.q = bc.q + (size_t) off * (nh * kHeadDim);
-            api.r = bc.r + (size_t) off * (nh * kRel);
-            api.sink = bc.sink + (size_t) off * nh;
-
-            AttnArgs aai;
-            aai.q = api.q;
-            aai.r = api.r;
-            aai.sink = api.sink;
-            aai.rel_table = w.rel_table;
-            aai.pos = api.pos;
-            aai.k_cache = ci.k;
-            aai.v_cache = ci.v;
-            aai.cap = ci.cap;
-            aai.fp8 = m_.cache_fp8();
-            aai.window = ci.ring ? g_.window : 0;
-            aai.scale = 1.0f / std::sqrt((float) kHeadDim);
-            aai.gate = api.yq + off_gate;
-            aai.gate_ld = api.ldq;
-            aai.q8 = use_fp8_out ? nullptr : (static_cast<uint8_t*>(bc.xo) + (size_t) off * q8_xo_stride);
-            aai.kv_heads = kv_h;
 #if defined(BASALT_HIP)
-            const int64_t max_keys = ci.ring ? std::min<int64_t>((int64_t) g_.window, fk_of[i]) : fk_of[i];
-#else
-            const int64_t max_keys = ci.ring ? (int64_t) g_.window : fk_of[i];
+        const bool use_direct_push = is_tp2 && (use_fp8_out || use_soa_out) && opt_out_direct_push_ &&
+                                     (total <= kDecodeRows);
+        if (n >= 1 && total <= kDecodeRows) {
+            BatchAttnPrep bp;
+            bp.base = ap;
+            bp.base.q = bc.q;
+            bp.base.r = bc.r;
+            bp.base.sink = bc.sink;
+
+            BatchAttnArgs ba;
+            ba.base.q = bc.q;
+            ba.base.r = bc.r;
+            ba.base.sink = bc.sink;
+            ba.base.rel_table = w.rel_table;
+            ba.base.pos = bc.pos_d;
+            ba.base.fp8 = m_.cache_fp8();
+            ba.base.window = g_.swa[(size_t) l] ? g_.window : 0;
+            ba.base.scale = 1.0f / std::sqrt((float) kHeadDim);
+            ba.base.gate = ap.yq + off_gate;
+            ba.base.gate_ld = ap.ldq;
+            ba.base.q8 = use_fp8_out ? nullptr : bc.xo;
+            ba.base.kv_heads = kv_h;
+            ba.n_slots = n;
+
+            for (int i = 0; i < n; ++i) {
+                const int off = off_of[i];
+                const int Ti = t_of[i];
+                const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+                if (i == 0) ba.base.window = ci.ring ? g_.window : 0;
+                bp.k_ring[i] = ci.k_ring;
+                bp.v_ring[i] = ci.v_ring;
+                bp.k_cache[i] = ci.k;
+                bp.v_cache[i] = ci.v;
+                bp.cap[i] = ci.cap;
+                bp.slot_off[i] = (uint8_t) off;
+                for (int t = 0; t < Ti; ++t) {
+                    bp.slot_of[off + t] = (uint8_t) i;
+                    bp.row_in_slot[off + t] = (uint8_t) t;
+                }
+
+                ba.k_cache[i] = ci.k;
+                ba.v_cache[i] = ci.v;
+                ba.cap[i] = ci.cap;
+                ba.max_keys[i] = ci.ring ? std::min<int64_t>((int64_t) g_.window, fk_of[i]) : fk_of[i];
+                ba.slot_off[i] = (uint8_t) off;
+                ba.slot_rows[i] = (uint8_t) Ti;
+            }
+            decode_prepare_batch(bp, total, bc.stream);
+            attention_decode_batch(ba, total, bc.att_scr, use_fp8_out ? bc.xo_f32 : nullptr, bc.stream);
+        } else
 #endif
-            if (use_fp8_out) {
-                decode_prepare(api, Ti, bc.stream);
-                attention_decode(aai, Ti, max_keys, bc.att_scr, bc.xo_f32 + (size_t) off * out_w, bc.stream);
-            } else {
-                attention_window(api, aai, Ti, max_keys, bc.att_scr, bc.stream);
+        {
+            const size_t q8_xo_stride = (size_t) out_w / 32 * 36;
+            for (int i = 0; i < n; ++i) {
+                const int off = off_of[i];
+                const int Ti = t_of[i];
+                const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+                AttnPrep api = ap;
+                api.yq = ap.yq + (size_t) off * ap.ldq;
+                api.yk = ap.yk + (size_t) off * ap.ldk;
+                api.yv = ap.yv + (size_t) off * ap.ldv;
+                api.pos = bc.pos_d + off;
+                api.k_ring = ci.k_ring;
+                api.v_ring = ci.v_ring;
+                api.k_cache = ci.k;
+                api.v_cache = ci.v;
+                api.cap = ci.cap;
+                api.q = bc.q + (size_t) off * (nh * kHeadDim);
+                api.r = bc.r + (size_t) off * (nh * kRel);
+                api.sink = bc.sink + (size_t) off * nh;
+
+                AttnArgs aai;
+                aai.q = api.q;
+                aai.r = api.r;
+                aai.sink = api.sink;
+                aai.rel_table = w.rel_table;
+                aai.pos = api.pos;
+                aai.k_cache = ci.k;
+                aai.v_cache = ci.v;
+                aai.cap = ci.cap;
+                aai.fp8 = m_.cache_fp8();
+                aai.window = ci.ring ? g_.window : 0;
+                aai.scale = 1.0f / std::sqrt((float) kHeadDim);
+                aai.gate = api.yq + off_gate;
+                aai.gate_ld = api.ldq;
+                aai.q8 = use_fp8_out ? nullptr : (static_cast<uint8_t*>(bc.xo) + (size_t) off * q8_xo_stride);
+                aai.kv_heads = kv_h;
+#if defined(BASALT_HIP)
+                const int64_t max_keys = ci.ring ? std::min<int64_t>((int64_t) g_.window, fk_of[i]) : fk_of[i];
+#else
+                const int64_t max_keys = ci.ring ? (int64_t) g_.window : fk_of[i];
+#endif
+                if (use_fp8_out) {
+                    decode_prepare(api, Ti, bc.stream);
+                    attention_decode(aai, Ti, max_keys, bc.att_scr, bc.xo_f32 + (size_t) off * out_w, bc.stream);
+                } else {
+                    attention_window(api, aai, Ti, max_keys, bc.att_scr, bc.stream);
+                }
             }
         }
 
 #if defined(BASALT_HIP)
         if (use_fp8_out) {
-            Fp8OutDirectPush no_push;
-            fp8_out_decode_hip(w.out_fp8, w.out_fp8_scale, bc.xo_f32, bc.o, out_w, total, no_push, bc.stream);
+            Fp8OutDirectPush push;
+            if (use_direct_push) {
+                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(bc.rank, total);
+                push.enabled = true;
+                for (int s = 0; s < 4; ++s) push.peer_slots[s] = dt.peer_pa1_in[s];
+                push.seq_d = dt.pa1_seq_d;
+                push.done_d = dt.pa1_done_d;
+                push.peer_flag = dt.peer_pa1_flag;
+                push.use_fp16 = dt.decode_fp16;
+            }
+            fp8_out_decode_hip(w.out_fp8, w.out_fp8_scale, bc.xo_f32, bc.o, out_w, total, push, bc.stream);
         } else if (use_soa_out) {
-            Q8SoaOutDirectPush no_push;
-            q8_soa_out_decode_hip(w.out_q8_soa, bc.xo, bc.o, out_w, total, no_push, bc.stream);
+            Q8SoaOutDirectPush push;
+            if (use_direct_push) {
+                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(bc.rank, total);
+                push.enabled = true;
+                for (int s = 0; s < 4; ++s) {
+                    push.peer_pa1_in[s] = dt.peer_pa1_in[s];
+                    push.peer_tail[s] = dt.peer_tail[s];
+                }
+                push.pa1_seq_d = dt.pa1_seq_d;
+                push.pa1_done_d = dt.pa1_done_d;
+                push.peer_pa1_flag = dt.peer_pa1_flag;
+                push.decode_fp16 = dt.decode_fp16;
+            }
+            q8_soa_out_decode_hip(w.out_q8_soa, bc.xo, bc.o, out_w, total, push, bc.stream);
         } else {
             q8_0_mmvq_chunked(w.out, bc.xo, bc.o, out_w, E, total, bc.stream);
         }
-        if (is_tp2) comm_.allreduce_decode(bc.rank, bc.o, bc.o, total * E, bc.stream);
+        if (is_tp2 && total > kDecodeRows) comm_.allreduce_decode(bc.rank, bc.o, bc.o, total * E, bc.stream);
+        return use_direct_push;
 #else
         q8_0_mmvq_chunked(w.out, bc.xo, bc.o, out_w, E, total, bc.stream);
+        return false;
 #endif
     }
 
     void batch_phase_b(const BatchCtx& bc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
-                       const float* msgs, int n, const int* t_of, const int* off_of, int total) {
+                       const float* msgs, int n, const int* t_of, const int* off_of, int total,
+                       bool out_already_pushed) {
         const int l = v.layer;
 #if defined(BASALT_HIP)
         const LayerWeights& w = (bc.rank == 1) ? m_.peer_layer(l) : m_.layer(l);
@@ -2773,37 +2851,19 @@ private:
         const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
 #else
         const bool use_fp8_moe = false;
+        (void) out_already_pushed;
 #endif
-        const size_t q8_E_stride = (size_t) E / 32 * 36;
-        for (int i = 0; i < n; ++i) {
-            const int off = off_of[i];
-            const int Ti = t_of[i];
-            const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
-            PostAttn pa;
-            pa.o = bc.o + (size_t) off * E;
-            pa.pos = bc.pos_d + off;
-            pa.taps = w.attn_post_conv;
-            pa.ring = ci.a_ring;
-            pa.hid = hid + (size_t) off * E;
-            pa.boundary = g_.boundary(l);
-            pa.resid = bc.resid + (size_t) off * E;
-            for (int b = 0; b < n_blocks; ++b) pa.blocks[pa.n_blocks++] = blocks[b] + (size_t) off * E;
-            pa.query = w.ffn_query;
-            pa.norm = w.ffn_norm;
-            pa.eps = g_.rms_eps;
-            pa.q8 = use_fp8_moe ? nullptr : (static_cast<uint8_t*>(bc.xq[0]) + (size_t) off * q8_E_stride);
-            pa.norm_out = bc.nrm + (size_t) off * E;
-            if (msgs) pa.mix_out = bc.mix + (size_t) off * E;
-            post_attn(pa, Ti, bc.stream);
-        }
         uint32_t* tally_ptr = bc.ex_tally ? (bc.ex_tally + (size_t) l * g_.n_expert) : nullptr;
         bool fuse_ctrl_router = false;
+        bool fuse_pa_router = false;
 #if defined(BASALT_HIP)
         const bool router_geom_ok = (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 &&
                                      total >= 1 && total <= kDecodeRows && bc.ex_done != nullptr);
         fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr) && (!is_tp2 || rep_ep2);
+        fuse_pa_router = is_tp2 && (total <= kDecodeRows) && opt_fuse_router_ && router_geom_ok &&
+                         (msgs == nullptr) && rep_ep2;
         RouterFuseArgs rf;
-        if (fuse_ctrl_router) {
+        if (fuse_ctrl_router || fuse_pa_router) {
             rf.gate = w.router;
             rf.bias = w.router_bias;
             rf.k = g_.n_used;
@@ -2826,7 +2886,60 @@ private:
             rf.bias_pct = is_tp2 ? 0 : 100;
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
         }
+        if (is_tp2 && total <= kDecodeRows) {
+            BatchRingDesc br;
+            for (int i = 0; i < n; ++i) {
+                const int off = off_of[i];
+                const int Ti = t_of[i];
+                const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+                for (int t = 0; t < Ti; ++t) {
+                    br.ring[off + t] = ci.a_ring;
+                    br.row_in_slot[off + t] = (uint8_t) t;
+                }
+            }
+            PostAttn pa;
+            pa.o = bc.o;
+            pa.pos = bc.pos_d;
+            pa.taps = w.attn_post_conv;
+            pa.ring = br.ring[0];
+            pa.hid = hid;
+            pa.boundary = g_.boundary(l);
+            pa.resid = bc.resid;
+            for (int b = 0; b < n_blocks; ++b) pa.blocks[pa.n_blocks++] = blocks[b];
+            pa.query = w.ffn_query;
+            pa.norm = w.ffn_norm;
+            pa.eps = g_.rms_eps;
+            pa.q8 = use_fp8_moe ? nullptr : bc.xq[0];
+            pa.norm_out = bc.nrm;
+            if (msgs) pa.mix_out = bc.mix;
+            comm_.allreduce_post_attn_batch(bc.rank, pa, br, total, bc.stream, out_already_pushed,
+                                            fuse_pa_router ? &rf : nullptr);
+        } else
 #endif
+        {
+            const size_t q8_E_stride = (size_t) E / 32 * 36;
+            for (int i = 0; i < n; ++i) {
+                const int off = off_of[i];
+                const int Ti = t_of[i];
+                const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+                PostAttn pa;
+                pa.o = bc.o + (size_t) off * E;
+                pa.pos = bc.pos_d + off;
+                pa.taps = w.attn_post_conv;
+                pa.ring = ci.a_ring;
+                pa.hid = hid + (size_t) off * E;
+                pa.boundary = g_.boundary(l);
+                pa.resid = bc.resid + (size_t) off * E;
+                for (int b = 0; b < n_blocks; ++b) pa.blocks[pa.n_blocks++] = blocks[b] + (size_t) off * E;
+                pa.query = w.ffn_query;
+                pa.norm = w.ffn_norm;
+                pa.eps = g_.rms_eps;
+                pa.q8 = use_fp8_moe ? nullptr : (static_cast<uint8_t*>(bc.xq[0]) + (size_t) off * q8_E_stride);
+                pa.norm_out = bc.nrm + (size_t) off * E;
+                if (msgs) pa.mix_out = bc.mix + (size_t) off * E;
+                post_attn(pa, Ti, bc.stream);
+            }
+        }
         if (msgs) {
             CtrlArgs ca;
             ca.dest[0] = bc.mix;
@@ -2848,7 +2961,7 @@ private:
             controllers(ca, 1, total, bc.stream);
         }
 #if defined(BASALT_HIP)
-        if (!fuse_ctrl_router) {
+        if (!fuse_ctrl_router && !fuse_pa_router) {
             if (router_geom_ok && (!is_tp2 || rep_ep2)) {
                 router_moe_plan_ep2_balanced(bc.nrm, w.router, w.router_bias, total, g_.n_used, g_.n_expert,
                                              g_.expert_scale, btab, is_tp2 ? bc.rank : -1, bc.rlog, bc.ids, bc.rw,
@@ -2918,6 +3031,22 @@ private:
         if (bc.rank >= 0) {
             const uint32_t* owner_mask =
                 (m_.tp2_replicated_experts() || m_.tp2_asym_experts()) ? bc.ex_owner : nullptr;
+            if (total <= kDecodeRows) {
+                BatchRingDesc br;
+                for (int i = 0; i < n; ++i) {
+                    const int off = off_of[i];
+                    const int Ti = t_of[i];
+                    const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
+                    for (int t = 0; t < Ti; ++t) {
+                        br.ring[off + t] = ci.m_ring;
+                        br.row_in_slot[off + t] = (uint8_t) t;
+                    }
+                }
+                comm_.allreduce_moe_postconv_batch(bc.rank, bc.ex_rows, bc.rw, bc.ids, br, total, g_.n_used,
+                                                   bc.pos_d, w.ffn_post_conv, bc.resid, out,
+                                                   (bc.rank == 0) ? tap : nullptr, bc.stream, owner_mask);
+                return;
+            }
             moe_combine_ep2(bc.ex_rows, bc.rw, bc.ids, total, g_.n_used, bc.rank, bc.moe_part, bc.stream, owner_mask);
             comm_.allreduce_decode(bc.rank, bc.moe_part, bc.moe_part, total * E, bc.stream);
             for (int i = 0; i < n; ++i) {
@@ -3059,8 +3188,9 @@ private:
                     }
                     tapped_in = tap != nullptr;
                 }
-                batch_phase_a(bc, v, bc.role[(int) s.hid], blocks, s.n_blocks, msgs, n, t_of, off_of, fk_of, total);
-                batch_phase_b(bc, v, bc.role[(int) s.hid], blocks, s.n_blocks, msgs, n, t_of, off_of, total);
+                const bool pushed = batch_phase_a(bc, v, bc.role[(int) s.hid], blocks, s.n_blocks, msgs, n, t_of,
+                                                  off_of, fk_of, total);
+                batch_phase_b(bc, v, bc.role[(int) s.hid], blocks, s.n_blocks, msgs, n, t_of, off_of, total, pushed);
                 batch_phase_c(bc, v, bc.role[(int) s.out], tap, n, t_of, off_of, total);
             }
             if (rank == 0) {
@@ -3115,7 +3245,7 @@ private:
                 }
                 tapped_in = tap != nullptr;
                 batch_phase_a(b0, v, buf(s.hid), blocks, s.n_blocks, msgs, n, t_of, off_of, fk_of, total);
-                batch_phase_b(b0, v, buf(s.hid), blocks, s.n_blocks, msgs, n, t_of, off_of, total);
+                batch_phase_b(b0, v, buf(s.hid), blocks, s.n_blocks, msgs, n, t_of, off_of, total, false);
                 batch_phase_c(b0, v, buf(s.out), tap, n, t_of, off_of, total);
             }
             if (head > 0 || tapped) {
@@ -3240,14 +3370,18 @@ private:
                     }
                     tapped_in = tap != nullptr;
 
-                    batch_phase_a(b0, v, b0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, n, t_of, off_of, fk_of, total);
+                    const bool pushed0 = batch_phase_a(b0, v, b0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, n,
+                                                       t_of, off_of, fk_of, total);
                     cudaSetDevice(dev1_);
-                    batch_phase_a(b1, v, b1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, n, t_of, off_of, fk_of, total);
+                    const bool pushed1 = batch_phase_a(b1, v, b1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, n,
+                                                       t_of, off_of, fk_of, total);
 
                     cudaSetDevice(dev0_);
-                    batch_phase_b(b0, v, b0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, n, t_of, off_of, total);
+                    batch_phase_b(b0, v, b0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, n, t_of, off_of, total,
+                                  pushed0);
                     cudaSetDevice(dev1_);
-                    batch_phase_b(b1, v, b1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, n, t_of, off_of, total);
+                    batch_phase_b(b1, v, b1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, n, t_of, off_of, total,
+                                  pushed1);
 
                     cudaSetDevice(dev0_);
                     batch_phase_c(b0, v, b0.role[(int) s.out], tap, n, t_of, off_of, total);

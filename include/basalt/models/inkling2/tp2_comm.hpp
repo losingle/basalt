@@ -1,6 +1,8 @@
 // include/basalt/models/inkling2/tp2_comm.hpp - Dual-R9700 P2P AllReduce & head logits synchronization primitives.
 #pragma once
 
+#include "basalt/models/inkling2/kernels.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -10,6 +12,12 @@ namespace basalt::models::inkling2 {
 struct MixNorm;
 struct PostAttn;
 struct RouterFuseArgs;
+
+/// Per-row ring buffer and slot-local row index for multi-slot batched post-conv AllReduce kernels.
+struct BatchRingDesc {
+    float* ring[kDecodeRows] = {};
+    uint8_t row_in_slot[kDecodeRows] = {};
+};
 
 /// Reusable dual-GPU communicator for Inkling 2 TP2 + EP2 over PCIe P2P (`gfx1201`).
 /// Decode transfers and barrier flags use `hipDeviceMallocUncached` device-local VRAM with a non-posted P2P read-back
@@ -88,11 +96,23 @@ struct Tp2Comm {
     void allreduce_post_attn_mrow(int rank, const PostAttn& pa, int rows, void* stream, bool already_pushed = false,
                                   const RouterFuseArgs* router = nullptr);
 
+    /// Fused multi-slot (1..kDecodeRows) Attention Output P2P AllReduce + 4-tap post-conv (with per-row ring/slot
+    /// boundaries via `BatchRingDesc`) + resid + ring + mix_norm (`hipGraph`-capturable).
+    void allreduce_post_attn_batch(int rank, const PostAttn& pa, const BatchRingDesc& br, int rows, void* stream,
+                                   bool already_pushed = false, const RouterFuseArgs* router = nullptr);
+
     /// Fused EP2 combine + 2-block decode P2P AllReduce + 4-tap FFN post-conv + resid + ring + optional tap (`hipGraph`-capturable).
     void allreduce_moe_postconv_decode(int rank, const float* ex_rows, const float* rw, const int32_t* ids,
                                        int rows, int k, const int32_t* pos, const float* taps, float* ring,
                                        const float* resid, float* out, float* tap, void* stream,
                                        const uint32_t* owner_mask = nullptr);
+
+    /// Fused EP2 combine + multi-slot P2P AllReduce + 4-tap FFN post-conv (with per-row ring/slot boundaries via
+    /// `BatchRingDesc`) + resid + ring + optional tap (`hipGraph`-capturable).
+    void allreduce_moe_postconv_batch(int rank, const float* ex_rows, const float* rw, const int32_t* ids,
+                                      const BatchRingDesc& br, int rows, int k, const int32_t* pos, const float* taps,
+                                      const float* resid, float* out, float* tap, void* stream,
+                                      const uint32_t* owner_mask = nullptr);
 
     /// Fused EP2 combine + multi-block 1-ack decode P2P AllReduce + 4-tap FFN post-conv + resid + ring + tap +
     /// next-visit `mix_norm` (`rows == 1..kDecodeRows`, `n_out == 1..3`, `hipGraph`-capturable).

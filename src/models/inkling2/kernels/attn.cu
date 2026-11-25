@@ -468,14 +468,14 @@ __device__ __forceinline__ T __attribute__((address_space(1)))* as_gptr(T* p) {
     return (T __attribute__((address_space(1)))*) p;
 }
 
-// Per-KV-head BSS zero-initialized self-resetting sync state: [0] = arrival counter, [1] = generation.
-__device__ uint32_t g_attn_sync[kKvHeads][16] = {};
+// Per-(slot, KV-head) BSS zero-initialized self-resetting sync state: [0] = arrival counter, [1] = generation.
+__device__ uint32_t g_attn_sync[kDecodeRows * kKvHeads][2] = {};
 
 __device__ __forceinline__ void attn_head_barrier_hip(
-    int g, int sync_cnt, uint32_t& sync_gen, int tid, bool arrive = true) {
+    int sync_idx, int sync_cnt, uint32_t& sync_gen, int tid, bool arrive = true) {
     ++sync_gen;
     if (tid == 0) {
-        auto* sync_g = as_gptr(&g_attn_sync[g][0]);
+        auto* sync_g = as_gptr(&g_attn_sync[sync_idx][0]);
         if (arrive &&
             __hip_atomic_fetch_add(sync_g, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) ==
                 (uint32_t) (sync_cnt - 1)) {
@@ -688,9 +688,9 @@ struct AttnCondT<false, T, F> {
 };
 
 template <bool FP8, int MTILES, bool FUSE_COMBINE, bool FP8_WMMA = false, bool FP8_PV = false>
-__global__ void __launch_bounds__(128, MTILES == 1 ? 8 : 6)
-attn_wmma_hip_kernel(DecodeAttnArgsHip a, CombineAttnArgsHip ca, uint32_t packed_dims,
-                     float* __restrict__ part_ml, float* __restrict__ part_acc) {
+__device__ __forceinline__ void attn_wmma_hip_impl(
+    DecodeAttnArgsHip a, CombineAttnArgsHip ca, uint32_t packed_dims,
+    float* __restrict__ part_ml, float* __restrict__ part_acc, int sync_idx) {
     static_assert(kRel == 16, "attn_wmma_hip_kernel expects kRel == 16");
     constexpr int kM = MTILES * 16;
     constexpr int kActiveM = (MTILES == 1) ? 16 : 24;   // rows <= 8, kGroup = 3 -> M_cur <= 24
@@ -754,11 +754,11 @@ attn_wmma_hip_kernel(DecodeAttnArgsHip a, CombineAttnArgsHip ca, uint32_t packed
     const int kvh = a.kv_heads, nh = kvh * kGroup;
     const int d0 = warp * 32;
 
-    // Sample sync_gen at kernel entry before any active CTA can complete QK^T+PV and advance g_attn_sync[g][1].
+    // Sample sync_gen at kernel entry before any active CTA can complete QK^T+PV and advance g_attn_sync[sync_idx][1].
     uint32_t sync_gen = 0u;
     if constexpr (FUSE_COMBINE) {
         sync_gen = __builtin_amdgcn_readfirstlane(__hip_atomic_load(
-            as_gptr(&g_attn_sync[g][1]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            as_gptr(&g_attn_sync[sync_idx][1]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
     }
     (void) sync_gen;
 
@@ -1634,7 +1634,7 @@ attn_wmma_hip_kernel(DecodeAttnArgsHip a, CombineAttnArgsHip ca, uint32_t packed
                 }
                 const int arr_cnt = fast_ok ? z_act_cur : z_grid;
                 const int comb_cnt = fast_ok ? z_comb_fast : z_grid;
-                attn_head_barrier_hip(g, arr_cnt, sync_gen, tid, !fast_ok || is_active);
+                attn_head_barrier_hip(sync_idx, arr_cnt, sync_gen, tid, !fast_ok || is_active);
 #pragma clang loop unroll(disable)
                 for (int m = z_idx; m < M_cur; m += comb_cnt) {
                     const int r = r_base + m / kGroup;
@@ -1680,6 +1680,65 @@ attn_wmma_hip_kernel(DecodeAttnArgsHip a, CombineAttnArgsHip ca, uint32_t packed
             }
         }
     }
+}
+
+template <bool FP8, int MTILES, bool FUSE_COMBINE, bool FP8_WMMA = false, bool FP8_PV = false>
+__global__ void __launch_bounds__(128, MTILES == 1 ? 8 : 6)
+attn_wmma_hip_kernel(DecodeAttnArgsHip a, CombineAttnArgsHip ca, uint32_t packed_dims,
+                     float* __restrict__ part_ml, float* __restrict__ part_acc) {
+    attn_wmma_hip_impl<FP8, MTILES, FUSE_COMBINE, FP8_WMMA, FP8_PV>(
+        a, ca, packed_dims, part_ml, part_acc, (int) blockIdx.x);
+}
+
+struct BatchAttnArgsHip {
+    DecodeAttnArgsHip base;
+    CombineAttnArgsHip ca_base;
+    const void* k_cache[kDecodeRows] = {};
+    const void* v_cache[kDecodeRows] = {};
+    int32_t cap[kDecodeRows] = {};
+    uint32_t cap_mul[kDecodeRows] = {};
+    uint32_t slot_meta[kDecodeRows] = {};  // slot_off | (slot_rows << 8) | (cap_sh << 16)
+};
+
+template <bool FP8, int MTILES, bool FUSE_COMBINE = true>
+__global__ void __launch_bounds__(128, MTILES == 1 ? 8 : 6)
+attn_wmma_batch_hip_kernel(BatchAttnArgsHip ba, uint32_t packed_base,
+                           float* __restrict__ part_ml, float* __restrict__ part_acc) {
+    const int s = (int) blockIdx.z;
+    const int g = (int) blockIdx.x;
+    const uint32_t meta = ba.slot_meta[s];
+    const int off = (int) (meta & 0xffu);
+    const int rows = (int) ((meta >> 8) & 0xffu);
+    if (rows <= 0) return;
+    const int kvh = ba.base.kv_heads;
+    const int nh = kvh * kGroup;
+    const int z_scr = FUSE_COMBINE
+        ? (int) ((packed_base >> 8) & 0xffu)
+        : (int) (((packed_base >> 8) & 0xffu) | (((packed_base >> 27) & 1u) << 8));
+
+    DecodeAttnArgsHip a = ba.base;
+    a.q = ba.base.q + (size_t) off * nh * kHeadDim;
+    a.r = ba.base.r + (size_t) off * nh * kRel;
+    a.pos = ba.base.pos + off;
+    a.k_cache = ba.k_cache[s];
+    a.v_cache = ba.v_cache[s];
+    a.cap = ba.cap[s];
+    a.cap_mul = ba.cap_mul[s];
+    a.cap_sh = (meta >> 16) & 0xffu;
+
+    CombineAttnArgsHip ca = ba.ca_base;
+    ca.sink = ba.ca_base.sink + (size_t) off * nh;
+    ca.pos = a.pos;
+    ca.gate = ba.ca_base.gate ? (ba.ca_base.gate + (size_t) off * (size_t) ba.ca_base.gate_ld) : nullptr;
+    ca.q8 = ba.ca_base.q8
+        ? (static_cast<uint8_t*>(ba.ca_base.q8) + (size_t) off * ((size_t) nh * kHeadDim / 32 * 36))
+        : nullptr;
+    ca.out = ba.ca_base.out ? (ba.ca_base.out + (size_t) off * nh * kHeadDim) : nullptr;
+
+    float* ml_s = part_ml + (size_t) off * nh * z_scr * 2;
+    float* acc_s = part_acc + (size_t) off * nh * z_scr * kHeadDim;
+    const uint32_t packed_dims = (packed_base & ~0xffu) | (uint32_t) rows;
+    attn_wmma_hip_impl<FP8, MTILES, FUSE_COMBINE>(a, ca, packed_dims, ml_s, acc_s, s * kKvHeads + g);
 }
 
 // 8-warp (256-thread, 16-dim/warp) long-context split decode attention kernel for >= 32K full-attention (!FUSE_COMBINE).
@@ -2521,7 +2580,8 @@ bool attn_fp8_pv_enabled() {
 
 struct HipAttnResidency {
     bool init = false;
-    int resident[2][2] = {};   // [fp8][mtiles - 1]
+    int resident[2][2] = {};         // [fp8][mtiles - 1]
+    int batch_resident[2][2] = {};   // [fp8][mtiles - 1]
 };
 
 HipAttnResidency& hip_attn_residency(int dev) {
@@ -2585,6 +2645,12 @@ void attention_decode_init_device() {
         {reinterpret_cast<const void*>(attn_wmma_hip_kernel<true, 1, true>),
          reinterpret_cast<const void*>(attn_wmma_hip_kernel<true, 2, true>)},
     };
+    const void* batch_fns[2][2] = {
+        {reinterpret_cast<const void*>(attn_wmma_batch_hip_kernel<false, 1>),
+         reinterpret_cast<const void*>(attn_wmma_batch_hip_kernel<false, 2>)},
+        {reinterpret_cast<const void*>(attn_wmma_batch_hip_kernel<true, 1>),
+         reinterpret_cast<const void*>(attn_wmma_batch_hip_kernel<true, 2>)},
+    };
     for (int fp8 = 0; fp8 < 2; ++fp8) {
         for (int mt = 0; mt < 2; ++mt) {
             int blks = 0;
@@ -2593,6 +2659,14 @@ void attention_decode_init_device() {
             } else {
                 (void) cudaGetLastError();
                 r.resident[fp8][mt] = 0;
+            }
+            int bblks = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bblks, batch_fns[fp8][mt], 128, 0) == cudaSuccess &&
+                bblks > 0) {
+                r.batch_resident[fp8][mt] = bblks * mp;
+            } else {
+                (void) cudaGetLastError();
+                r.batch_resident[fp8][mt] = 0;
             }
         }
     }
@@ -2779,6 +2853,138 @@ void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scrat
     check("attention_decode/combine");
 #endif
 }
+
+#if defined(BASALT_HIP)
+void attention_decode_batch(const BatchAttnArgs& ba, int total_rows, void* scratch, float* out, void* stream) {
+    if (total_rows <= 0 || ba.n_slots <= 0) return;
+    int max_slot_rows = 0;
+    int64_t max_keys_all = 0;
+    for (int s = 0; s < ba.n_slots; ++s) {
+        max_slot_rows = std::max(max_slot_rows, (int) ba.slot_rows[s]);
+        max_keys_all = std::max(max_keys_all, ba.max_keys[s]);
+    }
+    const bool short_span = attn_short_span_enabled();
+    const bool long_opt = attn_long_opt_enabled();
+    const int long_splits = attn_long_splits_limit();
+    const bool helper_combine = attn_helper_combine_enabled();
+    const int fuse_mode = attn_fuse_combine_mode();
+    const int nh = ba.base.kv_heads * kGroup;
+    attention_decode_init_device();
+
+    if (ba.n_slots >= 1 && ba.n_slots <= kDecodeRows &&
+        max_slot_rows >= 1 && max_slot_rows <= 8 &&
+        ba.base.kv_heads > 0 && ba.base.kv_heads <= kKvHeads) {
+        const int64_t mk = std::max<int64_t>(1, max_keys_all);
+        const int z_scr = launch_splits(mk, short_span, ba.base.window, long_splits);
+        const int z_grid = hip_grid_splits(mk, ba.base.window, max_slot_rows, z_scr, short_span, long_splits);
+        int z_launch = z_grid;
+        bool use_fused = false;
+        if (fuse_mode != 0 && max_keys_all <= 2048) {
+            const int mt_idx = (max_slot_rows <= 5) ? 0 : 1;
+            int dev = 0, resident = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+                resident = hip_attn_residency(dev).batch_resident[ba.base.fp8 ? 1 : 0][mt_idx];
+            } else {
+                (void) cudaGetLastError();
+            }
+            if (helper_combine && z_grid > 1 && z_grid < max_slot_rows * kGroup) {
+                const int want_z = std::min(kMaxSplits, max_slot_rows * kGroup);
+                if (want_z <= 64 && resident >= ba.n_slots * ba.base.kv_heads * want_z) z_launch = want_z;
+            }
+            use_fused = (z_launch <= 64 && resident >= ba.n_slots * ba.base.kv_heads * z_launch);
+        }
+        const bool use_2kernel = !use_fused && ba.n_slots >= 2 && max_keys_all < 32768 && z_scr <= kMaxSplits;
+        if (use_fused || use_2kernel) {
+            BatchAttnArgsHip bh{};
+            bh.base.q = ba.base.q;
+            bh.base.r = ba.base.r;
+            bh.base.rel_table = ba.base.rel_table;
+            bh.base.pos = ba.base.pos;
+            bh.base.scale = ba.base.scale;
+            bh.base.window = ba.base.window;
+            bh.base.kv_heads = ba.base.kv_heads;
+            bh.base.long_splits = long_splits;
+
+            bh.ca_base.sink = ba.base.sink;
+            bh.ca_base.pos = ba.base.pos;
+            bh.ca_base.gate = ba.base.gate;
+            bh.ca_base.q8 = ba.base.q8;
+            bh.ca_base.out = out;
+            bh.ca_base.gate_ld = (int32_t) ba.base.gate_ld;
+            bh.ca_base.window = ba.base.window;
+            bh.ca_base.kv_heads = ba.base.kv_heads;
+            bh.ca_base.short_span = short_span ? 1 : 0;
+            bh.ca_base.long_splits = long_splits;
+
+            for (int s = 0; s < ba.n_slots; ++s) {
+                bh.k_cache[s] = ba.k_cache[s];
+                bh.v_cache[s] = ba.v_cache[s];
+                bh.cap[s] = (int32_t) ba.cap[s];
+                uint32_t cm = 0u, cs = 0u;
+                prepare_fastdiv_u32((uint32_t) ba.cap[s], cm, cs);
+                bh.cap_mul[s] = cm;
+                bh.slot_meta[s] = (uint32_t) ba.slot_off[s] | ((uint32_t) ba.slot_rows[s] << 8) | ((cs & 0xffu) << 16);
+            }
+
+            float* part_ml = static_cast<float*>(scratch);
+            float* part_acc = part_ml + (size_t) total_rows * nh * z_scr * 2;
+            cudaStream_t st = (cudaStream_t) stream;
+            if (use_fused) {
+                const uint32_t packed_base = ((uint32_t) z_scr << 8) | ((uint32_t) z_launch << 16) |
+                                             (short_span ? (1u << 24) : 0u) | (helper_combine ? (1u << 25) : 0u) |
+                                             (long_opt ? (1u << 26) : 0u);
+                const dim3 grid((unsigned) ba.base.kv_heads, (unsigned) z_launch, (unsigned) ba.n_slots);
+                if (ba.base.fp8) {
+                    if (max_slot_rows <= 5) bk::launch_pdl(attn_wmma_batch_hip_kernel<true, 1, true>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                    else                    bk::launch_pdl(attn_wmma_batch_hip_kernel<true, 2, true>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                } else {
+                    if (max_slot_rows <= 5) bk::launch_pdl(attn_wmma_batch_hip_kernel<false, 1, true>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                    else                    bk::launch_pdl(attn_wmma_batch_hip_kernel<false, 2, true>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                }
+                check("attention_decode_batch/fused");
+            } else {
+                const uint32_t packed_base = (((uint32_t) z_scr & 0xffu) << 8) |
+                                             (((uint32_t) z_grid & 0xffu) << 16) |
+                                             (short_span ? (1u << 24) : 0u) | (long_opt ? (1u << 26) : 0u) |
+                                             (((uint32_t) z_scr & 0x100u) ? (1u << 27) : 0u) |
+                                             (((uint32_t) z_grid & 0x100u) ? (1u << 28) : 0u);
+                const dim3 grid((unsigned) ba.base.kv_heads, (unsigned) z_grid, (unsigned) ba.n_slots);
+                if (ba.base.fp8) {
+                    if (max_slot_rows <= 5) bk::launch_pdl(attn_wmma_batch_hip_kernel<true, 1, false>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                    else                    bk::launch_pdl(attn_wmma_batch_hip_kernel<true, 2, false>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                } else {
+                    if (max_slot_rows <= 5) bk::launch_pdl(attn_wmma_batch_hip_kernel<false, 1, false>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                    else                    bk::launch_pdl(attn_wmma_batch_hip_kernel<false, 2, false>, grid, dim3(128), 0, st, bh, packed_base, part_ml, part_acc);
+                }
+                check("attention_decode_batch");
+                bk::launch_pdl(attn_combine_hip_kernel, dim3((unsigned) total_rows, (unsigned) nh), dim3(kHeadDim), 0, st,
+                               bh.ca_base, z_scr, (const float*) part_ml, (const float*) part_acc);
+                check("attention_decode_batch/combine");
+            }
+            return;
+        }
+    }
+
+    const size_t q8_stride = (size_t) nh * kHeadDim / 32 * 36;
+    for (int s = 0; s < ba.n_slots; ++s) {
+        const int rows_s = (int) ba.slot_rows[s];
+        if (rows_s <= 0) continue;
+        const int off = (int) ba.slot_off[s];
+        AttnArgs aai = ba.base;
+        aai.q = ba.base.q + (size_t) off * nh * kHeadDim;
+        aai.r = ba.base.r + (size_t) off * nh * kRel;
+        aai.sink = ba.base.sink + (size_t) off * nh;
+        aai.pos = ba.base.pos + off;
+        aai.k_cache = ba.k_cache[s];
+        aai.v_cache = ba.v_cache[s];
+        aai.cap = ba.cap[s];
+        aai.gate = ba.base.gate ? (ba.base.gate + (size_t) off * ba.base.gate_ld) : nullptr;
+        aai.q8 = ba.base.q8 ? (static_cast<uint8_t*>(ba.base.q8) + (size_t) off * q8_stride) : nullptr;
+        float* out_s = out ? (out + (size_t) off * nh * kHeadDim) : nullptr;
+        attention_decode(aai, rows_s, ba.max_keys[s], scratch, out_s, stream);
+    }
+}
+#endif
 
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
     if (rows <= 0) return;

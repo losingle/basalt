@@ -17,6 +17,7 @@
 #include "basalt/vision/video.hpp"
 
 #include <atomic>
+#include <cstdlib>
 #include <iterator>
 #include <sstream>
 
@@ -1066,12 +1067,22 @@ bool SessionRuntime::next_batch_window() {
             wins[i].round0 = t0;
             if (!slot_window_accept(act[i], wins[i])) return false;
         }
+        static const int max_draft_slots = []() {
+            if (const char* e = std::getenv("BASALT_BATCH_DRAFT_MAX_SLOTS")) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && *end == '\0' && v >= 0) return (int) v;
+            }
+            return 6;
+        }();
         std::vector<int> cont_idx_of((size_t) n_act, -1);
         int next_act = 0;
         for (int j = 0; j < n_act; ++j)
             if (wins[(size_t) j].fin == nullptr) cont_idx_of[(size_t) j] = next_act++;
         for (const size_t i : group) {
-            if (next_act >= 2 && wins[i].want > 0 && cont_idx_of[i] >= 0) {
+            if (next_act > max_draft_slots) {
+                wins[i].want = 0;
+            } else if (next_act >= 2 && wins[i].want > 0 && cont_idx_of[i] >= 0) {
                 const int next_limit = batch_share(cont_idx_of[i], next_act, cap);
                 wins[i].want = std::min(wins[i].want, std::max(0, next_limit - 1));
                 wins[i].batch_mode = true;
