@@ -557,11 +557,13 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     lds_barrier();
     pdl_wait();
 
-    int64_t lo_min = rlo[0], hi_max = rhi[0];
+    int64_t lo_min = rlo[0], lo_max = rlo[0], hi_min = rhi[0], hi_max = rhi[0];
 #pragma unroll
     for (int i = 1; i < kM; ++i) {
         if (i < M) {
             lo_min = min(lo_min, rlo[i]);
+            lo_max = max(lo_max, rlo[i]);
+            hi_min = min(hi_min, rhi[i]);
             hi_max = max(hi_max, rhi[i]);
         }
     }
@@ -594,92 +596,149 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const int j = tid & 15, grp = tid >> 4;
     const int m_loop_end = (M + 7) & ~7;
     const u32x4_v zero4 = u32x4_v{0u, 0u, 0u, 0u};
+    const bool linear_kv = (r.window == 0) && (hi_max <= r.cap);
 
-    for (int ch = (int) blockIdx.x; ch < n_chunks; ch += gx) {
-        const int64_t c0 = (int64_t) (r_base + ch) * CHUNK;
-        if (c0 >= hi_max) break;
-        const int64_t cell0 = (c0 < r.cap) ? c0 : (c0 % r.cap);
-        for (int sb = 0; sb < 2; ++sb) {
-            const int64_t t0 = c0 + sb * 16;
-            if (t0 >= hi_max || t0 + 16 <= lo_min) continue;
-
-            const int64_t pos_ld = t0 + k_ld_row;
-            u32x4_v rk0 = zero4, rk1 = zero4, rv0 = zero4, rv1 = zero4;
-            if (pos_ld >= lo_min && pos_ld < hi_max) {
-                int64_t ce_ld = cell0 + sb * 16 + k_ld_row;
+    const auto load_kv16 = [&](const __half* ptr, int64_t t0, u32x4_v& out0, u32x4_v& out1) {
+        const int64_t pos_ld = t0 + k_ld_row;
+        const bool ok = linear_kv
+            ? ((t0 + 15 < hi_max) || (pos_ld < hi_max))
+            : (pos_ld >= lo_min && pos_ld < hi_max);
+        if (ok) {
+            int64_t ce_ld;
+            if (linear_kv) {
+                ce_ld = pos_ld;
+            } else {
+                const int64_t t0_cell = (t0 < r.cap) ? t0 : (t0 % r.cap);
+                ce_ld = t0_cell + k_ld_row;
                 if (ce_ld >= r.cap) {
                     ce_ld -= r.cap;
                     if (ce_ld >= r.cap) ce_ld %= r.cap;
                 }
-                const int64_t row_ld = ce_ld * n_kv + kvh;
-                const auto* kp = gqa_as_gptr(reinterpret_cast<const u32x4_v*>(kc + row_ld * kHD + k_ld_col * 8));
-                const auto* vp = gqa_as_gptr(reinterpret_cast<const u32x4_v*>(vc + row_ld * kHD + k_ld_col * 8));
-                rk0 = kp[0];
-                rk1 = kp[8];
-                rv0 = vp[0];
-                rv1 = vp[8];
             }
-            *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][k_ld_col * 8]) = rk0;
-            *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][(k_ld_col + 8) * 8]) = rk1;
-            *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][k_ld_col * 8]) = rv0;
-            *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][(k_ld_col + 8) * 8]) = rv1;
-            lds_barrier();
+            const int64_t row_ld = ce_ld * n_kv + kvh;
+            const auto* p = gqa_as_gptr(reinterpret_cast<const u32x4_v*>(ptr + row_ld * kHD + k_ld_col * 8));
+            out0 = p[0];
+            out1 = p[8];
+        } else {
+            out0 = zero4;
+            out1 = zero4;
+        }
+    };
 
-            const f16x8_v kb0 = *reinterpret_cast<const f16x8_v*>(&s_k[m_lane][d0 + k_half * 8]);
-            const f16x8_v kb1 = *reinterpret_cast<const f16x8_v*>(&s_k[m_lane][d0 + 16 + k_half * 8]);
+    int ch = (int) blockIdx.x, sb = 0;
+    const auto advance_t0 = [&](int64_t& t0_out) -> bool {
+        while (ch < n_chunks) {
+            const int64_t c0 = (int64_t) (r_base + ch) * CHUNK;
+            if (c0 >= hi_max) return false;
+            const int64_t t0 = c0 + sb * 16;
+            if (sb == 0) {
+                sb = 1;
+            } else {
+                sb = 0;
+                ch += gx;
+            }
+            if (t0 < hi_max && t0 + 16 > lo_min) {
+                t0_out = t0;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    int64_t t0_cur = 0;
+    bool has_cur = advance_t0(t0_cur);
+    u32x4_v rk0 = zero4, rk1 = zero4;
+    if (has_cur) load_kv16(kc, t0_cur, rk0, rk1);
+
+    while (has_cur) {
+        *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][k_ld_col * 8]) = rk0;
+        *reinterpret_cast<u32x4_v*>(&s_k[k_ld_row][(k_ld_col + 8) * 8]) = rk1;
+        u32x4_v rv0, rv1;
+        load_kv16(vc, t0_cur, rv0, rv1);
+        lds_barrier();
+
+        const f16x8_v kb0 = *reinterpret_cast<const f16x8_v*>(&s_k[m_lane][d0 + k_half * 8]);
+        const f16x8_v kb1 = *reinterpret_cast<const f16x8_v*>(&s_k[m_lane][d0 + 16 + k_half * 8]);
+#pragma unroll
+        for (int mt = 0; mt < MTILES; ++mt) {
+            f32x8_v c = f32x8_v{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[mt][0], kb0, c);
+            c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[mt][1], kb1, c);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) u.qkt[warp][mt * 16 + k_half * 8 + i][m_lane] = c[i];
+            if constexpr (MTILES > 1) {
+                if (mt + 1 < MTILES) __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        lds_barrier();
+
+        const bool all_in_range = (t0_cur >= lo_max) && (t0_cur + 15 < hi_min);
+        for (int m_base = 0; m_base < m_loop_end; m_base += 8) {
+            const int m = m_base + grp;
+            float sc = -INFINITY;
+            if (m < M) {
+                const int64_t pos = t0_cur + j;
+                if (all_in_range || (pos >= rlo[m] && pos < rhi[m]))
+                    sc = u.qkt[0][m][j] + u.qkt[1][m][j] + u.qkt[2][m][j] + u.qkt[3][m][j];
+            }
+            float mt_v = sc;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+            mt_v = fmaxf(mt_v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, mt_v), (8 << 10) | 0x1F)));
+            mt_v = fmaxf(mt_v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, mt_v), (4 << 10) | 0x1F)));
+            mt_v = fmaxf(mt_v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, mt_v), (2 << 10) | 0x1F)));
+            mt_v = fmaxf(mt_v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, mt_v), (1 << 10) | 0x1F)));
+#else
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) mt_v = fmaxf(mt_v, __shfl_xor(mt_v, o, 16));
+#endif
+            const float m_old = s_m[m];
+            const float mn = fmaxf(m_old, mt_v);
+            const float corr = fast_exp2f_hip(m_old - mn);
+            const float wp = (sc == -INFINITY) ? 0.0f : fast_exp2f_hip(sc - mn);
+            float ls = wp;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+            ls += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, ls), (8 << 10) | 0x1F));
+            ls += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, ls), (4 << 10) | 0x1F));
+            ls += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, ls), (2 << 10) | 0x1F));
+            ls += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, ls), (1 << 10) | 0x1F));
+#else
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
+#endif
+            s_p[m][j] = static_cast<_Float16>(wp);
+            if (j == 0) {
+                s_corr[m] = corr;
+                s_m[m] = mn;
+                s_l[m] = fmaf(s_l[m], corr, ls);
+            }
+        }
+
+        *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][k_ld_col * 8]) = rv0;
+        *reinterpret_cast<u32x4_v*>(&s_v[k_ld_row][(k_ld_col + 8) * 8]) = rv1;
+        lds_barrier();
+
+        int64_t t0_next = 0;
+        const bool has_next = advance_t0(t0_next);
+        if (has_next) load_kv16(kc, t0_next, rk0, rk1);
+        __builtin_amdgcn_sched_barrier(0);
+
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int d_col = d0 + nt * 16 + m_lane;
+            f16x8_v vb;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) vb[kk] = s_v[k_half * 8 + kk][d_col];
 #pragma unroll
             for (int mt = 0; mt < MTILES; ++mt) {
-                f32x8_v c = f32x8_v{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[mt][0], kb0, c);
-                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[mt][1], kb1, c);
+                const f16x8_v pa = *reinterpret_cast<const f16x8_v*>(&s_p[mt * 16 + m_lane][k_half * 8]);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) u.qkt[warp][mt * 16 + k_half * 8 + i][m_lane] = c[i];
+                for (int i = 0; i < 8; ++i) o_acc[mt][nt][i] *= s_corr[mt * 16 + k_half * 8 + i];
+                o_acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa, vb, o_acc[mt][nt]);
             }
-            lds_barrier();
-
-            for (int m_base = 0; m_base < m_loop_end; m_base += 8) {
-                const int m = m_base + grp;
-                float sc = -INFINITY;
-                if (m < M) {
-                    const int64_t pos = t0 + j;
-                    if (pos >= rlo[m] && pos < rhi[m])
-                        sc = u.qkt[0][m][j] + u.qkt[1][m][j] + u.qkt[2][m][j] + u.qkt[3][m][j];
-                }
-                float mt_v = sc;
-#pragma unroll
-                for (int o = 8; o > 0; o >>= 1) mt_v = fmaxf(mt_v, __shfl_xor(mt_v, o, 16));
-                const float m_old = s_m[m];
-                const float mn = fmaxf(m_old, mt_v);
-                const float corr = fast_exp2f_hip(m_old - mn);
-                const float wp = (sc == -INFINITY) ? 0.0f : fast_exp2f_hip(sc - mn);
-                float ls = wp;
-#pragma unroll
-                for (int o = 8; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 16);
-                s_p[m][j] = static_cast<_Float16>(wp);
-                if (j == 0) {
-                    s_corr[m] = corr;
-                    s_m[m] = mn;
-                    s_l[m] = fmaf(s_l[m], corr, ls);
-                }
-            }
-            lds_barrier();
-
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                const int d_col = d0 + nt * 16 + m_lane;
-                f16x8_v vb;
-#pragma unroll
-                for (int kk = 0; kk < 8; ++kk) vb[kk] = s_v[k_half * 8 + kk][d_col];
-#pragma unroll
-                for (int mt = 0; mt < MTILES; ++mt) {
-                    const f16x8_v pa = *reinterpret_cast<const f16x8_v*>(&s_p[mt * 16 + m_lane][k_half * 8]);
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) o_acc[mt][nt][i] *= s_corr[mt * 16 + k_half * 8 + i];
-                    o_acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa, vb, o_acc[mt][nt]);
-                }
-            }
-            lds_barrier();
         }
+
+        t0_cur = t0_next;
+        has_cur = has_next;
     }
 
     // Fast single-split path: write normalized output directly without scratch or decode_merge_kernel.

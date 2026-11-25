@@ -32,7 +32,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace basalt::kernels {
 void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
@@ -197,14 +199,120 @@ bool dspark_graphs_enabled() {
     return v;
 }
 
-// Map chunk count (32 cells/chunk) onto split buckets {1, 2, 4, 8, 16}:
-// on 64 CUs with 8 KV heads, gx=8 is 1 full wave (64 CTAs), gx=16 is 2 waves (128 CTAs).
+bool dspark_long_splits_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_LONG_SPLITS");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
+
+bool tp2_fast_kv_xfer_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_TP2_FAST_KV_XFER");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+// Map chunk count (32 cells/chunk) onto split buckets within kAttBuckets (6):
+// - BASALT_DSPARK_LONG_SPLITS=0 (default): {1, 2, 4, 8, 16}.
+// - BASALT_DSPARK_LONG_SPLITS=1 (opt-in): {1, 4, 8, 16, 32, 64} -> 256 CTAs (>1024 chunks) / 512 CTAs (>4096 chunks).
 int att_splits_bucket(int64_t chunks) {
     if (chunks <= 1) return 0;     // gx = 1 (direct register output, no merge kernel)
+    if (dspark_long_splits_enabled()) {
+        if (chunks <= 4) return 1;     // gx = 4
+        if (chunks <= 16) return 2;    // gx = 8  (<= 512 cells, 1 full wave)
+        if (chunks <= 1024) return 3;  // gx = 16 (<= 32K cells, 2 full waves; preserves 4K)
+        if (chunks <= 4096) return 4;  // gx = 32 (<= 128K cells, 4 full waves)
+        return 5;                      // gx = 64 (> 128K cells, 8 full waves)
+    }
     if (chunks <= 2) return 1;     // gx = 2
     if (chunks <= 4) return 2;     // gx = 4
     if (chunks <= 16) return 3;    // gx = 8  (<= 512 cells, 1 full wave)
     return 4;                      // gx = 16 (> 512 cells, 2 full waves)
+}
+
+int bucket_gx(int bucket) {
+    if (dspark_long_splits_enabled()) {
+        static constexpr int kLongGx[6] = {1, 4, 8, 16, 32, 64};
+        return (bucket >= 0 && bucket < 6) ? kLongGx[bucket] : 16;
+    }
+    return 1 << bucket;
+}
+
+constexpr size_t kDsparkKvXferChunkBytes = 16ull << 20;   // 16 MiB matching ConversationBuffer::segment_bytes
+
+struct DsparkKvStaging {
+    uint8_t* buf[2] = {nullptr, nullptr};
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    int dev = -1;
+    bool ready = false;
+    bool failed = false;
+};
+
+std::mutex& dspark_kv_staging_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const DsparkHook*, DsparkKvStaging>& dspark_kv_staging_map() {
+    static std::unordered_map<const DsparkHook*, DsparkKvStaging> m;
+    return m;
+}
+
+void dspark_kv_staging_free(const DsparkHook* key) {
+    DsparkKvStaging st;
+    {
+        std::lock_guard<std::mutex> lock(dspark_kv_staging_mu());
+        auto it = dspark_kv_staging_map().find(key);
+        if (it == dspark_kv_staging_map().end()) return;
+        st = it->second;
+        dspark_kv_staging_map().erase(it);
+    }
+    int prev = 0;
+    const bool sw = st.dev >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != st.dev;
+    if (sw) (void) cudaSetDevice(st.dev);
+    for (int i = 0; i < 2; ++i) {
+        if (st.ev[i]) (void) cudaEventDestroy(st.ev[i]);
+        if (st.buf[i]) (void) cudaFreeHost(st.buf[i]);
+    }
+    if (sw) (void) cudaSetDevice(prev);
+}
+
+bool dspark_kv_staging_acquire(const DsparkHook* key, int dev, DsparkKvStaging& out) {
+    std::lock_guard<std::mutex> lock(dspark_kv_staging_mu());
+    DsparkKvStaging& st = dspark_kv_staging_map()[key];
+    if (st.ready) {
+        out = st;
+        return true;
+    }
+    if (st.failed) return false;
+    st.dev = dev;
+    int prev = 0;
+    const bool sw = dev >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev;
+    if (sw) (void) cudaSetDevice(dev);
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; ++i) {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&st.buf[i]), kDsparkKvXferChunkBytes, cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&st.ev[i], cudaEventDisableTiming) != cudaSuccess) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        for (int i = 0; i < 2; ++i) {
+            if (st.ev[i]) { (void) cudaEventDestroy(st.ev[i]); st.ev[i] = nullptr; }
+            if (st.buf[i]) { (void) cudaFreeHost(st.buf[i]); st.buf[i] = nullptr; }
+        }
+        (void) cudaGetLastError();
+        st.failed = true;
+        if (sw) (void) cudaSetDevice(prev);
+        return false;
+    }
+    if (sw) (void) cudaSetDevice(prev);
+    st.ready = true;
+    out = st;
+    return true;
 }
 
 namespace bk = basalt::kernels;
@@ -630,6 +738,7 @@ void DsparkHook::destroy_graphs() {
 
 DsparkHook::~DsparkHook() {
     destroy_graphs();
+    dspark_kv_staging_free(this);
 #if defined(BASALT_HIP)
     if (peer_dev_ >= 0) {
         int prev = 0;
@@ -1286,9 +1395,9 @@ void DsparkHook::stage_head_peer(int n, void* peer_stream) {
 // Run the entire block (all 4 stages + all 3 device-pos GQA layers) in one stream so it captures into 1 graph.
 void DsparkHook::run_full(int n, int bucket, void* stream) {
     const DsparkGeometry& d = w_->geo;
-    const int full_gx = 1 << bucket;
+    const int full_gx = bucket_gx(bucket);
     const int64_t swa_chunks = (ring_cells(d) + 31) / 32 + 1;
-    const int swa_max_gx = 1 << att_splits_bucket(swa_chunks);
+    const int swa_max_gx = bucket_gx(att_splits_bucket(swa_chunks));
     for (int k = 0; k <= d.n_layers; ++k) {
         if (k > 0) {
             const Cache& c = cache_[(size_t) k - 1];
@@ -1547,7 +1656,17 @@ size_t DsparkHook::cells_bytes(int64_t positions) const {
 }
 
 bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const {
-    cudaStreamSynchronize((cudaStream_t) stream);
+    const cudaStream_t cu_st = (cudaStream_t) stream;
+    (void) cudaStreamSynchronize(cu_st);
+    const size_t total_bytes = (size_t) positions * kKV * 2;
+    DsparkKvStaging st;
+    const int dev =
+#if defined(BASALT_HIP)
+        dev0_;
+#else
+        -1;
+#endif
+    const bool use_fast = total_bytes > 0 && tp2_fast_kv_xfer_enabled() && dspark_kv_staging_acquire(this, dev, st);
     for (const Cache& c : cache_) {
         if (c.ring) continue;
         core::ConversationKv k;
@@ -1556,36 +1675,97 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
         k.cells = positions;
         k.heads = kKvHeads;
         k.head_dim = kHeadDim;
-        k.k.resize_for_overwrite((size_t) positions * kKV * 2);
-        k.v.resize_for_overwrite((size_t) positions * kKV * 2);
-        const auto down = [&](const uint16_t* dev, core::ConversationBuffer& to) {
+        k.k.resize_for_overwrite(total_bytes);
+        k.v.resize_for_overwrite(total_bytes);
+        const auto down_legacy = [&](const uint16_t* dev_ptr, core::ConversationBuffer& to) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return cudaMemcpy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                return cudaMemcpy(p, (const uint8_t*) dev_ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             });
         };
-        if (!down(c.k, k.k) || !down(c.v, k.v)) return false;
+        const auto down_fast = [&](const uint16_t* dev_ptr, core::ConversationBuffer& to) {
+            const size_t n_chunks = (total_bytes + kDsparkKvXferChunkBytes - 1) / kDsparkKvXferChunkBytes;
+            const size_t len0 = std::min(kDsparkKvXferChunkBytes, total_bytes);
+            if (cudaMemcpyAsync(st.buf[0], (const uint8_t*) dev_ptr, len0, cudaMemcpyDeviceToHost, cu_st) != cudaSuccess ||
+                cudaEventRecord(st.ev[0], cu_st) != cudaSuccess)
+                return false;
+            for (size_t ci = 1; ci <= n_chunks; ++ci) {
+                if (ci < n_chunks) {
+                    const size_t off_n = ci * kDsparkKvXferChunkBytes;
+                    const size_t len_n = std::min(kDsparkKvXferChunkBytes, total_bytes - off_n);
+                    if (cudaMemcpyAsync(st.buf[ci & 1], (const uint8_t*) dev_ptr + off_n, len_n,
+                                        cudaMemcpyDeviceToHost, cu_st) != cudaSuccess ||
+                        cudaEventRecord(st.ev[ci & 1], cu_st) != cudaSuccess)
+                        return false;
+                }
+                const size_t prev = ci - 1;
+                if (cudaEventSynchronize(st.ev[prev & 1]) != cudaSuccess) return false;
+                const size_t off_p = prev * kDsparkKvXferChunkBytes;
+                const size_t len_p = std::min(kDsparkKvXferChunkBytes, total_bytes - off_p);
+                uint8_t* src = st.buf[prev & 1];
+                if (!to.visit(off_p, len_p, [&](uint8_t* p, size_t n, size_t at) {
+                        std::memcpy(p, src + (at - off_p), n);
+                        return true;
+                    }))
+                    return false;
+            }
+            return true;
+        };
+        const bool ok_k = use_fast ? down_fast(c.k, k.k) : down_legacy(c.k, k.k);
+        const bool ok_v = ok_k && (use_fast ? down_fast(c.v, k.v) : down_legacy(c.v, k.v));
+        if (!ok_v) return false;
         kv.push_back(std::move(k));
     }
     return true;
 }
 
 bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream) {
-    cudaStreamSynchronize((cudaStream_t) stream);
+    const cudaStream_t cu_st = (cudaStream_t) stream;
+    (void) cudaStreamSynchronize(cu_st);
+    const size_t total_bytes = (size_t) positions * kKV * 2;
+    DsparkKvStaging st;
+    const int dev =
+#if defined(BASALT_HIP)
+        dev0_;
+#else
+        -1;
+#endif
+    const bool use_fast = total_bytes > 0 && tp2_fast_kv_xfer_enabled() && dspark_kv_staging_acquire(this, dev, st);
     for (const Cache& c : cache_) {
         if (c.ring) continue;
         if (at >= kv.size()) return false;
         const core::ConversationKv& k = kv[at];
         if (k.format != 3 || k.cells != positions || k.heads != kKvHeads || k.head_dim != kHeadDim ||
-            k.k.size() != (size_t) positions * kKV * 2 || positions > c.cap)
+            k.k.size() != total_bytes || k.v.size() != total_bytes || positions > c.cap)
             return false;
-        const auto up = [&](uint16_t* dev, const core::ConversationBuffer& from) {
+        const auto up_legacy = [&](uint16_t* dev_ptr, const core::ConversationBuffer& from) {
             return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t off) {
-                return cudaMemcpy((uint8_t*) dev + off, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                return cudaMemcpy((uint8_t*) dev_ptr + off, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
             });
         };
-        if (!up(c.k, k.k) || !up(c.v, k.v)) return false;
+        const auto up_fast = [&](uint16_t* dev_ptr, const core::ConversationBuffer& from) {
+            const size_t n_chunks = (total_bytes + kDsparkKvXferChunkBytes - 1) / kDsparkKvXferChunkBytes;
+            for (size_t ci = 0; ci < n_chunks; ++ci) {
+                if (ci >= 2 && cudaEventSynchronize(st.ev[ci & 1]) != cudaSuccess) return false;
+                const size_t off = ci * kDsparkKvXferChunkBytes;
+                const size_t len = std::min(kDsparkKvXferChunkBytes, total_bytes - off);
+                uint8_t* dst = st.buf[ci & 1];
+                if (!from.visit(off, len, [&](const uint8_t* p, size_t n, size_t at_off) {
+                        std::memcpy(dst + (at_off - off), p, n);
+                        return true;
+                    }))
+                    return false;
+                if (cudaMemcpyAsync((uint8_t*) dev_ptr + off, dst, len, cudaMemcpyHostToDevice, cu_st) != cudaSuccess ||
+                    cudaEventRecord(st.ev[ci & 1], cu_st) != cudaSuccess)
+                    return false;
+            }
+            return true;
+        };
+        const bool ok_k = use_fast ? up_fast(c.k, k.k) : up_legacy(c.k, k.k);
+        const bool ok_v = ok_k && (use_fast ? up_fast(c.v, k.v) : up_legacy(c.v, k.v));
+        if (!ok_v) return false;
         ++at;
     }
+    if (use_fast && cudaStreamSynchronize(cu_st) != cudaSuccess) return false;
     return true;
 }
 
