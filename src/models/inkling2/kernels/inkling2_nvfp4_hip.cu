@@ -338,6 +338,8 @@ __global__ void __launch_bounds__(256) q8_0_experts_nvfp4_amax_kernel(
 }
 
 // Grid = (486, n_expert, 1), Block = (256, 1, 1): 1 thread per 64-weight NVFP4 SoA block across Gate/Up/Down.
+// QUANT_MODE: 0 = pure UE4M3 RTN (no clipping), 1 = ceiling UE4M3 (zero clipping), 2 = non-clipping 2-cand MSE.
+template <int QUANT_MODE>
 __global__ void __launch_bounds__(256) q8_0_experts_to_nvfp4_soa_kernel(
         const uint8_t* __restrict__ src_base, size_t src_stride, size_t src_up_off, size_t src_down_off,
         uint8_t* __restrict__ dst_base, size_t dst_stride) {
@@ -369,7 +371,6 @@ __global__ void __launch_bounds__(256) q8_0_experts_to_nvfp4_soa_kernel(
             vals[2 * j + 1] = d_q8 * static_cast<float>(static_cast<int8_t>(pair >> 8));
         }
 
-        static constexpr float kE2M1Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int sb = half_i * 2 + sub;
@@ -380,28 +381,39 @@ __global__ void __launch_bounds__(256) q8_0_experts_to_nvfp4_soa_kernel(
             uint8_t sb_byte = 0u;
             if (mabs > 0.0f && gs > 0.0f) {
                 const uint8_t sb_rtn = f32_to_ue4m3_fn(mabs / (6.0f * gs));
-                const int lo_c = (sb_rtn > 2u) ? static_cast<int>(sb_rtn) - 2 : 1;
-                const int hi_c = (sb_rtn < 0x7Eu) ? static_cast<int>(sb_rtn) + 1 : 0x7E;
-                uint8_t best_c = (sb_rtn > 0u) ? sb_rtn : 1u;
-                float best_err = 1e30f;
-                for (int cand = lo_c; cand <= hi_c; ++cand) {
-                    const float sc_c = ue4m3_fn_to_f32(static_cast<uint8_t>(cand)) * gs;
-                    const float inv_c = 1.0f / sc_c;
-                    float err = 0.0f;
+                if constexpr (QUANT_MODE == 0) {
+                    sb_byte = (sb_rtn > 0u) ? sb_rtn : 1u;
+                } else if constexpr (QUANT_MODE == 1) {
+                    uint8_t sb_ceil = sb_rtn;
+                    if (ue4m3_fn_to_f32(sb_ceil) * (6.0f * gs) < mabs && sb_ceil < 0x7Eu) {
+                        ++sb_ceil;
+                    }
+                    sb_byte = (sb_ceil > 0u) ? sb_ceil : 1u;
+                } else {
+                    static constexpr float kE2M1Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+                    const int lo_c = (sb_rtn > 1u) ? static_cast<int>(sb_rtn) : 1;
+                    const int hi_c = (sb_rtn < 0x7Eu) ? static_cast<int>(sb_rtn) + 1 : 0x7E;
+                    uint8_t best_c = (sb_rtn > 0u) ? sb_rtn : 1u;
+                    float best_err = 1e30f;
+                    for (int cand = lo_c; cand <= hi_c; ++cand) {
+                        const float sc_c = ue4m3_fn_to_f32(static_cast<uint8_t>(cand)) * gs;
+                        const float inv_c = 1.0f / sc_c;
+                        float err = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) {
-                        const uint32_t q = f32_to_e2m1_ties_even(vp[j] * inv_c);
-                        const float mag = kE2M1Mag[q & 7u];
-                        const float dq = (q & 8u) ? (-mag * sc_c) : (mag * sc_c);
-                        const float d = vp[j] - dq;
-                        err = fmaf(d, d, err);
+                        for (int j = 0; j < 16; ++j) {
+                            const uint32_t q = f32_to_e2m1_ties_even(vp[j] * inv_c);
+                            const float mag = kE2M1Mag[q & 7u];
+                            const float dq = (q & 8u) ? (-mag * sc_c) : (mag * sc_c);
+                            const float d = vp[j] - dq;
+                            err = fmaf(d, d, err);
+                        }
+                        if (err < best_err) {
+                            best_err = err;
+                            best_c = static_cast<uint8_t>(cand);
+                        }
                     }
-                    if (err < best_err) {
-                        best_err = err;
-                        best_c = static_cast<uint8_t>(cand);
-                    }
+                    sb_byte = best_c;
                 }
-                sb_byte = best_c;
             }
             const float sd = ue4m3_fn_to_f32(sb_byte);
             const float inv = (sd > 0.0f && gs > 0.0f) ? (1.0f / (sd * gs)) : 0.0f;
@@ -1293,11 +1305,13 @@ void nvfp4_repack_layer_soa_hip(uint8_t* experts_base, size_t expert_stride, int
 }
 
 void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, size_t src_up_off, size_t src_down_off,
-                                  uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream) {
+                                  uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream,
+                                  int quant_mode) {
     if (!src_q8 || !dst_nvfp4_soa || n_expert <= 0 || dst_stride < kNvfp4BlobBytes || src_up_off == 0 ||
-        src_down_off <= src_up_off) {
-        basalt::log::error("basalt", "q8_0_experts_to_nvfp4_soa_hip: invalid args (n=%d dst_stride=%zu)",
-                           n_expert, dst_stride);
+        src_down_off <= src_up_off || quant_mode < 0 || quant_mode > 2) {
+        basalt::log::error("basalt",
+                           "q8_0_experts_to_nvfp4_soa_hip: invalid args (n=%d dst_stride=%zu quant_mode=%d)",
+                           n_expert, dst_stride, quant_mode);
         std::exit(1);
     }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -1306,9 +1320,27 @@ void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, siz
         src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
     ck(cudaGetLastError(), "q8_0_experts_nvfp4_amax_kernel");
     const dim3 g_quant(static_cast<unsigned>((3 * kMatBlocks) / 256), static_cast<unsigned>(n_expert), 1u);
-    q8_0_experts_to_nvfp4_soa_kernel<<<g_quant, 256, 0, s>>>(
-        src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
+    switch (quant_mode) {
+        case 1:
+            q8_0_experts_to_nvfp4_soa_kernel<1><<<g_quant, 256, 0, s>>>(
+                src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
+            break;
+        case 2:
+            q8_0_experts_to_nvfp4_soa_kernel<2><<<g_quant, 256, 0, s>>>(
+                src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
+            break;
+        default:
+            q8_0_experts_to_nvfp4_soa_kernel<0><<<g_quant, 256, 0, s>>>(
+                src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
+            break;
+    }
     ck(cudaGetLastError(), "q8_0_experts_to_nvfp4_soa_kernel");
+}
+
+void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, size_t src_up_off, size_t src_down_off,
+                                  uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream) {
+    q8_0_experts_to_nvfp4_soa_hip(src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride, n_expert,
+                                  stream, 0);
 }
 
 void nvfp4_soa_moe_decode_hip(const unsigned long long* grp_ptr, const int32_t* grp_start,

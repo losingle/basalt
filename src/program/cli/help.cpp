@@ -121,6 +121,8 @@ void usage() {
                  "  --two-stage-head     two-stage exact LM head (lossless; opt-in)\n"
                  "  --flash-screen-head  2-bit screened fast LM head (lossy; opt-in)\n"
                  "  --flash-coda-nvfp4   NVFP4 coda shortcuts (lossy; opt-in)\n"
+                 "  --flash-coda-layers MASK  NVFP4 coda shortcuts bitmask in 1..15 over layers 20..23 (lossy; opt-in)\n"
+                 "  --flash-fp8-dense N  FP8 dense decode mode in {0, 1, 2, 3} (lossy when > 0; default 0)\n"
                  "  --flash-moe-tail-tau TAU  drop tiny MoE routing tail weights below TAU (lossy when > 0; default 0)\n"
                  "  --dspark-chain-conf CONF  DSpark chained speculative confidence gate in [0, 1] (lossless; default 0)\n"
                  "  --route-tail-skip [R]  MoE models: a decode window drops a routed expert no GPU holds when every\n"

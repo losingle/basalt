@@ -159,6 +159,39 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-coda-nvfp4") {
                 basalt::platform::set_env("BASALT_FLASH_CODA_NVFP4", "1");
                 o.lossy.push_back({"--flash-coda-nvfp4", "--flash-coda-nvfp4 enables NVFP4 coda shortcuts"});
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-coda-layers") {
+                const char* val = next("--flash-coda-layers");
+                const std::string_view sv(val);
+                int mask = 0;
+                const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), mask);
+                if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || mask < 1 || mask > 15) {
+                    basalt::log::error("basalt", "--flash-coda-layers: MASK must be in 1..15");
+                    return 2;
+                }
+                const std::string mask_str = std::to_string(mask);
+                basalt::platform::set_env("BASALT_FLASH_CODA_NVFP4", "1");
+                basalt::platform::set_env("BASALT_FLASH_CODA_MASK", mask_str.c_str());
+                char effect[128];
+                std::snprintf(effect, sizeof effect,
+                              "--flash-coda-layers %d enables NVFP4 coda shortcuts (mask=%d)", mask, mask);
+                o.lossy.push_back({"--flash-coda-layers", effect});
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-fp8-dense") {
+                const char* val = next("--flash-fp8-dense");
+                const std::string_view sv(val);
+                int mode = -1;
+                const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), mode);
+                if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || mode < 0 || mode > 3) {
+                    basalt::log::error("basalt", "--flash-fp8-dense: N must be in {0, 1, 2, 3}");
+                    return 2;
+                }
+                const std::string mode_str = std::to_string(mode);
+                basalt::platform::set_env("BASALT_DECODE_FP8_DENSE", mode_str.c_str());
+                if (mode > 0) {
+                    char effect[128];
+                    std::snprintf(effect, sizeof effect,
+                                  "--flash-fp8-dense %d enables FP8 dense decode mode %d", mode, mode);
+                    o.lossy.push_back({"--flash-fp8-dense", effect});
+                }
             } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-moe-tail-tau") {
                 const char* val = next("--flash-moe-tail-tau");
                 char* e = nullptr;

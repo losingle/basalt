@@ -25,6 +25,11 @@
 #include <cstring>
 
 namespace basalt::models::inkling2 {
+#if defined(BASALT_HIP)
+void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, size_t src_up_off, size_t src_down_off,
+                                  uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream,
+                                  int quant_mode);
+#endif
 namespace bk = basalt::kernels;
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
@@ -1060,8 +1065,31 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             want_flash_coda_nvfp4 = (env[0] == '1' && env[1] == '\0');
         }
         if (want_flash_coda_nvfp4 && pack_.geo.n_embd == kNvfp4Width && pack_.geo.n_ff_exp == kNvfp4FF) {
+            int coda_mask = 15;
+            if (const char* env = std::getenv("BASALT_FLASH_CODA_MASK")) {
+                char* end = nullptr;
+                const long v = std::strtol(env, &end, 10);
+                if (end != env && *end == '\0' && v >= 1 && v <= 15) {
+                    coda_mask = static_cast<int>(v);
+                } else {
+                    basalt::log::warn("basalt inkling2",
+                                      "BASALT_FLASH_CODA_MASK='%s' invalid (expected 1..15); using 15", env);
+                }
+            }
+            int quant_mode = 0;
+            if (const char* env = std::getenv("BASALT_FLASH_CODA_QUANT_MODE")) {
+                char* end = nullptr;
+                const long v = std::strtol(env, &end, 10);
+                if (end != env && *end == '\0' && v >= 0 && v <= 2) {
+                    quant_mode = static_cast<int>(v);
+                } else {
+                    basalt::log::warn("basalt inkling2",
+                                      "BASALT_FLASH_CODA_QUANT_MODE='%s' invalid (expected 0..2); using 0", env);
+                }
+            }
             std::vector<int> coda_layers;
             for (int l = 20; l <= 23 && l < pack_.geo.n_layers; ++l) {
+                if (((coda_mask >> (l - 20)) & 1) == 0) continue;
                 const LayerWeights& w = layers_[(size_t) l];
                 if (w.gu_type == 8 && w.d_type == 8 && !w.slot_map && w.n_spill == 0 && w.experts != nullptr) {
                     coda_layers.push_back(l);
@@ -1082,6 +1110,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                     cudaFree(ptr);
                 };
                 uint64_t saved_bytes = 0;
+                int converted_layers = 0;
                 for (int l : coda_layers) {
                     LayerWeights& w = layers_[(size_t) l];
                     uint8_t* new_e0 = nullptr;
@@ -1093,7 +1122,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         break;
                     }
                     q8_0_experts_to_nvfp4_soa_hip(w.experts, w.expert_stride, Lq8.up_off, Lq8.down_off, new_e0,
-                                                  nv_stride, n_local0, nullptr);
+                                                  nv_stride, n_local0, nullptr, quant_mode);
                     uint8_t* new_e1 = nullptr;
                     bool peer_ok = true;
                     if (tp2_) {
@@ -1104,7 +1133,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         } else if (!tp2_rep_experts_) {
                             const LayerWeights& wp = peer_layers_[(size_t) l];
                             q8_0_experts_to_nvfp4_soa_hip(wp.experts, wp.expert_stride, Lq8.up_off, Lq8.down_off,
-                                                          new_e1, nv_stride, n_local1, nullptr);
+                                                          new_e1, nv_stride, n_local1, nullptr, quant_mode);
                         }
                         cudaSetDevice(device_);
                     }
@@ -1187,10 +1216,12 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                     dev_.push_back(new_e0);
                     if ((size_t) l < desc_.expert_gate_up_type.size()) desc_.expert_gate_up_type[(size_t) l] = kTypeNvfp4;
                     if ((size_t) l < desc_.expert_down_type.size()) desc_.expert_down_type[(size_t) l] = kTypeNvfp4;
+                    ++converted_layers;
                 }
-                basalt::log::info("basalt inkling2",
-                                  "BASALT_FLASH_CODA_NVFP4: converted coda Q8_0 layers to NVFP4 SoA (saved %.1f MiB)",
-                                  (double) saved_bytes / (double) kMiB);
+                basalt::log::info(
+                    "basalt inkling2",
+                    "BASALT_FLASH_CODA_NVFP4: converted %d coda Q8_0 layers (mask=%d, quant_mode=%d) to NVFP4 SoA (saved %.1f MiB)",
+                    converted_layers, coda_mask, quant_mode, (double) saved_bytes / (double) kMiB);
             }
         }
     }
