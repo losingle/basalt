@@ -10,6 +10,10 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/nvfp4_decode_hip.hpp"
+#if defined(BASALT_HIP)
+#include "basalt/models/inkling2/fp8_decode_hip.hpp"
+#include "basalt/models/inkling2/q8_soa_decode_hip.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -1171,6 +1175,654 @@ void test_nvfp4_soa_moe_multirow() {
     cudaFree(dblobs);
     cudaStreamDestroy(st);
 }
+
+inline void quantize_q8_1_rows(const float* x, void* x_q8_1, int n_in, int ncols, cudaStream_t st) {
+    const size_t row_bytes = bk::native_q8_1_bytes(n_in, 1);
+    for (int off = 0; off < ncols; off += 8) {
+        const int chunk = std::min(8, ncols - off);
+        bk::native_quantize_q8_1(x + (size_t) off * n_in,
+                                 static_cast<uint8_t*>(x_q8_1) + (size_t) off * row_bytes, n_in, chunk, st);
+    }
+}
+
+void test_coda_q8_to_nvfp4_soa() {
+    constexpr int NE = 2;
+    constexpr int H = kNvfp4Width;
+    constexpr int FF = kNvfp4FF;
+    const auto* q8tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    const auto* fp4tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    const bk::NativeExpertLayout Lq8 = bk::native_expert_layout(8, 8, H, FF);
+    const size_t q8_stride = Lq8.bytes;
+
+    std::vector<uint8_t> h_q8((size_t) NE * q8_stride, 0);
+    std::vector<std::vector<float>> h_w_ref((size_t) NE * 3);
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* eb = h_q8.data() + (size_t) e * q8_stride;
+        auto fill = [&](int rows, int cols, size_t off, size_t row_b, std::vector<float>& dst_f) {
+            dst_f = randn((size_t) rows * cols, 0.05f);
+            for (int r = 0; r < rows; ++r) q8tr->from_float_ref(&dst_f[(size_t) r * cols], eb + off + (size_t) r * row_b, cols);
+        };
+        fill(FF, H, 0u, Lq8.gu_row, h_w_ref[(size_t) e * 3 + 0]);
+        fill(FF, H, Lq8.up_off, Lq8.gu_row, h_w_ref[(size_t) e * 3 + 1]);
+        fill(H, FF, Lq8.down_off, Lq8.d_row, h_w_ref[(size_t) e * 3 + 2]);
+    }
+
+    uint8_t* d_q8 = dev(h_q8);
+    uint8_t* d_nv = zeros<uint8_t>((size_t) NE * kNvfp4BlobBytes);
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    q8_0_experts_to_nvfp4_soa_hip(d_q8, q8_stride, Lq8.up_off, Lq8.down_off, d_nv, kNvfp4BlobBytes, NE, st);
+    cudaStreamSynchronize(st);
+    const std::vector<uint8_t> h_nv = host(d_nv, (size_t) NE * kNvfp4BlobBytes);
+
+    // Compare dequantized SoA weights against CPU Q8_0->float + ggml NVFP4 quantization.
+    auto ue4m3 = [](uint8_t s) -> double {
+        s &= 0x7Fu;
+        if (s == 0u || s == 0x7Fu) return 0.0;
+        const int e = (s >> 3) & 0xF, m = s & 0x7;
+        return ((e == 0) ? std::ldexp((double) m, -9) : std::ldexp(1.0 + (double) m / 8.0, e - 7)) * 0.5;
+    };
+    static constexpr int8_t kFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    double max_err = 0.0, max_ref = 0.0;
+    for (int e = 0; e < NE; ++e) {
+        const uint8_t* q8e = h_q8.data() + (size_t) e * q8_stride;
+        const uint8_t* nve = h_nv.data() + (size_t) e * kNvfp4BlobBytes;
+        float tail[4] = {};
+        std::memcpy(tail, nve + kNvfp4TailOff, sizeof(tail));
+        for (int m = 0; m < 3; ++m) {
+            const int rows = (m < 2) ? FF : H;
+            const int cols = (m < 2) ? H : FF;
+            const size_t q8_off = (m == 0) ? 0u : (m == 1 ? Lq8.up_off : Lq8.down_off);
+            const size_t q8_rowb = (m < 2) ? Lq8.gu_row : Lq8.d_row;
+            const uint8_t* mat = nve + (size_t) m * kNvfp4MatrixBytes;
+            const uint8_t* qs = mat;
+            const uint8_t* ds = mat + kNvfp4QsBytes;
+            const int nb = cols / 64;
+            std::vector<float> q8_f((size_t) rows * cols);
+            float amax = 0.0f;
+            for (int r = 0; r < rows; ++r) {
+                q8tr->to_float(q8e + q8_off + (size_t) r * q8_rowb, &q8_f[(size_t) r * cols], cols);
+            }
+            for (float v : q8_f) amax = std::max(amax, std::fabs(v));
+            const double exp_tail = (amax > 0.0f) ? ((double) amax / (6.0 * 448.0)) : 1.0;
+            if (std::fabs((double) tail[m] - exp_tail) > 1e-5 * std::max(exp_tail, 1.0)) {
+                ++failures;
+                std::printf("coda_q8_to_nvfp4 tail FAIL m=%d got=%.6e exp=%.6e\n", m, tail[m], exp_tail);
+            }
+            // Also verify E2M1 grid match against CPU NVFP4 on scaled row 0.
+            std::vector<uint8_t> cpu_row((size_t) nb * 36u);
+            std::vector<float> row0(cols);
+            for (int c = 0; c < cols; ++c) row0[(size_t) c] = q8_f[(size_t) c] / tail[m];
+            fp4tr->from_float_ref(row0.data(), cpu_row.data(), cols);
+            std::vector<float> cpu_dec(cols);
+            fp4tr->to_float(cpu_row.data(), cpu_dec.data(), cols);
+            double sse_gpu = 0.0, sse_cpu = 0.0, sum_sq = 0.0;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* qb = qs + (size_t) b * 32u;
+                const uint8_t* db = ds + (size_t) b * 4u;
+                for (int s = 0; s < 4; ++s) {
+                    const double sc = ue4m3(db[s]) * (double) tail[m];
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = qb[s * 8 + j];
+                        const double g0 = (double) kFp4[q & 0x0Fu] * sc;
+                        const double g1 = (double) kFp4[q >> 4] * sc;
+                        const double r0 = (double) cpu_dec[(size_t) b * 64 + s * 16 + j] * tail[m];
+                        const double r1 = (double) cpu_dec[(size_t) b * 64 + s * 16 + j + 8] * tail[m];
+                        const double o0 = (double) q8_f[(size_t) b * 64 + s * 16 + j];
+                        const double o1 = (double) q8_f[(size_t) b * 64 + s * 16 + j + 8];
+                        sse_gpu += (g0 - o0) * (g0 - o0) + (g1 - o1) * (g1 - o1);
+                        sse_cpu += (r0 - o0) * (r0 - o0) + (r1 - o1) * (r1 - o1);
+                        sum_sq += o0 * o0 + o1 * o1;
+                    }
+                }
+            }
+            if (sse_gpu > sse_cpu * 1.005 + 1e-6 * sum_sq) {
+                ++failures;
+                std::printf("coda_q8_to_nvfp4 mse FAIL m=%d gpu_sse=%.6e cpu_sse=%.6e\n", m, sse_gpu, sse_cpu);
+            }
+            max_err = std::max(max_err, std::sqrt(sse_gpu / (double) cols));
+            max_ref = std::max(max_ref, std::sqrt(sum_sq / (double) cols));
+        }
+    }
+    // Exercise 16-row decode forward on the converted Coda NVFP4 SoA blobs (`T=16`).
+    constexpr int T = 16;
+    const std::vector<float> x16 = randn((size_t) T * H, 1.0f);
+    std::vector<unsigned long long> gptr = {(unsigned long long) d_nv, (unsigned long long) (d_nv + kNvfp4BlobBytes)};
+    std::vector<int32_t> gstart = {0, T / 2, T};
+    std::vector<int32_t> hng = {NE};
+    std::vector<int32_t> edst(T), etok(T);
+    for (int t = 0; t < T; ++t) {
+        edst[t] = t;
+        etok[t] = t;
+    }
+    auto* d_gp = dev(gptr);
+    auto* d_gs = dev(gstart);
+    auto* d_ng = dev(hng);
+    auto* d_ed = dev(edst);
+    auto* d_et = dev(etok);
+    float* dx = dev(x16);
+    void* xq = zeros<uint8_t>(bk::native_q8_1_bytes(H, 1) * (size_t) T);
+    void* scr = zeros<uint8_t>(nvfp4_soa_moe_decode_scratch_bytes(T));
+    float* dout = zeros<float>((size_t) T * H);
+    quantize_q8_1_rows(dx, xq, H, T, st);
+    nvfp4_soa_moe_decode_hip(d_gp, d_gs, d_ng, d_ed, d_et, NE, T, xq, scr, dout, 4.0f, 25.0f, st);
+    cudaStreamSynchronize(st);
+    const std::vector<float> hout = host(dout, (size_t) T * H);
+    bool finite_ok = true;
+    auto deq_nv_mat = [&](const uint8_t* mat, int rows, int cols, double gs) {
+        std::vector<double> out((size_t) rows * cols);
+        const int nbl = cols / 64;
+        const uint8_t* m_qs = mat;
+        const uint8_t* m_ds = mat + kNvfp4QsBytes;
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nbl; ++b) {
+                const int idx = r * nbl + b;
+                const uint8_t* qb = m_qs + (size_t) idx * 32u;
+                const uint8_t* db = m_ds + (size_t) idx * 4u;
+                for (int s = 0; s < 4; ++s) {
+                    const double sc = ue4m3(db[s]) * gs;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = qb[s * 8 + j];
+                        out[(size_t) r * cols + b * 64 + s * 16 + j] = (double) kFp4[q & 0x0Fu] * sc;
+                        out[(size_t) r * cols + b * 64 + s * 16 + j + 8] = (double) kFp4[q >> 4] * sc;
+                    }
+                }
+            }
+        }
+        return out;
+    };
+    std::vector<std::vector<double>> nv_g(NE), nv_u(NE), nv_d(NE);
+    std::vector<std::vector<float>> q8_g(NE), q8_u(NE), q8_d(NE);
+    for (int e = 0; e < NE; ++e) {
+        const uint8_t* nve = h_nv.data() + (size_t) e * kNvfp4BlobBytes;
+        const uint8_t* q8e = h_q8.data() + (size_t) e * q8_stride;
+        float tail[4] = {};
+        std::memcpy(tail, nve + kNvfp4TailOff, sizeof(tail));
+        nv_g[e] = deq_nv_mat(nve, FF, H, tail[0]);
+        nv_u[e] = deq_nv_mat(nve + kNvfp4UpOff, FF, H, tail[1]);
+        nv_d[e] = deq_nv_mat(nve + kNvfp4DownOff, H, FF, tail[2]);
+        q8_g[e].resize((size_t) FF * H);
+        q8_u[e].resize((size_t) FF * H);
+        q8_d[e].resize((size_t) H * FF);
+        for (int r = 0; r < FF; ++r) {
+            q8tr->to_float(q8e + (size_t) r * Lq8.gu_row, &q8_g[e][(size_t) r * H], H);
+            q8tr->to_float(q8e + Lq8.up_off + (size_t) r * Lq8.gu_row, &q8_u[e][(size_t) r * H], H);
+        }
+        for (int r = 0; r < H; ++r) {
+            q8tr->to_float(q8e + Lq8.down_off + (size_t) r * Lq8.d_row, &q8_d[e][(size_t) r * FF], FF);
+        }
+    }
+    double moe_sse_q8 = 0.0, moe_ref_q8 = 0.0;
+    double moe_sse_nv = 0.0, moe_ref_nv = 0.0;
+    for (int t = 0; t < T; ++t) {
+        const int e = (t < T / 2) ? 0 : 1;
+        std::vector<double> hv_q8(FF, 0.0), hv_nv(FF, 0.0);
+        for (int r = 0; r < FF; ++r) {
+            double ag_q = 0.0, au_q = 0.0, ag_n = 0.0, au_n = 0.0;
+            for (int c = 0; c < H; ++c) {
+                const double xc = (double) x16[(size_t) t * H + c];
+                ag_q += (double) q8_g[e][(size_t) r * H + c] * xc;
+                au_q += (double) q8_u[e][(size_t) r * H + c] * xc;
+                ag_n += nv_g[e][(size_t) r * H + c] * xc;
+                au_n += nv_u[e][(size_t) r * H + c] * xc;
+            }
+            hv_q8[r] = (4.0 * std::tanh(ag_q / 4.0) / (1.0 + std::exp(-ag_q))) * (25.0 * std::tanh(au_q / 25.0));
+            hv_nv[r] = (4.0 * std::tanh(ag_n / 4.0) / (1.0 + std::exp(-ag_n))) * (25.0 * std::tanh(au_n / 25.0));
+        }
+        for (int r = 0; r < H; ++r) {
+            double ad_q = 0.0, ad_n = 0.0;
+            for (int c = 0; c < FF; ++c) {
+                ad_q += (double) q8_d[e][(size_t) r * FF + c] * hv_q8[c];
+                ad_n += nv_d[e][(size_t) r * FF + c] * hv_nv[c];
+            }
+            const float got_v = hout[(size_t) t * H + r];
+            finite_ok = finite_ok && std::isfinite(got_v);
+            moe_sse_q8 += ((double) got_v - ad_q) * ((double) got_v - ad_q);
+            moe_ref_q8 += ad_q * ad_q;
+            moe_sse_nv += ((double) got_v - ad_n) * ((double) got_v - ad_n);
+            moe_ref_nv += ad_n * ad_n;
+        }
+    }
+    const double rel_q8 = std::sqrt(moe_sse_q8 / std::max(moe_ref_q8, 1e-12));
+    const double rel_nv = std::sqrt(moe_sse_nv / std::max(moe_ref_nv, 1e-12));
+    const bool ok = (max_err <= 2e-1 * std::max(max_ref, 1.0)) && finite_ok && (rel_nv <= 3e-2) && (rel_q8 <= 0.20);
+    std::printf("%-34s rmse %.3e (nv %.3e, q8 %.3e)  %s\n", "coda_q8_to_nvfp4_soa (T=16)", max_err, rel_nv, rel_q8,
+                ok ? "ok" : "FAIL");
+    failures += !ok;
+
+    cudaFree(dout);
+    cudaFree(scr);
+    cudaFree(xq);
+    cudaFree(dx);
+    cudaFree(d_et);
+    cudaFree(d_ed);
+    cudaFree(d_ng);
+    cudaFree(d_gs);
+    cudaFree(d_gp);
+    cudaFree(d_nv);
+    cudaFree(d_q8);
+    cudaStreamDestroy(st);
+}
+
+void test_head_two_stage_and_screen() {
+    constexpr int n_out = 2048;
+    constexpr int ncols = 12;   // exercises 9..16 multi-col path too
+    constexpr int top_k = 64;
+    constexpr float softcap = 30.0f;
+    const auto* q8tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    const size_t q8_row = (size_t) (E / 32) * 34u;
+    std::vector<float> hw = randn((size_t) n_out * E, 0.1f);
+    // Inject strong signal rows so argmax/top-k is sharp and deterministic.
+    const std::vector<float> hx = randn((size_t) ncols * E, 1.0f);
+    for (int c = 0; c < ncols; ++c) {
+        const int win = (c * 137 + 19) % n_out;
+        for (int i = 0; i < E; ++i) hw[(size_t) win * E + i] += 0.25f * hx[(size_t) c * E + i];
+    }
+    std::vector<uint8_t> hq8((size_t) n_out * q8_row);
+    for (int r = 0; r < n_out; ++r) q8tr->from_float_ref(&hw[(size_t) r * E], &hq8[(size_t) r * q8_row], E);
+
+    uint8_t* d_hq8 = dev(hq8);
+    void* d_soa = zeros<uint8_t>(q8_0_soa_bytes(n_out, E));
+    void* d_q8p = zeros<uint8_t>(q8_0_bitplane_bytes(n_out, E));
+    void* d_2b = zeros<uint8_t>(q8_0_screen_2bit_bytes(n_out, E));
+    float* d_x = dev(hx);
+    void* d_xq = zeros<uint8_t>(bk::native_q8_1_bytes(E, 1) * (size_t) ncols);
+    void* scr_2s = zeros<uint8_t>(q8_soa_head_two_stage_scratch_bytes(n_out, E, ncols));
+    void* scr_sc = zeros<uint8_t>(q8_soa_head_screen_scratch_bytes(n_out, E, ncols));
+    float* d_ref = zeros<float>((size_t) ncols * n_out);
+    float* d_2s = zeros<float>((size_t) ncols * n_out);
+    float* d_sc = zeros<float>((size_t) ncols * n_out);
+
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    q8_0_repack_soa_hip(d_hq8, d_soa, n_out, E, st);
+    q8_0_pack_bitplane_hip(d_soa, d_q8p, n_out, E, st);
+    q8_0_pack_screen_2bit_hip(d_soa, d_2b, n_out, E, st);
+    quantize_q8_1_rows(d_x, d_xq, E, ncols, st);
+
+    q8_soa_head_scatter_decode_hip(d_soa, d_xq, d_ref, E, n_out, ncols, softcap, n_out, 0, st);
+    q8_soa_head_two_stage_decode_hip(d_q8p, d_soa, d_xq, d_2s, E, n_out, ncols, top_k, softcap, n_out, 0, scr_2s, st);
+    q8_soa_head_screen_decode_hip(d_2b, d_soa, d_xq, d_sc, E, n_out, ncols, top_k, 4.0f, softcap, n_out, 0, scr_sc, st);
+    cudaStreamSynchronize(st);
+
+    const std::vector<float> href = host(d_ref, (size_t) ncols * n_out);
+    const std::vector<float> h2s = host(d_2s, (size_t) ncols * n_out);
+    const std::vector<float> hsc = host(d_sc, (size_t) ncols * n_out);
+
+    double max_top64_err = 0.0;
+    int argmax_2s_miss = 0, argmax_sc_miss = 0;
+    for (int c = 0; c < ncols; ++c) {
+        std::vector<std::pair<float, int>> ranked(n_out);
+        for (int r = 0; r < n_out; ++r) ranked[r] = {href[(size_t) c * n_out + r], r};
+        std::partial_sort(ranked.begin(), ranked.begin() + top_k, ranked.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        const int ref_top1 = ranked[0].second;
+        int got2s_top1 = 0, gotsc_top1 = 0;
+        for (int r = 1; r < n_out; ++r) {
+            if (h2s[(size_t) c * n_out + r] > h2s[(size_t) c * n_out + got2s_top1]) got2s_top1 = r;
+            if (hsc[(size_t) c * n_out + r] > hsc[(size_t) c * n_out + gotsc_top1]) gotsc_top1 = r;
+        }
+        if (got2s_top1 != ref_top1) ++argmax_2s_miss;
+        if (gotsc_top1 != ref_top1) ++argmax_sc_miss;
+        for (int k = 0; k < top_k; ++k) {
+            const int row = ranked[k].second;
+            const double diff = std::fabs((double) h2s[(size_t) c * n_out + row] - (double) ranked[k].first);
+            max_top64_err = std::max(max_top64_err, diff);
+        }
+    }
+    const bool ok = (max_top64_err <= 5e-4) && (argmax_2s_miss == 0) && (argmax_sc_miss == 0);
+    std::printf("%-34s top64_err=%.3e miss=%d/%d  %s\n",
+                "head_two_stage+2bit_screen (12)", max_top64_err, argmax_2s_miss, argmax_sc_miss, ok ? "ok" : "FAIL");
+    failures += !ok;
+
+    cudaFree(d_sc);
+    cudaFree(d_2s);
+    cudaFree(d_ref);
+    cudaFree(scr_sc);
+    cudaFree(scr_2s);
+    cudaFree(d_xq);
+    cudaFree(d_x);
+    cudaFree(d_2b);
+    cudaFree(d_q8p);
+    cudaFree(d_soa);
+    cudaFree(d_hq8);
+    cudaStreamDestroy(st);
+}
+
+void test_decode_16rows_and_tail_tau() {
+    constexpr int T = 16;
+    constexpr int K = 8;
+    constexpr int NE = 128;
+    std::vector<float> hx = randn((size_t) T * E, 1.0f);
+    std::vector<float> hgate((size_t) NE * E, 0.0f);
+    std::vector<float> hbias(NE, 0.0f);
+    // Construct deterministic router scores so ranks 0..4 have sigmoid(+4)~0.982 and ranks 5..7 have sigmoid(-4)~0.018 < tau * w[0].
+    for (int t = 0; t < T; ++t) hx[(size_t) t * E] = 1.0f;
+    for (int e = 0; e < 5; ++e) hgate[(size_t) e * E] = 4.0f;
+    for (int e = 5; e < 12; ++e) hgate[(size_t) e * E] = -4.0f;
+    for (int e = 12; e < NE; ++e) hgate[(size_t) e * E] = -10.0f;
+    std::vector<unsigned long long> hblobs(NE, 0x10000000ull);
+    for (int e = 0; e < NE; ++e) hblobs[e] += (unsigned long long) e * 64ull;
+
+    float* dx = dev(hx);
+    float* dgate = dev(hgate);
+    float* dbias = dev(hbias);
+    unsigned long long* dblobs = dev(hblobs);
+    float* dlog = zeros<float>((size_t) T * NE);
+    int32_t* dids = zeros<int32_t>((size_t) T * K);
+    float* drw = zeros<float>((size_t) T * K);
+    unsigned long long* dptr = zeros<unsigned long long>(NE);
+    int32_t* dstart = zeros<int32_t>(NE + 2);
+    int32_t* dng = zeros<int32_t>(1);
+    int32_t* ddst = zeros<int32_t>((size_t) T * K);
+    int32_t* dtok = zeros<int32_t>((size_t) T * K);
+    uint32_t* dmask = zeros<uint32_t>(16);
+    int32_t* ddone = zeros<int32_t>(2);
+
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    // 1) Baseline (tau = 0): T = 16 exact top-8 routing.
+    router_moe_plan_ep2_balanced(dx, dgate, dbias, T, K, NE, 1.0f, dblobs, 0, dlog, dids, drw, dptr, dstart, dng,
+                                 ddst, dtok, dmask, ddone, st, nullptr, nullptr, nullptr, 0.0f);
+    cudaStreamSynchronize(st);
+    const std::vector<int32_t> ids0 = host(dids, (size_t) T * K);
+    const std::vector<float> rw0 = host(drw, (size_t) T * K);
+
+    // 2) Tail-skip (tau = 0.25): top-5 kept, ranks 5..7 dropped (-1, 0.0f) and remaining renormalized to 1.0.
+    router_moe_plan_ep2_balanced(dx, dgate, dbias, T, K, NE, 1.0f, dblobs, 0, dlog, dids, drw, dptr, dstart, dng,
+                                 ddst, dtok, dmask, ddone, st, nullptr, nullptr, nullptr, 0.25f);
+    cudaStreamSynchronize(st);
+    const std::vector<int32_t> ids1 = host(dids, (size_t) T * K);
+    const std::vector<float> rw1 = host(drw, (size_t) T * K);
+    const std::vector<int32_t> ng1 = host(dng, 1);
+    const std::vector<int32_t> st1 = host(dstart, (size_t) ng1[0] + 1);
+    const int tot_pairs = st1[(size_t) ng1[0]];
+    const std::vector<int32_t> edst1 = host(ddst, (size_t) tot_pairs);
+
+    bool ok = true;
+    for (int t = 0; t < T; ++t) {
+        double sum_w0 = 0.0, sum_w1 = 0.0;
+        for (int r = 0; r < K; ++r) {
+            sum_w0 += rw0[(size_t) t * K + r];
+            sum_w1 += rw1[(size_t) t * K + r];
+            if (r < 5 && ids1[(size_t) t * K + r] < 0) ok = false;
+            if (r >= 5 && (ids1[(size_t) t * K + r] != -1 || rw1[(size_t) t * K + r] != 0.0f)) ok = false;
+        }
+        if (std::fabs(sum_w0 - 1.0) > 1e-4 || std::fabs(sum_w1 - 1.0) > 1e-4) ok = false;
+    }
+    for (int idx : edst1) {
+        if (idx < 0 || idx >= T * K || ids1[(size_t) idx] < 0) ok = false;
+    }
+    std::printf("%-34s groups=%d pairs=%d  %s\n", "decode_16rows + moe_tail_tau", ng1[0], tot_pairs,
+                ok ? "ok" : "FAIL");
+    failures += !ok;
+
+    // 3) T=16 moe_combine_ep2 with skipped tail slots (ids = -1, rw = 0.0f) and valid owner_mask.
+    {
+        std::vector<float> h_mexp((size_t) T * K * E, 0.0f);
+        std::vector<uint32_t> h_omask(16, 0u);   // bit=0 -> rank 0 owns every expert
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < 5; ++r) {
+                for (int c = 0; c < E; ++c) h_mexp[((size_t) t * K + r) * E + c] = 0.1f * (float) (r + 1) + 0.001f * (float) t;
+            }
+            // Deliberately put NaNs in skipped slots 5..7 to confirm rw==0 && id==-1 never reads or accumulates them.
+            for (int r = 5; r < K; ++r) {
+                for (int c = 0; c < E; ++c) h_mexp[((size_t) t * K + r) * E + c] = std::numeric_limits<float>::quiet_NaN();
+            }
+        }
+        float* d_mexp = dev(h_mexp);
+        uint32_t* d_om = dev(h_omask);
+        float* d_my = zeros<float>((size_t) T * E);
+        moe_combine_ep2(d_mexp, drw, dids, T, K, 0, d_my, st, d_om);
+        cudaStreamSynchronize(st);
+        const std::vector<float> hy = host(d_my, (size_t) T * E);
+        bool comb_ok = true;
+        for (int t = 0; t < T && comb_ok; ++t) {
+            double want = 0.0;
+            for (int r = 0; r < 5; ++r) want += (double) rw1[(size_t) t * K + r] * (0.1 * (double) (r + 1) + 0.001 * (double) t);
+            for (int c = 0; c < E; ++c) {
+                const float got_v = hy[(size_t) t * E + c];
+                if (!std::isfinite(got_v) || std::fabs((double) got_v - want) > 1e-4) {
+                    comb_ok = false;
+                    break;
+                }
+            }
+        }
+        std::printf("%-34s %s\n", "moe_combine_ep2 (T=16, id=-1)", comb_ok ? "ok" : "FAIL");
+        failures += !comb_ok;
+        cudaFree(d_my);
+        cudaFree(d_om);
+        cudaFree(d_mexp);
+    }
+
+    // 4) T=16 controllers parity (r=0 and r=15 vs single-row).
+    {
+        const int S = 3, rank = 64;
+        CtrlArgs a16;
+        a16.rank = rank;
+        a16.scratch = zeros<float>(ctrl_scratch_floats(rank));
+        auto bf16 = [](float f) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            return (uint16_t) ((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+        };
+        for (int s = 0; s < S; ++s) {
+            const std::vector<float> ds = randn((size_t) T * E, 0.8f + 0.2f * s);
+            const std::vector<float> ms = randn((size_t) T * E, 1.2f);
+            const std::vector<float> nw = randn(E, 0.1f, 1.f);
+            const std::vector<float> df = randn((size_t) rank * 2 * E, 0.02f);
+            const std::vector<float> uf = randn((size_t) 2 * E * rank, 0.3f);
+            std::vector<uint16_t> db, ub;
+            db.reserve(df.size());
+            ub.reserve(uf.size());
+            for (float f : df) db.push_back(bf16(f));
+            for (float f : uf) ub.push_back(bf16(f));
+            a16.dest[s] = dev(ds);
+            a16.msg[s] = dev(ms);
+            a16.down[s] = dev(db);
+            a16.up[s] = dev(ub);
+            a16.norm[s] = dev(nw);
+            a16.q8[s] = zeros<uint8_t>((size_t) T * E / 32 * 36);
+        }
+        a16.norm_out = zeros<float>((size_t) T * E);
+        controllers(a16, S, T, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> got16 = host(a16.norm_out, (size_t) T * E);
+        CtrlArgs one = a16;
+        for (int s = 0; s < S; ++s) {
+            one.dest[s] = a16.dest[s] + (size_t) (T - 1) * E;
+            one.msg[s] = a16.msg[s] + (size_t) (T - 1) * E;
+            one.q8[s] = zeros<uint8_t>(E / 32 * 36);
+        }
+        one.norm_out = zeros<float>(E);
+        controllers(one, S, 1, st);
+        cudaStreamSynchronize(st);
+        same_bits("controllers (T=16, row 15)", host(one.norm_out, E).data(), &got16[(size_t) (T - 1) * E],
+                  (size_t) E * 4);
+        for (int s = 0; s < S; ++s) {
+            cudaFree(const_cast<float*>(a16.dest[s]));
+            cudaFree(const_cast<float*>(a16.msg[s]));
+            cudaFree(const_cast<uint16_t*>(a16.down[s]));
+            cudaFree(const_cast<uint16_t*>(a16.up[s]));
+            cudaFree(const_cast<float*>(a16.norm[s]));
+            cudaFree(a16.q8[s]);
+            cudaFree(one.q8[s]);
+        }
+        cudaFree(one.norm_out);
+        cudaFree(a16.norm_out);
+        cudaFree(a16.scratch);
+    }
+
+    // 5) T=16 post_attn_router_hip + q8_soa_qkv_prep_decode_hip + q8_soa_out_decode_hip parity.
+    {
+        std::vector<int> pos(T);
+        for (int t = 0; t < T; ++t) pos[t] = 200 + t;
+        const std::vector<float> ho = randn((size_t) T * E, 0.4f);
+        const std::vector<float> htaps = randn((size_t) E * kConv, 0.3f);
+        const std::vector<float> hring = randn((size_t) kConvRing * E, 0.4f);
+        const std::vector<float> hhid = randn((size_t) T * E, 1.0f);
+        const std::vector<float> hq = randn(E, 0.05f);
+        const std::vector<float> hw = randn(E, 0.1f, 1.f);
+        const std::vector<float> hb0 = randn((size_t) T * E, 0.7f);
+        PostAttn pa_ref, pa_fus;
+        pa_ref.o = dev(ho);
+        pa_ref.pos = dev(pos);
+        pa_ref.taps = dev(htaps);
+        pa_ref.ring = dev(hring);
+        pa_ref.hid = dev(hhid);
+        pa_ref.blocks[0] = dev(hb0);
+        pa_ref.n_blocks = 1;
+        pa_ref.resid = zeros<float>((size_t) T * E);
+        pa_ref.query = dev(hq);
+        pa_ref.norm = dev(hw);
+        pa_ref.q8 = zeros<uint8_t>((size_t) T * E / 32 * 36);
+        pa_ref.norm_out = zeros<float>((size_t) T * E);
+        pa_fus = pa_ref;
+        pa_fus.ring = dev(hring);
+        pa_fus.resid = zeros<float>((size_t) T * E);
+        pa_fus.q8 = zeros<uint8_t>((size_t) T * E / 32 * 36);
+        pa_fus.norm_out = zeros<float>((size_t) T * E);
+
+        post_attn(pa_ref, T, st);
+        RouterFuseArgs rf;
+        rf.gate = dgate;
+        rf.bias = dbias;
+        rf.k = K;
+        rf.weight_scale = 1.0f;
+        rf.blobs = dblobs;
+        rf.rank = -1;
+        rf.logits = dlog;
+        rf.ids = dids;
+        rf.rw = drw;
+        rf.ptr = dptr;
+        rf.start = dstart;
+        rf.n_groups = dng;
+        rf.dst = ddst;
+        rf.tok = dtok;
+        rf.done_cnt = ddone;
+        rf.moe_tail_tau = 0.0f;
+        post_attn_router_hip(pa_fus, rf, T, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> hnorm_ref = host(pa_ref.norm_out, (size_t) T * E);
+        const std::vector<float> hnorm_fus = host(pa_fus.norm_out, (size_t) T * E);
+        double max_pa_err = 0.0;
+        for (size_t i = 0; i < hnorm_ref.size(); ++i) {
+            max_pa_err = std::max(max_pa_err, (double) std::fabs(hnorm_ref[i] - hnorm_fus[i]));
+        }
+        const bool pa_ok = (max_pa_err <= 2e-5);
+        std::printf("%-34s max abs %.3e  %s\n", "post_attn_router_hip (T=16)", max_pa_err, pa_ok ? "ok" : "FAIL");
+        failures += !pa_ok;
+
+        // T=16 Q8 SoA QKV & OUT against host FP32 reference on quantized weights.
+        const auto* q8tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        const size_t q8_row = (size_t) (E / 32) * 34u;
+        const std::vector<float> h_proj = randn((size_t) kProj * E, 0.08f);
+        std::vector<uint8_t> h_proj_q8((size_t) kProj * q8_row);
+        std::vector<float> h_proj_dq((size_t) kProj * E);
+        for (int r = 0; r < kProj; ++r) {
+            q8tr->from_float_ref(&h_proj[(size_t) r * E], &h_proj_q8[(size_t) r * q8_row], E);
+            q8tr->to_float(&h_proj_q8[(size_t) r * q8_row], &h_proj_dq[(size_t) r * E], E);
+        }
+        uint8_t* d_proj_q8 = dev(h_proj_q8);
+        void* d_proj_soa = zeros<uint8_t>(q8_0_soa_bytes(kProj, E));
+        q8_0_repack_soa_hip(d_proj_q8, d_proj_soa, kProj, E, st);
+        float* d_yproj = zeros<float>((size_t) T * kProj);
+        AttnPrep ap16;
+        ap16.yq = d_yproj;
+        ap16.yk = d_yproj + kProjQ;
+        ap16.yv = d_yproj + kProjQ + kProjKV;
+        ap16.ldq = ap16.ldk = ap16.ldv = kProj;
+        ap16.kv_heads = kKvHeads;
+        q8_soa_qkv_prep_decode_hip(d_proj_soa, pa_ref.q8, nullptr, nullptr, false, ap16, T, false, nullptr, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> got_proj = host(d_yproj, (size_t) T * kProj);
+        double max_qkv_err = 0.0, max_qkv_ref = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < kProj; r += 97) {
+                double acc = 0.0;
+                for (int c = 0; c < E; ++c) acc += (double) h_proj_dq[(size_t) r * E + c] * (double) hnorm_ref[(size_t) t * E + c];
+                max_qkv_ref = std::max(max_qkv_ref, std::fabs(acc));
+                max_qkv_err = std::max(max_qkv_err, std::fabs(acc - (double) got_proj[(size_t) t * kProj + r]));
+            }
+        }
+        const bool qkv_ok = (max_qkv_err <= 2.5e-2 * std::max(max_qkv_ref, 1.0));
+        std::printf("%-34s max abs %.3e  %s\n", "q8_soa_qkv_prep (T=16)", max_qkv_err, qkv_ok ? "ok" : "FAIL");
+        failures += !qkv_ok;
+
+        constexpr int out_cols = 3072;
+        const size_t q8_out_row = (size_t) (out_cols / 32) * 34u;
+        const std::vector<float> h_xo = randn((size_t) T * out_cols, 0.7f);
+        const std::vector<float> h_wo = randn((size_t) E * out_cols, 0.08f);
+        std::vector<uint8_t> h_wo_q8((size_t) E * q8_out_row);
+        std::vector<float> h_wo_dq((size_t) E * out_cols);
+        for (int r = 0; r < E; ++r) {
+            q8tr->from_float_ref(&h_wo[(size_t) r * out_cols], &h_wo_q8[(size_t) r * q8_out_row], out_cols);
+            q8tr->to_float(&h_wo_q8[(size_t) r * q8_out_row], &h_wo_dq[(size_t) r * out_cols], out_cols);
+        }
+        float* d_xo = dev(h_xo);
+        void* d_xo_q8 = zeros<uint8_t>(bk::native_q8_1_bytes(out_cols, 1) * (size_t) T);
+        quantize_q8_1_rows(d_xo, d_xo_q8, out_cols, T, st);
+        uint8_t* d_wo_q8 = dev(h_wo_q8);
+        void* d_wo_soa = zeros<uint8_t>(q8_0_soa_bytes(E, out_cols));
+        q8_0_repack_soa_hip(d_wo_q8, d_wo_soa, E, out_cols, st);
+        float* d_oout = zeros<float>((size_t) T * E);
+        q8_soa_out_decode_hip(d_wo_soa, d_xo_q8, d_oout, out_cols, T, Q8SoaOutDirectPush{}, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> got_o = host(d_oout, (size_t) T * E);
+        double max_o_err = 0.0, max_o_ref = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < E; r += 67) {
+                double acc = 0.0;
+                for (int c = 0; c < out_cols; ++c) acc += (double) h_wo_dq[(size_t) r * out_cols + c] * (double) h_xo[(size_t) t * out_cols + c];
+                max_o_ref = std::max(max_o_ref, std::fabs(acc));
+                max_o_err = std::max(max_o_err, std::fabs(acc - (double) got_o[(size_t) t * E + r]));
+            }
+        }
+        const bool out_ok = (max_o_err <= 2.5e-2 * std::max(max_o_ref, 1.0));
+        std::printf("%-34s max abs %.3e  %s\n", "q8_soa_out (T=16)", max_o_err, out_ok ? "ok" : "FAIL");
+        failures += !out_ok;
+
+        cudaFree(d_oout);
+        cudaFree(d_wo_soa);
+        cudaFree(d_wo_q8);
+        cudaFree(d_xo_q8);
+        cudaFree(d_xo);
+        cudaFree(d_yproj);
+        cudaFree(d_proj_soa);
+        cudaFree(d_proj_q8);
+        cudaFree(pa_fus.norm_out);
+        cudaFree(pa_fus.q8);
+        cudaFree(pa_fus.resid);
+        cudaFree(pa_fus.ring);
+        cudaFree(pa_ref.norm_out);
+        cudaFree(pa_ref.q8);
+        cudaFree(const_cast<float*>(pa_ref.query));
+        cudaFree(const_cast<float*>(pa_ref.norm));
+        cudaFree(pa_ref.resid);
+        cudaFree(const_cast<float*>(pa_ref.blocks[0]));
+        cudaFree(const_cast<float*>(pa_ref.hid));
+        cudaFree(pa_ref.ring);
+        cudaFree(const_cast<float*>(pa_ref.taps));
+        cudaFree(const_cast<int32_t*>(pa_ref.pos));
+        cudaFree(const_cast<float*>(pa_ref.o));
+    }
+
+    cudaFree(ddone);
+    cudaFree(dmask);
+    cudaFree(dtok);
+    cudaFree(ddst);
+    cudaFree(dng);
+    cudaFree(dstart);
+    cudaFree(dptr);
+    cudaFree(drw);
+    cudaFree(dids);
+    cudaFree(dlog);
+    cudaFree(dblobs);
+    cudaFree(dbias);
+    cudaFree(dgate);
+    cudaFree(dx);
+    cudaStreamDestroy(st);
+}
 #endif
 
 }  // namespace
@@ -1189,6 +1841,9 @@ int main() {
     test_experts();
 #if defined(BASALT_HIP)
     test_nvfp4_soa_moe_multirow();
+    test_coda_q8_to_nvfp4_soa();
+    test_head_two_stage_and_screen();
+    test_decode_16rows_and_tail_tau();
 #endif
     test_softcap();
     test_mix_norm();

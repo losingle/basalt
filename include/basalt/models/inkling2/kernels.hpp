@@ -19,9 +19,9 @@ constexpr int kHeadDim = 128;
 constexpr int kRel = 16;            ///< relative state per head
 constexpr int kExtent = 1024;       ///< distances the relative bias covers (also the window)
 constexpr int kConv = 4;            ///< short convolution taps
-constexpr int kConvRing = 16;       ///< positions a convolution ring keeps: a window of up to 8 rows and the 3 before it
+constexpr int kConvRing = 32;       ///< positions a convolution ring keeps: a window of up to 16 rows and the 3 before it
 constexpr int kMaxMix = 6;          ///< states one mix reads: the finished blocks and the partial
-constexpr int kDecodeRows = 8;      ///< rows of a decode window's fused kernels (the products take 8 columns at most)
+constexpr int kDecodeRows = 16;     ///< rows of a decode window's fused kernels (up to 16 decode/batch rows)
 constexpr int kMaxStreams = 4;      ///< loop controllers one call runs side by side
 
 /// A layer's fused projection rows, in this order: q, r, gate, sink (read from the query input), k and the key
@@ -227,13 +227,13 @@ void moe_plan_ep2_balanced(const int32_t* ids, int rows, int k, int n_expert, co
                            unsigned long long* ptr, int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok,
                            uint32_t* owner_mask, void* stream, uint32_t* tally = nullptr,
                            unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
-/// Fused router (E=2304, N=128 sigmoid + bias top-k, 1..8 rows) and replicated dynamic-balanced EP2 planner.
+/// Fused router (E=2304, N=128 sigmoid + bias top-k, 1..16 rows) and replicated dynamic-balanced EP2 planner.
 void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float* bias, int rows, int k, int n_expert,
                                   float weight_scale, const unsigned long long* blobs, int rank, float* logits,
                                   int32_t* ids, float* rw, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
                                   int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt, void* stream,
                                   uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr,
-                                  int32_t* rec_n = nullptr);
+                                  int32_t* rec_n = nullptr, float moe_tail_tau = 0.0f);
 #endif
 constexpr int kAheadExperts = 8;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
 /// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
@@ -316,6 +316,7 @@ struct RouterFuseArgs {
     unsigned long long* rec_blobs = nullptr;     ///< optional read-ahead blobs
     int32_t* rec_n = nullptr;                    ///< optional read-ahead count
     int bias_pct = 0;                            ///< EP2 LPT bias % (<= 0 -> read BASALT_EP2_BIAS_PCT)
+    float moe_tail_tau = 0.0f;                   ///< Opt-in MoE tail skip threshold (rank >= 5, w[r] < tau * w[0]; 0=off)
 };
 
 /// Up to kMaxStreams loop controllers over the same rows: stream s blends dest[s] with msg[s] (rows at r * kWidth),

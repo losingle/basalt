@@ -39,6 +39,31 @@ constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 ro
 constexpr uint64_t kSessionFixed = 768 * kMiB;
 constexpr uint64_t kCardSpare = 1024 * kMiB;
 
+uint64_t session_card_bytes(const Geometry& g, const Pack& pack, int64_t ctx, bool fp8, bool tp2, bool has_dspark,
+                            int gpu) {
+#if defined(BASALT_HIP)
+    if (tp2) {
+        return session_bytes(g, ctx, fp8, kKvHeads / 2) + 160 * kMiB +
+               ((gpu == 0 && has_dspark) ? dspark_session_bytes(pack, ctx, std::max(kDecodeRows, kPromptChunk)) : 0);
+    }
+#else
+    (void) tp2;
+#endif
+    return session_bytes(g, ctx, fp8) +
+           ((gpu == 0 && has_dspark) ? dspark_session_bytes(pack, ctx, std::max(kDecodeRows, kPromptChunk)) : 0);
+}
+
+// Residual GPU memory reserved for s->prepare() (dspark peer KV + prompt staging) on multi-session attaches,
+// since sessions are already allocated in finish() before attach() shadow allocations run.
+uint64_t post_attach_reserve(int64_t ctx, bool fp8, bool tp2, bool has_dspark, size_t n_sessions, int gpu) {
+    if (n_sessions <= 1) return 0ull;
+    const uint64_t dspark_peer_kv =
+        has_dspark ? ((uint64_t) (ctx + 64) * (uint64_t) (kKvHeads / 2) * kHeadDim * (fp8 ? 1ull : 2ull) * 2ull)
+                   : 0ull;
+    if (gpu == 0) return (uint64_t) n_sessions * 64ull * kMiB;
+    return tp2 ? ((uint64_t) n_sessions * (dspark_peer_kv + 64ull * kMiB)) : 0ull;
+}
+
 // The fused projection rows of a layer: tensor suffix, first row, rows, needed on a full layer only.
 struct ProjPart {
     const char* suffix;
@@ -80,20 +105,20 @@ InklingModel::InklingModel() = default;
 
 InklingModel::~InklingModel() {
 #if defined(BASALT_HIP)
-    if (head_q8_soa_) {
+    auto free_on = [](int dev, void*& ptr) {
+        if (!ptr || dev < 0) return;
         int prev = 0;
         cudaGetDevice(&prev);
-        if (cudaSetDevice(device_) == cudaSuccess) cudaFree(head_q8_soa_);
+        if (cudaSetDevice(dev) == cudaSuccess) cudaFree(ptr);
         cudaSetDevice(prev);
-        head_q8_soa_ = nullptr;
-    }
-    if (head_peer_q8_soa_ && peer_device_ >= 0) {
-        int prev = 0;
-        cudaGetDevice(&prev);
-        if (cudaSetDevice(peer_device_) == cudaSuccess) cudaFree(head_peer_q8_soa_);
-        cudaSetDevice(prev);
-        head_peer_q8_soa_ = nullptr;
-    }
+        ptr = nullptr;
+    };
+    free_on(device_, head_q8_soa_);
+    free_on(peer_device_, head_peer_q8_soa_);
+    free_on(device_, head_q8_p_);
+    free_on(peer_device_, head_peer_q8_p_);
+    free_on(device_, head_2bit_);
+    free_on(peer_device_, head_peer_2bit_);
     for (uint8_t* p : full_out_tmp_)
         if (p) cudaFree(p);
     if (peer_device_ >= 0 && !peer_dev_.empty()) {
@@ -573,14 +598,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare1 = kCardSpare;
         const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
         const auto bytes_at = [&](int64_t c, int gpu) {   // DSPARK HOOK: a session's drafter beside its caches (GPU0 only)
-#if defined(BASALT_HIP)
-            if (tp2_) {
-                return session_bytes(g, c, fp8_, kKvHeads / 2) + 160 * kMiB +
-                       ((gpu == 0 && dspark_) ? dspark_session_bytes(pack_, c, std::max(kDecodeRows, kPromptChunk)) : 0);
-            }
-#endif
-            (void) gpu;
-            return session_bytes(g, c, fp8_) + (dspark_ ? dspark_session_bytes(pack_, c, std::max(kDecodeRows, kPromptChunk)) : 0);
+            return session_card_bytes(g, pack_, c, fp8_, tp2_, dspark_ != nullptr, gpu);
         };
         // the experts: all on the card when they fit beside the asked context; else the least routed go to RAM, just enough
         // (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
@@ -1034,6 +1052,148 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         if (hipMemcpyPeer(head_peer_, peer_device_, head_ + (uint64_t) head_v0_ * kQ8Row, device_, copy_bytes) != hipSuccess)
             return {model::Status::Error, "inkling2: copying peer lm_head shard failed"};
     }
+    // Opt-in flash Coda (layers 20..23) Q8_0 -> official NVFP4 SoA repack on DEV0 & DEV1 BEFORE hipMemcpyPeer
+    // and BEFORE q8_layers -> experts_fp8 shadow conversion (frees old Q8_0 buffers to save ~1 GiB).
+    {
+        bool want_flash_coda_nvfp4 = false;
+        if (const char* env = std::getenv("BASALT_FLASH_CODA_NVFP4")) {
+            want_flash_coda_nvfp4 = (env[0] == '1' && env[1] == '\0');
+        }
+        if (want_flash_coda_nvfp4 && pack_.geo.n_embd == kNvfp4Width && pack_.geo.n_ff_exp == kNvfp4FF) {
+            std::vector<int> coda_layers;
+            for (int l = 20; l <= 23 && l < pack_.geo.n_layers; ++l) {
+                const LayerWeights& w = layers_[(size_t) l];
+                if (w.gu_type == 8 && w.d_type == 8 && !w.slot_map && w.n_spill == 0 && w.experts != nullptr) {
+                    coda_layers.push_back(l);
+                }
+            }
+            if (!coda_layers.empty()) {
+                const int n_exp = pack_.geo.n_expert;
+                const int n_local0 = (tp2_ && !tp2_rep_experts_) ? tp2_n0_experts_ : n_exp;
+                const int n_local1 = (tp2_ && !tp2_rep_experts_) ? tp2_n1_experts_ : n_exp;
+                const size_t nv_stride = kNvfp4BlobBytes;
+                const size_t per_layer0 = (size_t) n_local0 * nv_stride;
+                const size_t per_layer1 = (size_t) n_local1 * nv_stride;
+                const bk::NativeExpertLayout Lq8 = bk::native_expert_layout(8, 8, kNvfp4Width, kNvfp4FF);
+                auto free_from = [&](std::vector<void*>& vec, void* ptr) {
+                    if (!ptr) return;
+                    auto it = std::find(vec.begin(), vec.end(), ptr);
+                    if (it != vec.end()) vec.erase(it);
+                    cudaFree(ptr);
+                };
+                uint64_t saved_bytes = 0;
+                for (int l : coda_layers) {
+                    LayerWeights& w = layers_[(size_t) l];
+                    uint8_t* new_e0 = nullptr;
+                    if (cudaMalloc(&new_e0, per_layer0) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        basalt::log::warn("basalt inkling2",
+                                          "BASALT_FLASH_CODA_NVFP4: out of device memory on layer %d; stopping conversion",
+                                          l);
+                        break;
+                    }
+                    q8_0_experts_to_nvfp4_soa_hip(w.experts, w.expert_stride, Lq8.up_off, Lq8.down_off, new_e0,
+                                                  nv_stride, n_local0, nullptr);
+                    uint8_t* new_e1 = nullptr;
+                    bool peer_ok = true;
+                    if (tp2_) {
+                        cudaSetDevice(peer_device_);
+                        if (cudaMalloc(&new_e1, per_layer1) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            peer_ok = false;
+                        } else if (!tp2_rep_experts_) {
+                            const LayerWeights& wp = peer_layers_[(size_t) l];
+                            q8_0_experts_to_nvfp4_soa_hip(wp.experts, wp.expert_stride, Lq8.up_off, Lq8.down_off,
+                                                          new_e1, nv_stride, n_local1, nullptr);
+                        }
+                        cudaSetDevice(device_);
+                    }
+                    if (!peer_ok) {
+                        cudaFree(new_e0);
+                        basalt::log::warn("basalt inkling2",
+                                          "BASALT_FLASH_CODA_NVFP4: out of peer memory on layer %d; stopping conversion",
+                                          l);
+                        break;
+                    }
+                    cudaDeviceSynchronize();
+                    if (tp2_) {
+                        cudaSetDevice(peer_device_);
+                        cudaDeviceSynchronize();
+                        cudaSetDevice(device_);
+                    }
+                    if (tp2_) {
+                        LayerWeights& wp = peer_layers_[(size_t) l];
+                        std::vector<unsigned long long> t1((size_t) n_exp, 0ull);
+                        for (int e = 0; e < n_exp; ++e) {
+                            if (tp2_rep_experts_ || tp2_expert_owner(e) == 1) {
+                                const int s = tp2_expert_local_slot(e);
+                                t1[(size_t) e] = reinterpret_cast<unsigned long long>(new_e1 + (size_t) s * nv_stride);
+                            }
+                        }
+                        cudaSetDevice(peer_device_);
+                        const cudaError_t pe = cudaMemcpy(wp.blob_table, t1.data(),
+                                                          t1.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+                        cudaSetDevice(device_);
+                        if (pe != cudaSuccess) {
+                            cudaFree(new_e0);
+                            cudaSetDevice(peer_device_);
+                            cudaFree(new_e1);
+                            cudaSetDevice(device_);
+                            break;
+                        }
+                    }
+                    std::vector<unsigned long long> t0((size_t) n_exp, 0ull);
+                    for (int e = 0; e < n_exp; ++e) {
+                        if (!tp2_ || tp2_expert_owner(e) != 1) {
+                            const int s = tp2_ ? tp2_expert_local_slot(e) : e;
+                            t0[(size_t) e] = reinterpret_cast<unsigned long long>(new_e0 + (size_t) s * nv_stride);
+                        }
+                    }
+                    if (cudaMemcpy(w.blob_table, t0.data(), t0.size() * sizeof(unsigned long long),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        cudaFree(new_e0);
+                        if (new_e1) {
+                            cudaSetDevice(peer_device_);
+                            cudaFree(new_e1);
+                            cudaSetDevice(device_);
+                        }
+                        break;
+                    }
+                    const size_t old_stride = w.expert_stride;
+                    if (tp2_) {
+                        LayerWeights& wp = peer_layers_[(size_t) l];
+                        uint8_t* old_e1 = wp.experts;
+                        wp.experts = new_e1;
+                        wp.expert_stride = nv_stride;
+                        wp.blob_bytes = nv_stride;
+                        wp.gu_type = kTypeNvfp4;
+                        wp.d_type = kTypeNvfp4;
+                        wp.nvfp4_soa_ = true;
+                        cudaSetDevice(peer_device_);
+                        free_from(peer_dev_, old_e1);
+                        peer_dev_.push_back(new_e1);
+                        cudaSetDevice(device_);
+                        saved_bytes += (size_t) n_local1 * old_stride - per_layer1;
+                    }
+                    uint8_t* old_e0 = w.experts;
+                    saved_bytes += (size_t) n_local0 * old_stride - per_layer0;
+                    w.experts = new_e0;
+                    w.expert_stride = nv_stride;
+                    w.blob_bytes = nv_stride;
+                    w.gu_type = kTypeNvfp4;
+                    w.d_type = kTypeNvfp4;
+                    w.nvfp4_soa_ = true;
+                    free_from(dev_, old_e0);
+                    dev_.push_back(new_e0);
+                    if ((size_t) l < desc_.expert_gate_up_type.size()) desc_.expert_gate_up_type[(size_t) l] = kTypeNvfp4;
+                    if ((size_t) l < desc_.expert_down_type.size()) desc_.expert_down_type[(size_t) l] = kTypeNvfp4;
+                }
+                basalt::log::info("basalt inkling2",
+                                  "BASALT_FLASH_CODA_NVFP4: converted coda Q8_0 layers to NVFP4 SoA (saved %.1f MiB)",
+                                  (double) saved_bytes / (double) kMiB);
+            }
+        }
+    }
     // In-place gfx1201 SoA repack of resident NVFP4 expert layers BEFORE hipMemcpyPeer so GPU 1 receives SoA directly.
     {
         bool want_nvfp4_soa = true;
@@ -1045,8 +1205,8 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             size_t max_stride = 0;
             for (int l = 0; l < pack_.geo.n_layers; ++l) {
                 const LayerWeights& w = layers_[(size_t) l];
-                if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && !w.slot_map && w.n_spill == 0 &&
-                    w.experts != nullptr && w.expert_stride >= kNvfp4BlobBytes) {
+                if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && !w.nvfp4_soa_ && !w.slot_map &&
+                    w.n_spill == 0 && w.experts != nullptr && w.expert_stride >= kNvfp4BlobBytes) {
                     nvfp4_layers.push_back(l);
                     max_stride = std::max(max_stride, w.expert_stride);
                 }
@@ -1137,19 +1297,21 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         const int E = pack_.geo.n_embd;
         const int proj_rows = tp2_ ? (kProj / 2) : kProj;
         const int out_cols = tp2_ ? ((kHeads / 2) * kHeadDim) : (kHeads * kHeadDim);
+        const uint64_t post_res0 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+        const uint64_t post_res1 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
         if (enable_fp8 && E > 0 && (E % 64) == 0 && (out_cols % 64) == 0) {
             const uint64_t per_layer = (uint64_t) proj_rows * (uint64_t) E + (uint64_t) proj_rows * 4ull +
                                        (uint64_t) E * (uint64_t) out_cols + (uint64_t) E * 4ull;
             const uint64_t need = (uint64_t) pack_.geo.n_layers * per_layer;
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
-            bool mem_ok = f0 >= need + vision_room_ + 512ull * kMiB;
+            bool mem_ok = f0 >= need + post_res0 + vision_room_ + 512ull * kMiB;
             if (tp2_ && mem_ok) {
                 size_t f1 = 0, t1 = 0;
                 cudaSetDevice(peer_device_);
                 cudaMemGetInfo(&f1, &t1);
                 cudaSetDevice(device_);
-                mem_ok = f1 >= need + 512ull * kMiB;
+                mem_ok = f1 >= need + post_res1 + 512ull * kMiB;
             }
             if (mem_ok) {
                 std::vector<void*> tmp0, tmp1;
@@ -1239,7 +1401,8 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         cudaSetDevice(peer_device_);
                         cudaMemGetInfo(&f1, &t1);
                         cudaSetDevice(device_);
-                        if (f0 >= need_full + vision_room_ + 1536ull * kMiB && f1 >= need_full + 1536ull * kMiB) {
+                        if (f0 >= need_full + post_res0 + vision_room_ + 1536ull * kMiB &&
+                            f1 >= need_full + post_res1 + 1536ull * kMiB) {
                             std::vector<void*> ptmp0, ptmp1;
                             const size_t half_out_row = (size_t) (1536 / 32 * 34);
                             const size_t full_out_row = half_out_row * 2;
@@ -1397,15 +1560,19 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                             const size_t per_layer1 = (size_t) n_local1 * fp8_stride;
                             const uint64_t need_moe0 = (uint64_t) q8_layers.size() * (uint64_t) per_layer0;
                             const uint64_t need_moe1 = (uint64_t) q8_layers.size() * (uint64_t) per_layer1;
+                            const uint64_t post_res0 =
+                                post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+                            const uint64_t post_res1 =
+                                post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
                             size_t f0 = 0, t0 = 0;
                             cudaMemGetInfo(&f0, &t0);
-                            bool moe_mem_ok = (f0 >= need_moe0 + vision_room_ + 2048ull * kMiB);
+                            bool moe_mem_ok = (f0 >= need_moe0 + post_res0 + vision_room_ + 1024ull * kMiB);
                             if (tp2_ && moe_mem_ok) {
                                 size_t f1 = 0, t1 = 0;
                                 cudaSetDevice(peer_device_);
                                 cudaMemGetInfo(&f1, &t1);
                                 cudaSetDevice(device_);
-                                moe_mem_ok = (f1 >= need_moe1 + 2048ull * kMiB);
+                                moe_mem_ok = (f1 >= need_moe1 + post_res1 + 1024ull * kMiB);
                             }
                             if (moe_mem_ok) {
                                 std::vector<void*> mtmp0, mtmp1;
@@ -1535,15 +1702,17 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const size_t proj_b = q8_0_soa_bytes(proj_rows, E);
             const size_t out_b = q8_0_soa_bytes(E, out_cols);
             const uint64_t need_soa = (uint64_t) pack_.geo.n_layers * ((uint64_t) proj_b + (uint64_t) out_b);
+            const uint64_t post_res0 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+            const uint64_t post_res1 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
-            bool soa_mem_ok = (f0 >= need_soa + vision_room_ + 512ull * kMiB);
+            bool soa_mem_ok = (f0 >= need_soa + post_res0 + vision_room_ + 512ull * kMiB);
             if (tp2_ && soa_mem_ok) {
                 size_t f1 = 0, t1 = 0;
                 cudaSetDevice(peer_device_);
                 cudaMemGetInfo(&f1, &t1);
                 cudaSetDevice(device_);
-                soa_mem_ok = (f1 >= need_soa + 512ull * kMiB);
+                soa_mem_ok = (f1 >= need_soa + post_res1 + 512ull * kMiB);
             }
             if (soa_mem_ok) {
                 std::vector<void*> stmp0, stmp1;
@@ -1617,15 +1786,17 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const int v1 = tp2_ ? static_cast<int>(head_v1_) : 0;
             const size_t b0 = q8_0_soa_bytes(v0, E);
             const size_t b1 = tp2_ ? q8_0_soa_bytes(v1, E) : 0;
+            const uint64_t post_res0 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+            const uint64_t post_res1 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
-            bool mem_ok = (b0 > 0 && f0 >= b0 + vision_room_ + 512ull * kMiB);
+            bool mem_ok = (b0 > 0 && f0 >= b0 + post_res0 + vision_room_ + 512ull * kMiB);
             if (tp2_ && mem_ok) {
                 size_t f1 = 0, t1 = 0;
                 cudaSetDevice(peer_device_);
                 cudaMemGetInfo(&f1, &t1);
                 cudaSetDevice(device_);
-                mem_ok = (b1 > 0 && f1 >= b1 + 512ull * kMiB);
+                mem_ok = (b1 > 0 && f1 >= b1 + post_res1 + 512ull * kMiB);
             }
             if (mem_ok) {
                 if (cudaMalloc(&head_q8_soa_, b0) != cudaSuccess) {
@@ -1659,6 +1830,83 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         basalt::log::info("basalt inkling2",
                                           "repacked SoA Q8_0 LM head ready (%.1f MiB)",
                                           (double) b0 / (double) kMiB);
+                    }
+                    auto check_pair_mem = [&](size_t bytes0, size_t bytes1) {
+                        size_t lf0 = 0, lt0 = 0;
+                        cudaMemGetInfo(&lf0, &lt0);
+                        if (bytes0 == 0 || lf0 < bytes0 + post_res0 + vision_room_ + 512ull * kMiB) return false;
+                        if (tp2_) {
+                            size_t lf1 = 0, lt1 = 0;
+                            cudaSetDevice(peer_device_);
+                            cudaMemGetInfo(&lf1, &lt1);
+                            cudaSetDevice(device_);
+                            if (bytes1 == 0 || lf1 < bytes1 + post_res1 + 512ull * kMiB) return false;
+                        }
+                        return true;
+                    };
+                    auto alloc_pair = [&](size_t bytes0, size_t bytes1, void*& p0, void*& p1) -> bool {
+                        if (cudaMalloc(&p0, bytes0) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            p0 = nullptr;
+                            return false;
+                        }
+                        if (tp2_) {
+                            cudaSetDevice(peer_device_);
+                            if (cudaMalloc(&p1, bytes1) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                p1 = nullptr;
+                            }
+                            cudaSetDevice(device_);
+                            if (!p1) {
+                                cudaFree(p0);
+                                p0 = nullptr;
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+                    bool want_two_stage = true;
+                    if (const char* env = std::getenv("BASALT_TWO_STAGE_HEAD")) {
+                        want_two_stage = !(env[0] == '0' && env[1] == '\0');
+                    }
+                    if (want_two_stage) {
+                        const size_t pb0 = q8_0_bitplane_bytes(v0, E);
+                        const size_t pb1 = tp2_ ? q8_0_bitplane_bytes(v1, E) : 0;
+                        if (check_pair_mem(pb0, pb1) && alloc_pair(pb0, pb1, head_q8_p_, head_peer_q8_p_)) {
+                            q8_0_pack_bitplane_hip(head_q8_soa_, head_q8_p_, v0, E, nullptr);
+                            cudaDeviceSynchronize();
+                            if (tp2_) {
+                                cudaSetDevice(peer_device_);
+                                q8_0_pack_bitplane_hip(head_peer_q8_soa_, head_peer_q8_p_, v1, E, nullptr);
+                                cudaDeviceSynchronize();
+                                cudaSetDevice(device_);
+                            }
+                            basalt::log::info("basalt inkling2",
+                                              "BASALT_TWO_STAGE_HEAD: packed top-6/low-2 Q8_0 LM head (%.1f%s MiB)",
+                                              (double) pb0 / (double) kMiB,
+                                              tp2_ ? (" + " + std::to_string((double) pb1 / (double) kMiB)).c_str() : "");
+                        }
+                    }
+                    bool want_flash_screen = false;
+                    if (const char* env = std::getenv("BASALT_FLASH_SCREEN_HEAD")) {
+                        want_flash_screen = (env[0] == '1' && env[1] == '\0');
+                    }
+                    if (want_flash_screen) {
+                        const size_t sb0 = q8_0_screen_2bit_bytes(v0, E);
+                        const size_t sb1 = tp2_ ? q8_0_screen_2bit_bytes(v1, E) : 0;
+                        if (check_pair_mem(sb0, sb1) && alloc_pair(sb0, sb1, head_2bit_, head_peer_2bit_)) {
+                            q8_0_pack_screen_2bit_hip(head_q8_soa_, head_2bit_, v0, E, nullptr);
+                            cudaDeviceSynchronize();
+                            if (tp2_) {
+                                cudaSetDevice(peer_device_);
+                                q8_0_pack_screen_2bit_hip(head_peer_q8_soa_, head_peer_2bit_, v1, E, nullptr);
+                                cudaDeviceSynchronize();
+                                cudaSetDevice(device_);
+                            }
+                            basalt::log::info("basalt inkling2",
+                                              "BASALT_FLASH_SCREEN_HEAD: packed 2-bit screened LM head (%.1f MiB/card)",
+                                              (double) sb0 / (double) kMiB);
+                        }
                     }
                 }
             }

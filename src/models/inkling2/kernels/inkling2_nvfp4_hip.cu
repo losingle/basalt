@@ -240,6 +240,190 @@ __global__ void __launch_bounds__(256) nvfp4_repack_experts_soa_kernel(
     }
 }
 
+// ---- 1b. Q8_0 -> Official NVFP4 SoA Quantization Kernels (Coda Layers) ------------------------------------------
+
+__device__ __forceinline__ float ue4m3_fn_to_f32(uint8_t c) {
+    const uint32_t v = c & 0x7Fu;
+    if (v == 0u || v == 0x7Fu) return 0.0f;
+    const uint32_t e = v >> 3;
+    const uint32_t m = v & 7u;
+    if (e == 0u) return ldexpf(static_cast<float>(m) * 0.125f, -6);
+    return ldexpf(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+}
+
+__device__ __forceinline__ uint8_t f32_to_ue4m3_fn(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x >= 448.0f) return 0x7Eu;
+    const uint32_t u = __float_as_uint(x);
+    const int exp_f = static_cast<int>((u >> 23) & 0xFFu) - 127;
+    if (exp_f < -6) {
+        const int q = __float2int_rn(x * 512.0f);
+        return static_cast<uint8_t>(q <= 0 ? 0 : (q >= 8 ? 8 : q));
+    }
+    const uint32_t mant = u & 0x7FFFFFu;
+    const uint32_t m3 = mant >> 20;
+    const uint32_t rem = mant & 0xFFFFFu;
+    uint32_t code = (static_cast<uint32_t>(exp_f + 7) << 3) | m3;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u) != 0u)) {
+        ++code;
+    }
+    return static_cast<uint8_t>(code >= 0x7Fu ? 0x7Eu : code);
+}
+
+__device__ __forceinline__ uint32_t f32_to_e2m1_ties_even(float x) {
+    const float a = fabsf(x);
+    const uint32_t c = (a <= 0.25f) ? 0u
+                     : (a < 0.75f)  ? 1u
+                     : (a <= 1.25f) ? 2u
+                     : (a < 1.75f)  ? 3u
+                     : (a <= 2.5f)  ? 4u
+                     : (a < 3.5f)   ? 5u
+                     : (a <= 5.0f)  ? 6u
+                                    : 7u;
+    return c | ((x < 0.0f && c != 0u) ? 8u : 0u);
+}
+
+// Grid = (3, n_expert, 1), Block = (256, 1, 1): computes per-matrix FP32 global scale s_mat = amax / (6 * 448).
+__global__ void __launch_bounds__(256) q8_0_experts_nvfp4_amax_kernel(
+        const uint8_t* __restrict__ src_base, size_t src_stride, size_t src_up_off, size_t src_down_off,
+        uint8_t* __restrict__ dst_base, size_t dst_stride) {
+    __shared__ float warp_max[8];
+    const int m = static_cast<int>(blockIdx.x);   // 0=gate, 1=up, 2=down
+    const int e = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t src_off = (m == 0) ? 0u : (m == 1 ? src_up_off : src_down_off);
+    const uint8_t* __restrict__ src_mat = src_base + static_cast<size_t>(e) * src_stride + src_off;
+    uint8_t* __restrict__ dst_e = dst_base + static_cast<size_t>(e) * dst_stride;
+
+    constexpr int kQ8MatBlocks = kMatBlocks * 2;   // 82,944 Q8_0 blocks per matrix
+    float local_amax = 0.0f;
+    for (int b = tid; b < kQ8MatBlocks; b += 256) {
+        const uint8_t* blk = src_mat + static_cast<size_t>(b) * 34u;
+        const uint16_t dh_u16 = *reinterpret_cast<const uint16_t*>(blk);
+        const float d = fabsf(__half2float(__builtin_bit_cast(half, dh_u16)));
+        if (isfinite(d) && d > 0.0f) {
+            int qmax = 0;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint16_t pair = *reinterpret_cast<const uint16_t*>(blk + 2 + j * 2);
+                const int q0 = static_cast<int>(static_cast<int8_t>(pair & 0xFFu));
+                const int q1 = static_cast<int>(static_cast<int8_t>(pair >> 8));
+                qmax = max(qmax, max(abs(q0), abs(q1)));
+            }
+            local_amax = fmaxf(local_amax, d * static_cast<float>(qmax));
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_amax = fmaxf(local_amax, __shfl_xor(local_amax, off));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = local_amax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? warp_max[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor(v, off));
+        }
+        if (tid == 0) {
+            float* tail = reinterpret_cast<float*>(dst_e + kNvfp4TailOff);
+            tail[m] = (v > 0.0f) ? (v / (6.0f * 448.0f)) : 1.0f;
+            if (m == 0) {
+                tail[3] = 0.0f;
+                for (size_t off = kNvfp4BlobBytes; off < dst_stride; off += 4) {
+                    *reinterpret_cast<uint32_t*>(dst_e + off) = 0u;
+                }
+            }
+        }
+    }
+}
+
+// Grid = (486, n_expert, 1), Block = (256, 1, 1): 1 thread per 64-weight NVFP4 SoA block across Gate/Up/Down.
+__global__ void __launch_bounds__(256) q8_0_experts_to_nvfp4_soa_kernel(
+        const uint8_t* __restrict__ src_base, size_t src_stride, size_t src_up_off, size_t src_down_off,
+        uint8_t* __restrict__ dst_base, size_t dst_stride) {
+    const int e = static_cast<int>(blockIdx.y);
+    const int tid_g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int m = tid_g / kMatBlocks;   // 0=gate, 1=up, 2=down
+    const int rem = tid_g - m * kMatBlocks;
+
+    const size_t src_off = (m == 0) ? 0u : (m == 1 ? src_up_off : src_down_off);
+    const uint8_t* __restrict__ src_mat = src_base + static_cast<size_t>(e) * src_stride + src_off;
+    uint8_t* __restrict__ dst_e = dst_base + static_cast<size_t>(e) * dst_stride;
+    const size_t dst_mat_off = static_cast<size_t>(m) * kNvfp4MatrixBytes;
+    const float gs = reinterpret_cast<const float*>(dst_e + kNvfp4TailOff)[m];
+
+    uint32_t d4 = 0u;
+#pragma unroll
+    for (int half_i = 0; half_i < 2; ++half_i) {
+        const int q_idx = rem * 2 + half_i;
+        const uint8_t* blk = src_mat + static_cast<size_t>(q_idx) * 34u;
+        const uint16_t dh_u16 = *reinterpret_cast<const uint16_t*>(blk);
+        const float d_q8_raw = __half2float(__builtin_bit_cast(half, dh_u16));
+        const float d_q8 = isfinite(d_q8_raw) ? d_q8_raw : 0.0f;
+
+        float vals[32];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint16_t pair = *reinterpret_cast<const uint16_t*>(blk + 2 + j * 2);
+            vals[2 * j + 0] = d_q8 * static_cast<float>(static_cast<int8_t>(pair & 0xFFu));
+            vals[2 * j + 1] = d_q8 * static_cast<float>(static_cast<int8_t>(pair >> 8));
+        }
+
+        static constexpr float kE2M1Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int sb = half_i * 2 + sub;
+            const float* vp = vals + sub * 16;
+            float mabs = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) mabs = fmaxf(mabs, fabsf(vp[j]));
+            uint8_t sb_byte = 0u;
+            if (mabs > 0.0f && gs > 0.0f) {
+                const uint8_t sb_rtn = f32_to_ue4m3_fn(mabs / (6.0f * gs));
+                const int lo_c = (sb_rtn > 2u) ? static_cast<int>(sb_rtn) - 2 : 1;
+                const int hi_c = (sb_rtn < 0x7Eu) ? static_cast<int>(sb_rtn) + 1 : 0x7E;
+                uint8_t best_c = (sb_rtn > 0u) ? sb_rtn : 1u;
+                float best_err = 1e30f;
+                for (int cand = lo_c; cand <= hi_c; ++cand) {
+                    const float sc_c = ue4m3_fn_to_f32(static_cast<uint8_t>(cand)) * gs;
+                    const float inv_c = 1.0f / sc_c;
+                    float err = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const uint32_t q = f32_to_e2m1_ties_even(vp[j] * inv_c);
+                        const float mag = kE2M1Mag[q & 7u];
+                        const float dq = (q & 8u) ? (-mag * sc_c) : (mag * sc_c);
+                        const float d = vp[j] - dq;
+                        err = fmaf(d, d, err);
+                    }
+                    if (err < best_err) {
+                        best_err = err;
+                        best_c = static_cast<uint8_t>(cand);
+                    }
+                }
+                sb_byte = best_c;
+            }
+            const float sd = ue4m3_fn_to_f32(sb_byte);
+            const float inv = (sd > 0.0f && gs > 0.0f) ? (1.0f / (sd * gs)) : 0.0f;
+            d4 |= static_cast<uint32_t>(sb_byte) << (8 * sb);
+
+            uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t b0 = f32_to_e2m1_ties_even(vp[j] * inv) |
+                                    (f32_to_e2m1_ties_even(vp[j + 8] * inv) << 4);
+                const uint32_t b1 = f32_to_e2m1_ties_even(vp[j + 4] * inv) |
+                                    (f32_to_e2m1_ties_even(vp[j + 12] * inv) << 4);
+                w0 |= b0 << (8 * j);
+                w1 |= b1 << (8 * j);
+            }
+            *reinterpret_cast<uint2*>(dst_e + dst_mat_off + static_cast<size_t>(rem) * 32u + sb * 8) =
+                make_uint2(w0, w1);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(dst_e + dst_mat_off + kNvfp4QsBytes + static_cast<size_t>(rem) * 4u) = d4;
+}
+
 // ---- 2. SoA NVFP4 Grouped GU Decode Kernel (0 LDS, sub8, native SADDR, d64 pack, peeled k=8) -------------------
 
 struct Q81Raw {
@@ -1106,6 +1290,25 @@ void nvfp4_repack_layer_soa_hip(uint8_t* experts_base, size_t expert_stride, int
         ck(cudaMemcpyAsync(chunk_ptr, tmp_buf, (size_t) batch * expert_stride, cudaMemcpyDeviceToDevice, s),
            "nvfp4_repack_layer_soa copyback");
     }
+}
+
+void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, size_t src_up_off, size_t src_down_off,
+                                  uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream) {
+    if (!src_q8 || !dst_nvfp4_soa || n_expert <= 0 || dst_stride < kNvfp4BlobBytes || src_up_off == 0 ||
+        src_down_off <= src_up_off) {
+        basalt::log::error("basalt", "q8_0_experts_to_nvfp4_soa_hip: invalid args (n=%d dst_stride=%zu)",
+                           n_expert, dst_stride);
+        std::exit(1);
+    }
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const dim3 g_amax(3u, static_cast<unsigned>(n_expert), 1u);
+    q8_0_experts_nvfp4_amax_kernel<<<g_amax, 256, 0, s>>>(
+        src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
+    ck(cudaGetLastError(), "q8_0_experts_nvfp4_amax_kernel");
+    const dim3 g_quant(static_cast<unsigned>((3 * kMatBlocks) / 256), static_cast<unsigned>(n_expert), 1u);
+    q8_0_experts_to_nvfp4_soa_kernel<<<g_quant, 256, 0, s>>>(
+        src_q8, src_stride, src_up_off, src_down_off, dst_nvfp4_soa, dst_stride);
+    ck(cudaGetLastError(), "q8_0_experts_to_nvfp4_soa_kernel");
 }
 
 void nvfp4_soa_moe_decode_hip(const unsigned long long* grp_ptr, const int32_t* grp_start,

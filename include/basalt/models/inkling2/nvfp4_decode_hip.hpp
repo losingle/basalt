@@ -30,6 +30,12 @@ constexpr size_t kNvfp4BlobBytes = 4478992;
 void nvfp4_repack_layer_soa_hip(uint8_t* experts_base, size_t expert_stride, int n_expert,
                                 uint8_t* tmp_buf, size_t tmp_bytes, void* stream);
 
+/// Quantizes `n_expert` Q8_0 MoE experts (`E=2304, F=1152`) directly into gfx1201-native SoA NVFP4 format
+/// (`kNvfp4BlobBytes = 4478992` bytes/expert: Gate + Up + Down + {s_gate, s_up, s_down, 0} tail).
+/// Input expert `e` at `src_q8 + e * src_stride` has Gate at 0, Up at `src_up_off`, Down at `src_down_off`.
+void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, size_t src_up_off, size_t src_down_off,
+                                  uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream);
+
 /// Scratch bytes required by `nvfp4_soa_moe_decode_hip` for `cap_entries` expert-token pairs:
 ///   `gate[cap][1152]` fp32 + `up[cap][1152]` fp32 + `hq[cap][1152]` int8 + `hd[cap][36]` fp32 (all 256B-aligned).
 inline size_t nvfp4_soa_moe_decode_scratch_bytes(int cap_entries) {
@@ -40,7 +46,7 @@ inline size_t nvfp4_soa_moe_decode_scratch_bytes(int cap_entries) {
     return 2u * fa + hqa + hda;
 }
 
-/// Inkling-2-Mini SoA NVFP4 decode MoE forward (`E=2304, F=1152`, `k=8`, `T=1..8`):
+/// Inkling-2-Mini SoA NVFP4 decode MoE forward (`E=2304, F=1152`, `k=8`, `T=1..16`):
 ///   Default (`BASALT_NVFP4_FUSE_SWIGLU=1`, `BASALT_NVFP4_DN_B256=1`):
 ///     1. `nvfp4_soa_gu_swiglu`: fused `Gate` + `Up` + softcapped SwiGLU + `q8_1` (`x_q8_1` staged in LDS -> `hq`/`hd`)
 ///     2. `nvfp4_soa_dn_b256`: 32 rows/CTA grouped `Down` reading `hq`/`hd` -> coalesced `float4` `out[pairs][2304]`

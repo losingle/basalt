@@ -38,7 +38,7 @@ inline size_t fp8_moe_coda_decode_scratch_bytes(int cap_entries) {
 
 /// Resident FP8 Dense QKV decode (`proj_fp8` + `proj_fp8_scale`) with FP32 activations (`x0`, and `x1`/`x2` when
 /// `seg_inputs == true`), supporting both 1-GPU (`ap.kv_heads == 8`, 8664 rows) and TP2 (`ap.kv_heads == 4`, 4332 rows),
-/// `rows == 1..8`, sliding-window (`ap.full == false`) and full-attention (`ap.full == true`), FP16 and FP8 KV cache.
+/// `rows == 1..16`, sliding-window (`ap.full == false`) and full-attention (`ap.full == true`), FP16 and FP8 KV cache.
 /// - When `fuse_prep == true`: computes QKV and fuses `decode_prepare` in the same launch — writes `ap.q`, `ap.r`,
 ///   `ap.sink`, `ap.k_cache`, `ap.v_cache`, `ap.k_ring`, `ap.v_ring`, AND writes the `Gate` slice into
 ///   `const_cast<float*>(ap.yq) + r * ap.ldq + off_gate` so `attention_decode`'s `aa.gate` works unchanged.
@@ -49,7 +49,7 @@ void fp8_qkv_prep_decode_hip(const uint8_t* proj_fp8, const float* proj_fp8_scal
                              const AttnPrep& ap, int rows, bool fuse_prep, void* prep_scr, void* stream);
 
 /// Resident FP8 Dense OUT decode (`out_fp8` + `out_fp8_scale`, `[2304][out_cols]` where `out_cols == 1536` on TP2
-/// or `3072` on 1-GPU) with FP32 gated-attention activations `xo_f32[rows][out_cols]`, `rows == 1..8`.
+/// or `3072` on 1-GPU) with FP32 gated-attention activations `xo_f32[rows][out_cols]`, `rows == 1..16`.
 /// Always writes local FP32 `o_out[rows][2304]`; when `push.enabled == true`, also performs `#6B` direct P2P push.
 void fp8_out_decode_hip(const uint8_t* out_fp8, const float* out_fp8_scale,
                         const float* xo_f32, float* o_out, int out_cols, int rows,

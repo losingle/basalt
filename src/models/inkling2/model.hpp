@@ -110,6 +110,10 @@ public:
     const uint8_t* head_peer() const { return head_peer_; }
     const void* head_q8_soa() const { return head_q8_soa_; }
     const void* head_peer_q8_soa() const { return head_peer_q8_soa_; }
+    const void* head_q8_p() const { return head_q8_p_; }
+    const void* head_peer_q8_p() const { return head_peer_q8_p_; }
+    const void* head_2bit() const { return head_2bit_; }
+    const void* head_peer_2bit() const { return head_peer_2bit_; }
     int64_t head_v0() const { return head_v0_; }
     int64_t head_v1() const { return head_v1_; }
     const uint16_t* embedding_peer() const { return embd_dev_peer_; }
@@ -169,6 +173,10 @@ private:
     uint8_t* head_peer_ = nullptr;
     void* head_q8_soa_ = nullptr;
     void* head_peer_q8_soa_ = nullptr;
+    void* head_q8_p_ = nullptr;
+    void* head_peer_q8_p_ = nullptr;
+    void* head_2bit_ = nullptr;
+    void* head_peer_2bit_ = nullptr;
     int64_t head_v0_ = 0, head_v1_ = 0;
     uint16_t* embd_dev_peer_ = nullptr;
     const float* embed_norm_peer_ = nullptr;

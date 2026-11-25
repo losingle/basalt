@@ -280,7 +280,7 @@ struct RouterStageShmem {
             unsigned long long blob[128];
             unsigned long long gblob[kAheadExperts];
             float sh_bias[128];
-            uint32_t sh_ebits[128][RMAX == 1 ? 1 : 4];
+            uint32_t sh_ebits[128][RMAX == 1 ? 1 : (RMAX <= 8 ? 4 : 8)];
             int wsum[4][2];
             uint32_t sh_mask[4];
             uint32_t sh_bucket[RMAX][4];
@@ -332,6 +332,14 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
             if (n > 64) {
                 sh.last.sh_ebits[tid][2] = 0u;
                 sh.last.sh_ebits[tid][3] = 0u;
+            }
+            if constexpr (RMAX > 8) {
+                if (n > 128) {
+                    sh.last.sh_ebits[tid][4] = 0u;
+                    sh.last.sh_ebits[tid][5] = 0u;
+                    sh.last.sh_ebits[tid][6] = 0u;
+                    sh.last.sh_ebits[tid][7] = 0u;
+                }
             }
         }
     }
@@ -385,22 +393,30 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
                 my_sel = ls;
             }
         }
+        const float w0 = shfl_full(my_sel, 0);
+        if (rf.moe_tail_tau > 0.f && lane >= 5 && lane < k && my_sel < rf.moe_tail_tau * w0) {
+            my_id = -1;
+            my_sel = 0.f;
+        }
         float sum = 0.f;
         for (int pick = 0; pick < k; ++pick) sum += shfl_full(my_sel, pick);
         if (lane < k) {
             out_ids[lane] = my_id;
-            out_w[lane] = my_sel / (sum + 1e-20f) * rf.weight_scale;
-            const int idx = t * k + lane;
-            if constexpr (RMAX == 1) {
-                atomicOr(&sh.last.sh_ebits[my_id][0], 1u << (idx & 31));
-            } else {
-                atomicOr(&sh.last.sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
+            out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * rf.weight_scale) : 0.f;
+            if (my_id >= 0) {
+                const int idx = t * k + lane;
+                if constexpr (RMAX == 1) {
+                    atomicOr(&sh.last.sh_ebits[my_id][0], 1u << (idx & 31));
+                } else {
+                    atomicOr(&sh.last.sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
+                }
             }
         }
     }
     lds_barrier();
 
     uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+    uint32_t m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
     int ci = 0;
     if (tid < 128) {
         m0 = sh.last.sh_ebits[tid][0];
@@ -410,7 +426,20 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
                 m2 = sh.last.sh_ebits[tid][2];
                 m3 = sh.last.sh_ebits[tid][3];
             }
-            if (sh.last.blob[tid]) ci = __popc(m0) + __popc(m1) + __popc(m2) + __popc(m3);
+            if constexpr (RMAX > 8) {
+                if (n > 128) {
+                    m4 = sh.last.sh_ebits[tid][4];
+                    m5 = sh.last.sh_ebits[tid][5];
+                    m6 = sh.last.sh_ebits[tid][6];
+                    m7 = sh.last.sh_ebits[tid][7];
+                }
+            }
+            if (sh.last.blob[tid]) {
+                ci = __popc(m0) + __popc(m1) + __popc(m2) + __popc(m3);
+                if constexpr (RMAX > 8) {
+                    if (n > 128) ci += __popc(m4) + __popc(m5) + __popc(m6) + __popc(m7);
+                }
+            }
         } else {
             if (sh.last.blob[tid]) ci = __popc(m0);
         }
@@ -503,6 +532,14 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
                 if (n > 64) {
                     emit_word(m2, 64);
                     emit_word(m3, 96);
+                }
+                if constexpr (RMAX > 8) {
+                    if (n > 128) {
+                        emit_word(m4, 128);
+                        emit_word(m5, 160);
+                        emit_word(m6, 192);
+                        emit_word(m7, 224);
+                    }
                 }
             }
         }
