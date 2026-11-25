@@ -194,7 +194,7 @@ public:
         if (at_exit)
             while (conversations->size() > 0) {
                 basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec) && disk.put(std::move(s), kDiskQueueCap)) ++written;
+                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec) && disk.put(std::move(s), disk_queue_cap())) ++written;
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
@@ -210,7 +210,7 @@ public:
                 basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
-            if (disk.put(std::move(image), kDiskQueueCap)) ++written;
+            if (disk.put(std::move(image), disk_queue_cap())) ++written;
         };
         const int active = active_;
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
@@ -287,7 +287,16 @@ public:
         const size_t estimate = session().running_bytes() + session().cells_bytes(positions);
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
-        if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
+        if (to_disk) {
+            const uint64_t cap = disk_queue_cap();
+            if (disk.queued_bytes() + estimate > cap) {
+                basalt::log::info("basalt serve", "conversation cache: %zu tokens not parked to disk (queue cap %llu MiB)",
+                                  live.size(), (unsigned long long) (cap >> 20));
+                return true;
+            }
+        } else if (!ram_room) {
+            return true;
+        }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!capture_admit(estimate, floor)) {
             basalt::log::info("basalt serve", "conversation cache: %zu tokens not parked (physical RAM admission)", live.size());
@@ -295,10 +304,10 @@ public:
         }
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err)) return false;
-        (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
+        (void) (to_disk ? disk.put(std::move(image), disk_queue_cap()) : conversations->put(std::move(image), held));
         report_conversations();
         for (auto& s : conversations->take_spilled())
-            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
+            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
         return true;
     }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }

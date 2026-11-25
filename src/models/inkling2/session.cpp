@@ -39,15 +39,601 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace basalt::models::inkling2 {
+
+/// Reusable double-buffered pinned host staging for fast 1-GPU and TP2 KV cell save/restore.
+struct KvXferStaging {
+    static constexpr size_t kHalfChunkBytes = 16ull << 20;   // 16 MiB per buffer per GPU (64 MiB total on TP2)
+    void* host[2][2] = {};
+    cudaEvent_t ev[2][2] = {};
+    bool tp2 = false;
+    int dev0 = 0;
+    int dev1 = -1;
+    bool ready = false;
+    bool alloc_failed = false;
+
+    ~KvXferStaging() { release(); }
+
+    void release() {
+        for (int s = 0; s < 2; ++s) {
+            if (host[s][0]) { (void) cudaFreeHost(host[s][0]); host[s][0] = nullptr; }
+            if (host[s][1]) { (void) cudaFreeHost(host[s][1]); host[s][1] = nullptr; }
+            if (ev[s][0]) { (void) cudaSetDevice(dev0); (void) cudaEventDestroy(ev[s][0]); ev[s][0] = nullptr; }
+            if (ev[s][1] && dev1 >= 0) { (void) cudaSetDevice(dev1); (void) cudaEventDestroy(ev[s][1]); ev[s][1] = nullptr; }
+        }
+        if (dev1 >= 0) (void) cudaSetDevice(dev0);
+        ready = false;
+    }
+
+    bool ensure(bool want_tp2, int d0, int d1) {
+        if (alloc_failed) return false;
+        if (ready && tp2 == want_tp2 && dev0 == d0 && (!want_tp2 || dev1 == d1)) return true;
+        release();
+        tp2 = want_tp2;
+        dev0 = d0;
+        dev1 = want_tp2 ? d1 : -1;
+        for (int s = 0; s < 2; ++s) {
+            (void) cudaSetDevice(dev0);
+            if (cudaHostAlloc(&host[s][0], kHalfChunkBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev[s][0], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                release();
+                alloc_failed = true;
+                return false;
+            }
+            if (tp2) {
+                (void) cudaSetDevice(dev1);
+                if (cudaHostAlloc(&host[s][1], kHalfChunkBytes, cudaHostAllocPortable) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev[s][1], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    release();
+                    alloc_failed = true;
+                    return false;
+                }
+            }
+        }
+        (void) cudaSetDevice(dev0);
+        ready = true;
+        return true;
+    }
+};
+
+KvXferStaging* kv_xfer_staging_create() { return new KvXferStaging(); }
+void kv_xfer_staging_destroy(KvXferStaging* st) { delete st; }
+
+namespace {
+
+class KvWorkerTeam {
+public:
+    explicit KvWorkerTeam(size_t total_bytes) {
+        if (total_bytes < (256ull << 10)) return;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int total = std::clamp<int>(hw ? (int) (hw / 2) : 4, 4, 8);
+        n_threads_ = total;
+        threads_.reserve((size_t) (total - 1));
+        for (int t = 1; t < total; ++t) {
+            threads_.emplace_back([this, t] { loop(t); });
+        }
+    }
+    ~KvWorkerTeam() {
+        if (threads_.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_.notify_all();
+        for (auto& th : threads_) th.join();
+    }
+    KvWorkerTeam(const KvWorkerTeam&) = delete;
+    KvWorkerTeam& operator=(const KvWorkerTeam&) = delete;
+
+    template <class Fn>
+    void run(Fn&& fn) {
+        if (threads_.empty()) {
+            fn(0, 1);
+            return;
+        }
+        std::function<void(int, int)> task = std::forward<Fn>(fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &task;
+            done_ = 0;
+            ++epoch_;
+        }
+        cv_.notify_all();
+        task(0, n_threads_);
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return done_ == (int) threads_.size(); });
+        fn_ = nullptr;
+    }
+
+private:
+    void loop(int tid) {
+        uint64_t seen = 0;
+        for (;;) {
+            std::function<void(int, int)>* f = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return epoch_ != seen; });
+                seen = epoch_;
+                if (stop_) return;
+                f = fn_;
+            }
+            (*f)(tid, n_threads_);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (++done_ == (int) threads_.size()) done_cv_.notify_one();
+            }
+        }
+    }
+
+    int n_threads_ = 1;
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::function<void(int, int)>* fn_ = nullptr;
+    uint64_t epoch_ = 0;
+    int done_ = 0;
+    bool stop_ = false;
+};
+
+template <bool ToBuf>
+void tp2_copy_slice(
+    std::conditional_t<ToBuf, uint8_t*, const uint8_t*> buf_ptr,
+    size_t n, size_t at, size_t chunk_base_byte,
+    std::conditional_t<ToBuf, const uint8_t*, uint8_t*> h0,
+    std::conditional_t<ToBuf, const uint8_t*, uint8_t*> h1,
+    size_t half_cell) {
+    const size_t full_cell = half_cell * 2;
+    size_t off = 0;
+    if (at % full_cell == 0) {
+        const size_t first_cell = (at - chunk_base_byte) / full_cell;
+        const size_t whole = n / full_cell;
+        auto* p0 = h0 + first_cell * half_cell;
+        auto* p1 = h1 + first_cell * half_cell;
+        auto* buf = buf_ptr;
+        auto step = [&](auto hc_val) {
+            constexpr size_t hc = decltype(hc_val)::value;
+            const size_t stride = hc ? hc : half_cell;
+            const size_t fstride = stride * 2;
+            for (size_t c = 0; c < whole; ++c) {
+                if constexpr (ToBuf) {
+                    std::memcpy(buf, p0, stride);
+                    std::memcpy(buf + stride, p1, stride);
+                } else {
+                    std::memcpy(p0, buf, stride);
+                    std::memcpy(p1, buf + stride, stride);
+                }
+                buf += fstride;
+                p0 += stride;
+                p1 += stride;
+            }
+        };
+        if (half_cell == 1024) step(std::integral_constant<size_t, 1024>{});
+        else if (half_cell == 512) step(std::integral_constant<size_t, 512>{});
+        else step(std::integral_constant<size_t, 0>{});
+        off = whole * full_cell;
+    }
+    while (off < n) {
+        const size_t gp = at + off - chunk_base_byte;
+        const size_t cell = gp / full_cell, in_cell = gp % full_cell;
+        const bool hi = in_cell >= half_cell;
+        const size_t h_off = cell * half_cell + (hi ? in_cell - half_cell : in_cell);
+        const size_t take = std::min(n - off, (hi ? full_cell : half_cell) - in_cell);
+        if constexpr (ToBuf) {
+            std::memcpy(buf_ptr + off, (hi ? h1 : h0) + h_off, take);
+        } else {
+            std::memcpy((hi ? h1 : h0) + h_off, buf_ptr + off, take);
+        }
+        off += take;
+    }
+}
+
+struct KvChunkDesc {
+    size_t buf_idx = 0;
+    size_t c0 = 0;
+    size_t n_cells = 0;
+};
+
+std::vector<KvChunkDesc> make_kv_chunks(size_t n_bufs, size_t total_cells, size_t chunk_cells) {
+    std::vector<KvChunkDesc> chunks;
+    const size_t per_buf = (total_cells + chunk_cells - 1) / chunk_cells;
+    chunks.reserve(n_bufs * per_buf);
+    for (size_t b = 0; b < n_bufs; ++b) {
+        for (size_t c0 = 0; c0 < total_cells; c0 += chunk_cells) {
+            chunks.push_back({b, c0, std::min(chunk_cells, total_cells - c0)});
+        }
+    }
+    return chunks;
+}
+
+}  // namespace
+
+/// Pipelined dual-GPU KV save: simultaneous D2H async copies overlapped with multi-threaded cell interleaving.
+bool kv_xfer_save_tp2_fast(
+    KvXferStaging* st, int dev0, int dev1, void* stream0_v, void* stream1_v,
+    const void* const* d0_ptrs, const void* const* d1_ptrs,
+    core::ConversationBuffer* const* dst_bufs, size_t n_bufs,
+    int64_t positions, size_t half_cell_bytes) {
+    if (positions < 0 || half_cell_bytes == 0 || half_cell_bytes > KvXferStaging::kHalfChunkBytes) return false;
+    if (positions == 0 || n_bufs == 0) return true;
+    if (!st || !st->ensure(true, dev0, dev1)) return false;
+
+    const cudaStream_t s0 = static_cast<cudaStream_t>(stream0_v);
+    const cudaStream_t s1 = static_cast<cudaStream_t>(stream1_v);
+    auto sync_both = [&]() {
+        (void) cudaSetDevice(dev0);
+        (void) cudaStreamSynchronize(s0);
+        (void) cudaSetDevice(dev1);
+        (void) cudaStreamSynchronize(s1);
+        (void) cudaSetDevice(dev0);
+    };
+
+    const size_t chunk_cells = std::max<size_t>(1, KvXferStaging::kHalfChunkBytes / half_cell_bytes);
+    const size_t full_cell = half_cell_bytes * 2;
+    const size_t total_cells = (size_t) positions;
+    const std::vector<KvChunkDesc> chunks = make_kv_chunks(n_bufs, total_cells, chunk_cells);
+    KvWorkerTeam team(n_bufs * total_cells * full_cell);
+
+    auto pack_chunk = [&](const KvChunkDesc& ch, int slot) -> bool {
+        const uint8_t* h0 = static_cast<const uint8_t*>(st->host[slot][0]);
+        const uint8_t* h1 = static_cast<const uint8_t*>(st->host[slot][1]);
+        core::ConversationBuffer* dst = dst_bufs[ch.buf_idx];
+        std::atomic<bool> ok{true};
+        team.run([&](int tid, int n_threads) {
+            const size_t cell_lo = (size_t) tid * ch.n_cells / (size_t) n_threads;
+            const size_t cell_hi = (size_t) (tid + 1) * ch.n_cells / (size_t) n_threads;
+            if (cell_lo >= cell_hi) return;
+            const size_t byte_lo = (ch.c0 + cell_lo) * full_cell;
+            const size_t byte_n = (cell_hi - cell_lo) * full_cell;
+            const size_t chunk_base_byte = ch.c0 * full_cell;
+            if (!dst->visit(byte_lo, byte_n, [&](uint8_t* p, size_t n, size_t at) {
+                    tp2_copy_slice<true>(p, n, at, chunk_base_byte, h0, h1, half_cell_bytes);
+                    return true;
+                })) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        return ok.load(std::memory_order_relaxed);
+    };
+
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const KvChunkDesc& ch = chunks[i];
+        const int slot = (int) (i & 1);
+        const size_t half_bytes = ch.n_cells * half_cell_bytes;
+        const size_t src_off = ch.c0 * half_cell_bytes;
+
+        (void) cudaSetDevice(dev0);
+        if (cudaMemcpyAsync(st->host[slot][0], static_cast<const uint8_t*>(d0_ptrs[ch.buf_idx]) + src_off,
+                            half_bytes, cudaMemcpyDeviceToHost, s0) != cudaSuccess ||
+            cudaEventRecord(st->ev[slot][0], s0) != cudaSuccess) {
+            sync_both();
+            return false;
+        }
+        (void) cudaSetDevice(dev1);
+        if (cudaMemcpyAsync(st->host[slot][1], static_cast<const uint8_t*>(d1_ptrs[ch.buf_idx]) + src_off,
+                            half_bytes, cudaMemcpyDeviceToHost, s1) != cudaSuccess ||
+            cudaEventRecord(st->ev[slot][1], s1) != cudaSuccess) {
+            sync_both();
+            return false;
+        }
+        (void) cudaSetDevice(dev0);
+
+        if (i > 0) {
+            const int prev_slot = (int) ((i - 1) & 1);
+            if (cudaEventSynchronize(st->ev[prev_slot][0]) != cudaSuccess) { sync_both(); return false; }
+            (void) cudaSetDevice(dev1);
+            const cudaError_t e1 = cudaEventSynchronize(st->ev[prev_slot][1]);
+            (void) cudaSetDevice(dev0);
+            if (e1 != cudaSuccess || !pack_chunk(chunks[i - 1], prev_slot)) { sync_both(); return false; }
+        }
+    }
+
+    const int last_slot = (int) ((chunks.size() - 1) & 1);
+    if (cudaEventSynchronize(st->ev[last_slot][0]) != cudaSuccess) { sync_both(); return false; }
+    (void) cudaSetDevice(dev1);
+    const cudaError_t e1 = cudaEventSynchronize(st->ev[last_slot][1]);
+    (void) cudaSetDevice(dev0);
+    if (e1 != cudaSuccess) return false;
+    return pack_chunk(chunks.back(), last_slot);
+}
+
+/// Pipelined dual-GPU KV restore: multi-threaded de-interleaving overlapped with simultaneous H2D async copies.
+bool kv_xfer_restore_tp2_fast(
+    KvXferStaging* st, int dev0, int dev1, void* stream0_v, void* stream1_v,
+    void* const* d0_ptrs, void* const* d1_ptrs,
+    const core::ConversationBuffer* const* src_bufs, size_t n_bufs,
+    int64_t positions, size_t half_cell_bytes) {
+    if (positions < 0 || half_cell_bytes == 0 || half_cell_bytes > KvXferStaging::kHalfChunkBytes) return false;
+    if (positions == 0 || n_bufs == 0) return true;
+    if (!st || !st->ensure(true, dev0, dev1)) return false;
+
+    const cudaStream_t s0 = static_cast<cudaStream_t>(stream0_v);
+    const cudaStream_t s1 = static_cast<cudaStream_t>(stream1_v);
+    auto sync_both = [&]() -> bool {
+        (void) cudaSetDevice(dev0);
+        const cudaError_t e0 = cudaStreamSynchronize(s0);
+        (void) cudaSetDevice(dev1);
+        const cudaError_t e1 = cudaStreamSynchronize(s1);
+        (void) cudaSetDevice(dev0);
+        return e0 == cudaSuccess && e1 == cudaSuccess;
+    };
+
+    const size_t chunk_cells = std::max<size_t>(1, KvXferStaging::kHalfChunkBytes / half_cell_bytes);
+    const size_t full_cell = half_cell_bytes * 2;
+    const size_t total_cells = (size_t) positions;
+    const std::vector<KvChunkDesc> chunks = make_kv_chunks(n_bufs, total_cells, chunk_cells);
+    KvWorkerTeam team(n_bufs * total_cells * full_cell);
+
+    auto unpack_chunk = [&](const KvChunkDesc& ch, int slot) -> bool {
+        uint8_t* h0 = static_cast<uint8_t*>(st->host[slot][0]);
+        uint8_t* h1 = static_cast<uint8_t*>(st->host[slot][1]);
+        const core::ConversationBuffer* src = src_bufs[ch.buf_idx];
+        std::atomic<bool> ok{true};
+        team.run([&](int tid, int n_threads) {
+            const size_t cell_lo = (size_t) tid * ch.n_cells / (size_t) n_threads;
+            const size_t cell_hi = (size_t) (tid + 1) * ch.n_cells / (size_t) n_threads;
+            if (cell_lo >= cell_hi) return;
+            const size_t byte_lo = (ch.c0 + cell_lo) * full_cell;
+            const size_t byte_n = (cell_hi - cell_lo) * full_cell;
+            const size_t chunk_base_byte = ch.c0 * full_cell;
+            if (!src->visit(byte_lo, byte_n, [&](const uint8_t* p, size_t n, size_t at) {
+                    tp2_copy_slice<false>(p, n, at, chunk_base_byte, h0, h1, half_cell_bytes);
+                    return true;
+                })) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        return ok.load(std::memory_order_relaxed);
+    };
+
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const KvChunkDesc& ch = chunks[i];
+        const int slot = (int) (i & 1);
+        if (i >= 2) {
+            (void) cudaSetDevice(dev0);
+            if (cudaEventSynchronize(st->ev[slot][0]) != cudaSuccess) { (void) sync_both(); return false; }
+            (void) cudaSetDevice(dev1);
+            const cudaError_t e1 = cudaEventSynchronize(st->ev[slot][1]);
+            (void) cudaSetDevice(dev0);
+            if (e1 != cudaSuccess) { (void) sync_both(); return false; }
+        }
+        if (!unpack_chunk(ch, slot)) { (void) sync_both(); return false; }
+
+        const size_t half_bytes = ch.n_cells * half_cell_bytes;
+        const size_t dst_off = ch.c0 * half_cell_bytes;
+        (void) cudaSetDevice(dev0);
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(d0_ptrs[ch.buf_idx]) + dst_off, st->host[slot][0],
+                            half_bytes, cudaMemcpyHostToDevice, s0) != cudaSuccess ||
+            cudaEventRecord(st->ev[slot][0], s0) != cudaSuccess) {
+            (void) sync_both();
+            return false;
+        }
+        (void) cudaSetDevice(dev1);
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(d1_ptrs[ch.buf_idx]) + dst_off, st->host[slot][1],
+                            half_bytes, cudaMemcpyHostToDevice, s1) != cudaSuccess ||
+            cudaEventRecord(st->ev[slot][1], s1) != cudaSuccess) {
+            (void) sync_both();
+            return false;
+        }
+        (void) cudaSetDevice(dev0);
+    }
+
+    return sync_both();
+}
+
+/// Legacy serial dual-GPU KV save for A/B comparison (`BASALT_TP2_FAST_KV_XFER=0`) and bit-exact tests.
+bool kv_xfer_save_tp2_legacy(
+    int dev0, int dev1,
+    const void* const* d0_ptrs, const void* const* d1_ptrs,
+    core::ConversationBuffer* const* dst_bufs, size_t n_bufs,
+    int64_t positions, size_t half_cell_bytes) {
+    if (positions < 0 || half_cell_bytes == 0) return false;
+    if (positions == 0 || n_bufs == 0) return true;
+    const size_t full_cell = half_cell_bytes * 2;
+    const size_t half_run = (size_t) positions * half_cell_bytes;
+    std::vector<uint8_t> h0(half_run), h1(half_run);
+    for (size_t b = 0; b < n_bufs; ++b) {
+        (void) cudaSetDevice(dev0);
+        if (cudaMemcpy(h0.data(), d0_ptrs[b], half_run, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        (void) cudaSetDevice(dev1);
+        const cudaError_t e = cudaMemcpy(h1.data(), d1_ptrs[b], half_run, cudaMemcpyDeviceToHost);
+        (void) cudaSetDevice(dev0);
+        if (e != cudaSuccess) return false;
+        const bool ok = dst_bufs[b]->visit(0, dst_bufs[b]->size(), [&](uint8_t* p, size_t n, size_t at) {
+            for (size_t off = 0; off < n;) {
+                const size_t gp = at + off;
+                const size_t cell = gp / full_cell, in_cell = gp % full_cell;
+                const bool hi = in_cell >= half_cell_bytes;
+                const size_t src_off = cell * half_cell_bytes + (hi ? in_cell - half_cell_bytes : in_cell);
+                const size_t take = std::min(n - off, (hi ? full_cell : half_cell_bytes) - in_cell);
+                std::memcpy(p + off, (hi ? h1.data() : h0.data()) + src_off, take);
+                off += take;
+            }
+            return true;
+        });
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Legacy serial dual-GPU KV restore for A/B comparison (`BASALT_TP2_FAST_KV_XFER=0`) and bit-exact tests.
+bool kv_xfer_restore_tp2_legacy(
+    int dev0, int dev1,
+    void* const* d0_ptrs, void* const* d1_ptrs,
+    const core::ConversationBuffer* const* src_bufs, size_t n_bufs,
+    int64_t positions, size_t half_cell_bytes) {
+    if (positions < 0 || half_cell_bytes == 0) return false;
+    if (positions == 0 || n_bufs == 0) return true;
+    const size_t full_cell = half_cell_bytes * 2;
+    const size_t half_run = (size_t) positions * half_cell_bytes;
+    const size_t run = (size_t) positions * full_cell;
+    std::vector<uint8_t> h0(half_run), h1(half_run);
+    for (size_t b = 0; b < n_bufs; ++b) {
+        const bool ok = src_bufs[b]->visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
+            for (size_t off = 0; off < n;) {
+                const size_t gp = at + off;
+                const size_t cell = gp / full_cell, in_cell = gp % full_cell;
+                const bool hi = in_cell >= half_cell_bytes;
+                const size_t dst_off = cell * half_cell_bytes + (hi ? in_cell - half_cell_bytes : in_cell);
+                const size_t take = std::min(n - off, (hi ? full_cell : half_cell_bytes) - in_cell);
+                std::memcpy((hi ? h1.data() : h0.data()) + dst_off, p + off, take);
+                off += take;
+            }
+            return true;
+        });
+        (void) cudaSetDevice(dev0);
+        if (!ok || cudaMemcpy(d0_ptrs[b], h0.data(), half_run, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        (void) cudaSetDevice(dev1);
+        const cudaError_t e = cudaMemcpy(d1_ptrs[b], h1.data(), half_run, cudaMemcpyHostToDevice);
+        (void) cudaSetDevice(dev0);
+        if (e != cudaSuccess) return false;
+    }
+    return true;
+}
+
+/// Pipelined single-GPU KV save using double-buffered pinned host staging.
+bool kv_xfer_save_1gpu_fast(
+    KvXferStaging* st, int dev0, void* stream0_v,
+    const void* const* d0_ptrs,
+    core::ConversationBuffer* const* dst_bufs, size_t n_bufs,
+    int64_t positions, size_t cell_bytes) {
+    if (positions < 0 || cell_bytes == 0 || cell_bytes > KvXferStaging::kHalfChunkBytes) return false;
+    if (positions == 0 || n_bufs == 0) return true;
+    if (!st || !st->ensure(false, dev0, -1)) return false;
+
+    const cudaStream_t s0 = static_cast<cudaStream_t>(stream0_v);
+    (void) cudaSetDevice(dev0);
+    const size_t chunk_cells = std::max<size_t>(1, KvXferStaging::kHalfChunkBytes / cell_bytes);
+    const size_t total_cells = (size_t) positions;
+    const std::vector<KvChunkDesc> chunks = make_kv_chunks(n_bufs, total_cells, chunk_cells);
+    KvWorkerTeam team(n_bufs * total_cells * cell_bytes);
+
+    auto copy_chunk = [&](const KvChunkDesc& ch, int slot) -> bool {
+        const uint8_t* h = static_cast<const uint8_t*>(st->host[slot][0]);
+        core::ConversationBuffer* dst = dst_bufs[ch.buf_idx];
+        std::atomic<bool> ok{true};
+        team.run([&](int tid, int n_threads) {
+            const size_t cell_lo = (size_t) tid * ch.n_cells / (size_t) n_threads;
+            const size_t cell_hi = (size_t) (tid + 1) * ch.n_cells / (size_t) n_threads;
+            if (cell_lo >= cell_hi) return;
+            const size_t byte_lo = (ch.c0 + cell_lo) * cell_bytes;
+            const size_t byte_n = (cell_hi - cell_lo) * cell_bytes;
+            const size_t chunk_base_byte = ch.c0 * cell_bytes;
+            if (!dst->visit(byte_lo, byte_n, [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, h + (at - chunk_base_byte), n);
+                    return true;
+                })) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        return ok.load(std::memory_order_relaxed);
+    };
+
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const KvChunkDesc& ch = chunks[i];
+        const int slot = (int) (i & 1);
+        const size_t bytes = ch.n_cells * cell_bytes;
+        const size_t src_off = ch.c0 * cell_bytes;
+        if (cudaMemcpyAsync(st->host[slot][0], static_cast<const uint8_t*>(d0_ptrs[ch.buf_idx]) + src_off,
+                            bytes, cudaMemcpyDeviceToHost, s0) != cudaSuccess ||
+            cudaEventRecord(st->ev[slot][0], s0) != cudaSuccess) {
+            (void) cudaStreamSynchronize(s0);
+            return false;
+        }
+        if (i > 0) {
+            const int prev_slot = (int) ((i - 1) & 1);
+            if (cudaEventSynchronize(st->ev[prev_slot][0]) != cudaSuccess ||
+                !copy_chunk(chunks[i - 1], prev_slot)) {
+                (void) cudaStreamSynchronize(s0);
+                return false;
+            }
+        }
+    }
+
+    const int last_slot = (int) ((chunks.size() - 1) & 1);
+    if (cudaEventSynchronize(st->ev[last_slot][0]) != cudaSuccess) return false;
+    return copy_chunk(chunks.back(), last_slot);
+}
+
+/// Pipelined single-GPU KV restore using double-buffered pinned host staging.
+bool kv_xfer_restore_1gpu_fast(
+    KvXferStaging* st, int dev0, void* stream0_v,
+    void* const* d0_ptrs,
+    const core::ConversationBuffer* const* src_bufs, size_t n_bufs,
+    int64_t positions, size_t cell_bytes) {
+    if (positions < 0 || cell_bytes == 0 || cell_bytes > KvXferStaging::kHalfChunkBytes) return false;
+    if (positions == 0 || n_bufs == 0) return true;
+    if (!st || !st->ensure(false, dev0, -1)) return false;
+
+    const cudaStream_t s0 = static_cast<cudaStream_t>(stream0_v);
+    (void) cudaSetDevice(dev0);
+    const size_t chunk_cells = std::max<size_t>(1, KvXferStaging::kHalfChunkBytes / cell_bytes);
+    const size_t total_cells = (size_t) positions;
+    const std::vector<KvChunkDesc> chunks = make_kv_chunks(n_bufs, total_cells, chunk_cells);
+    KvWorkerTeam team(n_bufs * total_cells * cell_bytes);
+
+    auto copy_chunk = [&](const KvChunkDesc& ch, int slot) -> bool {
+        uint8_t* h = static_cast<uint8_t*>(st->host[slot][0]);
+        const core::ConversationBuffer* src = src_bufs[ch.buf_idx];
+        std::atomic<bool> ok{true};
+        team.run([&](int tid, int n_threads) {
+            const size_t cell_lo = (size_t) tid * ch.n_cells / (size_t) n_threads;
+            const size_t cell_hi = (size_t) (tid + 1) * ch.n_cells / (size_t) n_threads;
+            if (cell_lo >= cell_hi) return;
+            const size_t byte_lo = (ch.c0 + cell_lo) * cell_bytes;
+            const size_t byte_n = (cell_hi - cell_lo) * cell_bytes;
+            const size_t chunk_base_byte = ch.c0 * cell_bytes;
+            if (!src->visit(byte_lo, byte_n, [&](const uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(h + (at - chunk_base_byte), p, n);
+                    return true;
+                })) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        return ok.load(std::memory_order_relaxed);
+    };
+
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const KvChunkDesc& ch = chunks[i];
+        const int slot = (int) (i & 1);
+        if (i >= 2 && cudaEventSynchronize(st->ev[slot][0]) != cudaSuccess) {
+            (void) cudaStreamSynchronize(s0);
+            return false;
+        }
+        if (!copy_chunk(ch, slot)) {
+            (void) cudaStreamSynchronize(s0);
+            return false;
+        }
+        const size_t bytes = ch.n_cells * cell_bytes;
+        const size_t dst_off = ch.c0 * cell_bytes;
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(d0_ptrs[ch.buf_idx]) + dst_off, st->host[slot][0],
+                            bytes, cudaMemcpyHostToDevice, s0) != cudaSuccess ||
+            cudaEventRecord(st->ev[slot][0], s0) != cudaSuccess) {
+            (void) cudaStreamSynchronize(s0);
+            return false;
+        }
+    }
+
+    return cudaStreamSynchronize(s0) == cudaSuccess;
+}
+
 namespace {
 
 namespace bk = basalt::kernels;
@@ -101,6 +687,10 @@ public:
             }
         }
         for (void* p : bufs_) cudaFree(p);
+        if (kv_staging_) {
+            kv_xfer_staging_destroy(kv_staging_);
+            kv_staging_ = nullptr;
+        }
         for (void* p : pinned_) cudaFreeHost(p);
         for (cudaEvent_t e : stage_ev_)
             if (e) cudaEventDestroy(e);
@@ -113,13 +703,14 @@ public:
 
     bool init(std::string& err) {
         cudaSetDevice(dev0_);
-#if defined(BASALT_HIP)
-        tp2_ = m_.tp2();
-        dev1_ = m_.peer_device();
         auto env_bool = [](const char* name, bool def) {
             if (const char* e = std::getenv(name)) return !(e[0] == '0' && e[1] == '\0');
             return def;
         };
+        opt_tp2_fast_kv_xfer_ = env_bool("BASALT_TP2_FAST_KV_XFER", true);
+#if defined(BASALT_HIP)
+        tp2_ = m_.tp2();
+        dev1_ = m_.peer_device();
         if (const char* e = std::getenv("BASALT_DECODE_FP8_DENSE")) {
             char* end = nullptr;
             const long v = std::strtol(e, &end, 10);
@@ -702,7 +1293,17 @@ public:
     }
 
     // A full-attention visit's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+    bool ensure_kv_staging() {
+        if (!kv_staging_) kv_staging_ = kv_xfer_staging_create();
+#if defined(BASALT_HIP)
+        return kv_staging_->ensure(tp2_, dev0_, tp2_ ? dev1_ : -1);
+#else
+        return kv_staging_->ensure(false, dev0_, -1);
+#endif
+    }
+
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        if (positions < 0) return {model::Status::Error, "inkling2: negative positions"};
         if (positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         cudaStreamSynchronize(stream_);
 #if defined(BASALT_HIP)
@@ -713,55 +1314,22 @@ public:
         }
 #endif
         kv.clear();
-        const size_t run = (size_t) positions * kKvHeads * kHeadDim * elem();
+        const size_t full_cell = (size_t) kKvHeads * kHeadDim * elem();
+        const size_t run = (size_t) positions * full_cell;
+        size_t n_full = 0;
+        for (const VisitCache& c : vc_) n_full += !c.ring;
+        kv.reserve(n_full + 2);
+
+        std::vector<const void*> d0_ptrs, d1_ptrs;
+        std::vector<core::ConversationBuffer*> dst_bufs;
+        d0_ptrs.reserve(n_full * 2);
+        dst_bufs.reserve(n_full * 2);
 #if defined(BASALT_HIP)
-        if (tp2_) {
-            const size_t half_cell = (size_t) (kKvHeads / 2) * kHeadDim * elem();
-            const size_t full_cell = half_cell * 2;
-            const size_t half_run = (size_t) positions * half_cell;
-            std::vector<uint8_t> h0(half_run), h1(half_run);
-            for (size_t vi = 0; vi < vc_.size(); ++vi) {
-                const VisitCache& c0 = vc_[vi];
-                const VisitCache& c1 = peer_.vc[vi];
-                if (c0.ring) continue;
-                core::ConversationKv k;
-                k.format = cell_format();
-                k.page_size = 1;
-                k.cells = positions;
-                k.heads = kKvHeads;
-                k.head_dim = kHeadDim;
-                k.k.resize_for_overwrite(run);
-                k.v.resize_for_overwrite(run);
-                const auto down2 = [&](const void* d0, const void* d1, core::ConversationBuffer& to) {
-                    if (cudaMemcpy(h0.data(), d0, half_run, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-                    cudaSetDevice(dev1_);
-                    const cudaError_t e = cudaMemcpy(h1.data(), d1, half_run, cudaMemcpyDeviceToHost);
-                    cudaSetDevice(dev0_);
-                    if (e != cudaSuccess) return false;
-                    return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                        for (size_t off = 0; off < n;) {
-                            const size_t gp = at + off;
-                            const size_t cell = gp / full_cell, in_cell = gp % full_cell;
-                            const bool hi = in_cell >= half_cell;
-                            const size_t src_off = cell * half_cell + (hi ? in_cell - half_cell : in_cell);
-                            const size_t take = std::min(n - off, (hi ? full_cell : half_cell) - in_cell);
-                            std::memcpy(p + off, (hi ? h1.data() : h0.data()) + src_off, take);
-                            off += take;
-                        }
-                        return true;
-                    });
-                };
-                if (!down2(c0.k, c1.k, k.k) || !down2(c0.v, c1.v, k.v))
-                    return {model::Status::Error, "inkling2: reading a cache back failed"};
-                kv.push_back(std::move(k));
-            }
-            if (!dspark_.save_cells(kv, positions, stream_))
-                return {model::Status::Error, "inkling2: reading the drafter's cache back failed"};   // DSPARK HOOK
-            return {};
-        }
+        if (tp2_) d1_ptrs.reserve(n_full * 2);
 #endif
-        for (const VisitCache& c : vc_) {
-            if (c.ring) continue;
+        for (size_t vi = 0; vi < vc_.size(); ++vi) {
+            const VisitCache& c0 = vc_[vi];
+            if (c0.ring) continue;
             core::ConversationKv k;
             k.format = cell_format();
             k.page_size = 1;
@@ -770,19 +1338,53 @@ public:
             k.head_dim = kHeadDim;
             k.k.resize_for_overwrite(run);
             k.v.resize_for_overwrite(run);
-            const auto down = [](const void* dev, core::ConversationBuffer& to) {
-                return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+            kv.push_back(std::move(k));
+            core::ConversationKv& out_k = kv.back();
+            d0_ptrs.push_back(c0.k);
+            d0_ptrs.push_back(c0.v);
+#if defined(BASALT_HIP)
+            if (tp2_) {
+                d1_ptrs.push_back(peer_.vc[vi].k);
+                d1_ptrs.push_back(peer_.vc[vi].v);
+            }
+#endif
+            dst_bufs.push_back(&out_k.k);
+            dst_bufs.push_back(&out_k.v);
+        }
+
+        bool ok = true;
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            const size_t half_cell = (size_t) (kKvHeads / 2) * kHeadDim * elem();
+            if (opt_tp2_fast_kv_xfer_ && ensure_kv_staging()) {
+                ok = kv_xfer_save_tp2_fast(kv_staging_, dev0_, dev1_, stream_, peer_.stream,
+                                           d0_ptrs.data(), d1_ptrs.data(), dst_bufs.data(), dst_bufs.size(),
+                                           positions, half_cell);
+            } else {
+                ok = kv_xfer_save_tp2_legacy(dev0_, dev1_, d0_ptrs.data(), d1_ptrs.data(), dst_bufs.data(),
+                                             dst_bufs.size(), positions, half_cell);
+            }
+        } else
+#endif
+        if (opt_tp2_fast_kv_xfer_ && ensure_kv_staging()) {
+            ok = kv_xfer_save_1gpu_fast(kv_staging_, dev0_, stream_, d0_ptrs.data(), dst_bufs.data(),
+                                        dst_bufs.size(), positions, full_cell);
+        } else {
+            for (size_t b = 0; b < dst_bufs.size() && ok; ++b) {
+                const void* dev = d0_ptrs[b];
+                ok = dst_bufs[b]->visit(0, dst_bufs[b]->size(), [&](uint8_t* p, size_t n, size_t at) {
                     return cudaMemcpy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
                 });
-            };
-            if (!down(c.k, k.k) || !down(c.v, k.v)) return {model::Status::Error, "inkling2: reading a cache back failed"};
-            kv.push_back(std::move(k));
+            }
         }
-        if (!dspark_.save_cells(kv, positions, stream_)) return {model::Status::Error, "inkling2: reading the drafter's cache back failed"};   // DSPARK HOOK
+        if (!ok) return {model::Status::Error, "inkling2: reading a cache back failed"};
+        if (!dspark_.save_cells(kv, positions, stream_))
+            return {model::Status::Error, "inkling2: reading the drafter's cache back failed"};   // DSPARK HOOK
         return {};
     }
 
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        if (positions < 0) return {model::Status::Error, "inkling2: negative positions"};
         if (positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         if (std::string e; !ensure_positions(positions, e)) return {model::Status::Refused, "inkling2: " + e};
         cudaStreamSynchronize(stream_);
@@ -793,62 +1395,56 @@ public:
             cudaSetDevice(dev0_);
         }
 #endif
-        const size_t run = (size_t) positions * kKvHeads * kHeadDim * elem();
+        const size_t full_cell = (size_t) kKvHeads * kHeadDim * elem();
+        const size_t run = (size_t) positions * full_cell;
         size_t i = 0;
-#if defined(BASALT_HIP)
-        if (tp2_) {
-            const size_t half_cell = (size_t) (kKvHeads / 2) * kHeadDim * elem();
-            const size_t full_cell = half_cell * 2;
-            const size_t half_run = (size_t) positions * half_cell;
-            std::vector<uint8_t> h0(half_run), h1(half_run);
-            for (size_t vi = 0; vi < vc_.size(); ++vi) {
-                VisitCache& c0 = vc_[vi];
-                VisitCache& c1 = peer_.vc[vi];
-                if (c0.ring) continue;
-                if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != kKvHeads ||
-                    kv[i].k.size() < run || kv[i].v.size() < run)
-                    return {model::Status::Error, "inkling2: a parked conversation has other caches"};
-                const auto up2 = [&](void* d0, void* d1, const core::ConversationBuffer& from) {
-                    const bool ok = from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
-                        for (size_t off = 0; off < n;) {
-                            const size_t gp = at + off;
-                            const size_t cell = gp / full_cell, in_cell = gp % full_cell;
-                            const bool hi = in_cell >= half_cell;
-                            const size_t dst_off = cell * half_cell + (hi ? in_cell - half_cell : in_cell);
-                            const size_t take = std::min(n - off, (hi ? full_cell : half_cell) - in_cell);
-                            std::memcpy((hi ? h1.data() : h0.data()) + dst_off, p + off, take);
-                            off += take;
-                        }
-                        return true;
-                    });
-                    if (!ok || cudaMemcpy(d0, h0.data(), half_run, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-                    cudaSetDevice(dev1_);
-                    const cudaError_t e = cudaMemcpy(d1, h1.data(), half_run, cudaMemcpyHostToDevice);
-                    cudaSetDevice(dev0_);
-                    return e == cudaSuccess;
-                };
-                if (!up2(c0.k, c1.k, kv[i].k) || !up2(c0.v, c1.v, kv[i].v))
-                    return {model::Status::Error, "inkling2: writing a cache back failed"};
-                ++i;
-            }
-            if (dspark_.on() && !dspark_.restore_cells(kv, i, positions, stream_))   // DSPARK HOOK
-                return {model::Status::Error, "inkling2: a parked conversation has no drafter cells"};
-            return {};
-        }
-#endif
-        for (const VisitCache& c : vc_) {
-            if (c.ring) continue;
+        std::vector<void*> d0_ptrs, d1_ptrs;
+        std::vector<const core::ConversationBuffer*> src_bufs;
+        for (size_t vi = 0; vi < vc_.size(); ++vi) {
+            VisitCache& c0 = vc_[vi];
+            if (c0.ring) continue;
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != kKvHeads ||
                 kv[i].k.size() < run || kv[i].v.size() < run)
                 return {model::Status::Error, "inkling2: a parked conversation has other caches"};
-            const auto up = [&](void* dev, const core::ConversationBuffer& from) {
-                return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
-                    return cudaMemcpy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-                });
-            };
-            if (!up(c.k, kv[i].k) || !up(c.v, kv[i].v)) return {model::Status::Error, "inkling2: writing a cache back failed"};
+            d0_ptrs.push_back(c0.k);
+            d0_ptrs.push_back(c0.v);
+#if defined(BASALT_HIP)
+            if (tp2_) {
+                d1_ptrs.push_back(peer_.vc[vi].k);
+                d1_ptrs.push_back(peer_.vc[vi].v);
+            }
+#endif
+            src_bufs.push_back(&kv[i].k);
+            src_bufs.push_back(&kv[i].v);
             ++i;
         }
+
+        bool ok = true;
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            const size_t half_cell = (size_t) (kKvHeads / 2) * kHeadDim * elem();
+            if (opt_tp2_fast_kv_xfer_ && ensure_kv_staging()) {
+                ok = kv_xfer_restore_tp2_fast(kv_staging_, dev0_, dev1_, stream_, peer_.stream,
+                                              d0_ptrs.data(), d1_ptrs.data(), src_bufs.data(), src_bufs.size(),
+                                              positions, half_cell);
+            } else {
+                ok = kv_xfer_restore_tp2_legacy(dev0_, dev1_, d0_ptrs.data(), d1_ptrs.data(), src_bufs.data(),
+                                                src_bufs.size(), positions, half_cell);
+            }
+        } else
+#endif
+        if (opt_tp2_fast_kv_xfer_ && ensure_kv_staging()) {
+            ok = kv_xfer_restore_1gpu_fast(kv_staging_, dev0_, stream_, d0_ptrs.data(), src_bufs.data(),
+                                           src_bufs.size(), positions, full_cell);
+        } else {
+            for (size_t b = 0; b < src_bufs.size() && ok; ++b) {
+                void* dev = d0_ptrs[b];
+                ok = src_bufs[b]->visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
+                    return cudaMemcpy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                });
+            }
+        }
+        if (!ok) return {model::Status::Error, "inkling2: writing a cache back failed"};
         if (dspark_.on() && !dspark_.restore_cells(kv, i, positions, stream_))   // DSPARK HOOK
             return {model::Status::Error, "inkling2: a parked conversation has no drafter cells"};
         return {};
@@ -2315,6 +2911,8 @@ private:
 #endif
     cudaStream_t stream_ = nullptr;
     std::vector<void*> bufs_, pinned_;
+    KvXferStaging* kv_staging_ = nullptr;
+    bool opt_tp2_fast_kv_xfer_ = true;
     std::vector<VisitCache> vc_;
     std::unique_ptr<PromptRunner> prompt_;   // PROMPT HOOK
     DsparkHook dspark_;                      // DSPARK HOOK

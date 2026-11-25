@@ -203,6 +203,10 @@ public:
     virtual int64_t disk_min_tokens() const = 0;
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
+    uint64_t disk_queue_cap() const {
+        if (o.conversation_cache_disk_mib <= 0) return 0;
+        return std::min<uint64_t>(16ull << 30, (uint64_t) o.conversation_cache_disk_mib << 20);
+    }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
