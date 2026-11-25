@@ -74,6 +74,31 @@ size_t dspark_head_scratch_bytes(int64_t n_vocab);
 /// The head term of the copy for the block's draft rows, once: approx[r][copy row] for the `rows` (1..kDsDrafts) q8_1 rows of
 /// hq (approx: kDsDrafts x dspark_screen_rows floats).
 void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, void* stream);
+#if defined(BASALT_HIP)
+void dspark_screen_split_offsets(int n_in, int64_t n_rows, int tile0, int n_local_tiles, size_t& wq_src_off,
+                                 size_t& wq_bytes, size_t& sc_src_off, size_t& sc_dst_off, size_t& sc_bytes);
+void dspark_head_base_shard(const void* head_sc, int64_t layout_n_rows, const void* hq, int rows, int n_local_tiles,
+                            float* approx, void* stream);
+void dspark_head_step_shard(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard, const void* latq,
+                            const float* approx_shard, float cap, int64_t n_vocab, int tile_offset, int n_local_tiles,
+                            void* head_scr_dst, void* stream);
+void dspark_head_final_only(const DsHead& h, const void* hq, const void* latq, int i, void* scratch, int32_t* prev,
+                            int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream);
+void dspark_p2p_push_signal(const void* src, void* peer_dst, size_t bytes, uint32_t* seq_d, uint32_t* peer_flag,
+                            void* stream);
+void dspark_p2p_signal_done(const void* peer_tail, uint32_t* seq_d, uint32_t* peer_flag, void* stream);
+void dspark_p2p_wait(uint32_t* seq_d, const uint32_t* my_flag, void* stream);
+bool dspark_head_step_final_reduce_hip(
+    const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard, const void* lat_act,
+    const float* approx_shard, int tile_offset, int n_local_tiles, void* head_soa_scratch,
+    const DsHead& h, const void* hq, const void* latq, int i, int n_drafts, const void* peer_top64,
+    uint32_t* seq_0_wait, const uint32_t* flag_1to0, int32_t* prev, int32_t* ids, float* conf,
+    const uint16_t* w1, uint16_t* w1_row, int32_t* stop_flag, int32_t* made, const float* cutoff,
+    bool fuse_next_markov, const float* next_ctx_h, const float* ctx_f, const float* rnn_b,
+    const uint16_t* w_sp, const float* next_state_in, float* next_state_out, float* latent,
+    void* next_lat_q, void* next_lat_act, void* next_peer_lat_act, int32_t* ticket_0to1,
+    uint32_t* seq_0_sig, uint32_t* flag_0to1, uint32_t* pick_bar, void* stream);
+#endif
 /// Draft i (from 0): over hq's row i, the latent `latq` and approx (dspark_head_base's): ids[i] = *prev = the pick (the lowest
 /// row on a tie), conf[i] = its softmax probability (the rows not rescored at their approximate logits), w1_row = the pick's
 /// row of w1 (the rescored rows' are read while they are scored, so the next step reads the card, not w1's host memory).

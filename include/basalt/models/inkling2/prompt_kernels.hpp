@@ -25,6 +25,12 @@ struct AttnPromptArgs {
     int64_t cap = 0;
     const void* k_chunk = nullptr;     ///< keys from pos0 on: [chunk_cap][kKvHeads][kHeadDim], position p in cell p % chunk_cap
     const void* v_chunk = nullptr;     ///< (a full layer passes its cache again; a sliding-window layer the chunk's stage)
+#if defined(BASALT_HIP)
+    const void* k_cache_hi = nullptr;  ///< Optional split-KV heads kv_heads/2..kv_heads-1 [cap][kv_heads/2][kHeadDim]
+    const void* v_cache_hi = nullptr;
+    const void* k_chunk_hi = nullptr;
+    const void* v_chunk_hi = nullptr;
+#endif
     int64_t chunk_cap = 0;
     bool fp8 = false;                  ///< unit-scale E4M3 codes instead of fp16
     int window = 0;                    ///< > 0: keys at distance < window only
@@ -48,6 +54,13 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
 /// writing bounds[0..n_expert_total/2] with bounds[n_expert_total/2] = local pair count.
 void moe_sort_ep2(const int32_t* ids, int rows, int k, int n_expert_total, int rank, void* scratch, int32_t* bounds,
                   int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
+#if defined(BASALT_HIP)
+/// Replicated dynamic-balanced EP2 prompt sort for `rank`: greedily partitions experts across ranks 0/1 using LPT on
+/// block cost, writes 512-bit `owner_mask` (16 uint32s), and scatters owned pairs under their global expert IDs.
+void moe_sort_ep2_balanced(const int32_t* ids, int rows, int k, int n_expert_total, int rank, void* scratch,
+                           int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, uint32_t* owner_mask,
+                           void* stream);
+#endif
 
 /// ids[i] = map[ids[i]] for `n` entries: a spilled layer's experts by their slot (spill.hpp).
 void remap_ids(int32_t* ids, int n, const int32_t* map, void* stream);

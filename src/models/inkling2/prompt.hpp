@@ -17,11 +17,16 @@ class DsparkHook;
 struct Tp2Comm;
 
 /// The most rows one prompt chunk runs (the drafter's tap holds as many).
+#if defined(BASALT_HIP)
+constexpr int kPromptChunk = 6144;
+#else
 constexpr int kPromptChunk = 4096;
+#endif
 
 class PromptRunner {
 public:
     virtual ~PromptRunner() = default;
+    virtual void prepare() {}
     /// Reads r.tokens at r.pos.. into the caches; `hist` takes each token read.
     virtual model::Result read(const model::PrefillRequest& r, std::vector<int32_t>& hist) = 0;
     /// Reads `n` embedding rows (host fp32 [n][n_embd], taken as they are: no embedding norm) at pos..; `hist` takes `pad`

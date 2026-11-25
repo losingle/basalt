@@ -23,6 +23,9 @@
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #if defined(BASALT_HIP)
+#include "basalt/models/inkling2/fp8_decode_hip.hpp"
+#include "basalt/models/inkling2/nvfp4_decode_hip.hpp"
+#include "basalt/models/inkling2/q8_soa_decode_hip.hpp"
 #include "basalt/models/inkling2/tp2_comm.hpp"
 #endif
 #include "basalt/program/expert_spill.hpp"
@@ -36,6 +39,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -112,6 +116,34 @@ public:
 #if defined(BASALT_HIP)
         tp2_ = m_.tp2();
         dev1_ = m_.peer_device();
+        auto env_bool = [](const char* name, bool def) {
+            if (const char* e = std::getenv(name)) return !(e[0] == '0' && e[1] == '\0');
+            return def;
+        };
+        if (const char* e = std::getenv("BASALT_DECODE_FP8_DENSE")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 0 && v <= 3) opt_fp8_dense_ = (int) v;
+        } else {
+            opt_fp8_dense_ = 0;
+        }
+        opt_fp8_qkv_prep_ = env_bool("BASALT_DECODE_FP8_QKV_PREP", true);
+        opt_soa_dense_ = env_bool("BASALT_DECODE_SOA_DENSE", true);
+        if (const char* e = std::getenv("BASALT_DECODE_SOA_DENSE_MAX_T")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 0) opt_soa_dense_max_t_ = (int) std::min<long>(v, kDecodeRows);
+        } else {
+            opt_soa_dense_max_t_ = 4;
+        }
+        opt_soa_qkv_prep_ = env_bool("BASALT_DECODE_QKV_PREP", true);
+        opt_out_direct_push_ = env_bool("BASALT_DECODE_OUT_DIRECT_PUSH", false);
+        opt_fp8_moe_ = env_bool("BASALT_DECODE_FP8_MOE", true);
+        opt_fuse_router_ = env_bool("BASALT_FUSE_ROUTER", true);
+        opt_fuse_post_attn_router_ = env_bool("BASALT_FUSE_POST_ATTN_ROUTER", false);
+        opt_tp2_head_fuse_scatter_ = env_bool("BASALT_TP2_HEAD_FUSE_SCATTER", true);
+        opt_soa_head_ = env_bool("BASALT_DECODE_SOA_HEAD", true);
+        opt_tp2_fuse_moe_mix_ = env_bool("BASALT_TP2_FUSE_MOE_MIX", true);
 #endif
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&ra_st_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -173,6 +205,12 @@ public:
         att_scr_ = alloc(attention_decode_scratch(kMaxRows, std::max<int64_t>(ctx, g_.window), kvh), ok);
         for (void*& x : xq_) x = alloc(bk::native_q8_1_bytes((int) E, kMaxRows), ok);
         xo_ = alloc(bk::native_q8_1_bytes(out_w, kMaxRows), ok);
+#if defined(BASALT_HIP)
+        xo_f32_ = f(R * out_w);
+        for (float*& p : nrm_qkv_) p = f(R * E);
+        const size_t prep_scr_bytes = std::max(fp8_qkv_prep_scratch_bytes(), q8_soa_qkv_prep_scratch_bytes());
+        prep_scr_ = alloc(prep_scr_bytes, ok);
+#endif
         rlog_ = f(R * g_.n_expert); rw_ = f(R * g_.n_used); ids_ = (int32_t*) alloc((size_t) R * g_.n_used * 4, ok);
         const int64_t pairs = R * g_.n_used;
         ex_ptr_ = (unsigned long long*) alloc((size_t) pairs * 8, ok);
@@ -180,8 +218,19 @@ public:
         ex_ng_ = (int32_t*) alloc(16, ok);
         ex_dst_ = (int32_t*) alloc((size_t) pairs * 4, ok);
         ex_tok_ = (int32_t*) alloc((size_t) pairs * 4, ok);
-        ex_scr_ = alloc(bk::native_expert_scratch_bytes(pairs, g_.n_ff_exp), ok);
+        size_t ex_scr_bytes = bk::native_expert_scratch_bytes(pairs, g_.n_ff_exp);
+#if defined(BASALT_HIP)
+        ex_scr_bytes = std::max(ex_scr_bytes, nvfp4_soa_moe_decode_scratch_bytes((int) pairs));
+        ex_scr_bytes = std::max(ex_scr_bytes, fp8_moe_coda_decode_scratch_bytes((int) pairs));
+#endif
+        ex_scr_ = alloc(ex_scr_bytes, ok);
         ex_rows_ = f(pairs * E);
+#if defined(BASALT_HIP)
+        ex_done_ = (int32_t*) alloc(16, ok);
+        if (tp2_) {
+            ex_owner_ = (uint32_t*) alloc(64, ok);
+        }
+#endif
         ex_tally_ = (uint32_t*) alloc((size_t) expert_pairs() * 4, ok);
         rec_blobs_ = (unsigned long long*) alloc((size_t) g_.visits.size() * kAheadExperts * 8, ok);
         rec_n_ = (int32_t*) alloc((size_t) g_.visits.size() * 4, ok);
@@ -225,6 +274,18 @@ public:
         }
         if (ok) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
         if (ok) cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_);
+#if defined(BASALT_HIP)
+        if (ok && ex_done_) cudaMemsetAsync(ex_done_, 0, 16, stream_);
+        if (ok && prep_scr_) cudaMemsetAsync(prep_scr_, 0, prep_scr_bytes, stream_);
+        uint32_t static_owner_mask[16] = {};
+        const bool upload_static_owner = tp2_ && !m_.tp2_replicated_experts();
+        if (upload_static_owner) {
+            for (int e = 0; e < g_.n_expert && e < 512; ++e) {
+                if (m_.tp2_expert_owner(e) == 1) static_owner_mask[e >> 5] |= (1u << (e & 31));
+            }
+            if (ok && ex_owner_) cudaMemcpyAsync(ex_owner_, static_owner_mask, sizeof(static_owner_mask), cudaMemcpyHostToDevice, stream_);
+        }
+#endif
         cudaStreamSynchronize(stream_);
 #if defined(BASALT_HIP)
         if (tp2_) {
@@ -274,6 +335,9 @@ public:
             peer_.att_scr = palloc(attention_decode_scratch(kMaxRows, std::max<int64_t>(ctx, g_.window), kvh));
             for (void*& x : peer_.xq) x = palloc(bk::native_q8_1_bytes((int) E, kMaxRows));
             peer_.xo = palloc(bk::native_q8_1_bytes(out_w, kMaxRows));
+            peer_.xo_f32 = pf(R * out_w);
+            for (float*& p : peer_.nrm_qkv) p = pf(R * E);
+            peer_.prep_scr = palloc(prep_scr_bytes);
             peer_.rlog = pf(R * g_.n_expert);
             peer_.rw = pf(R * g_.n_used);
             peer_.ids = static_cast<int32_t*>(palloc((size_t) R * g_.n_used * 4));
@@ -282,8 +346,10 @@ public:
             peer_.ex_ng = static_cast<int32_t*>(palloc(16));
             peer_.ex_dst = static_cast<int32_t*>(palloc((size_t) pairs * 4));
             peer_.ex_tok = static_cast<int32_t*>(palloc((size_t) pairs * 4));
-            peer_.ex_scr = palloc(bk::native_expert_scratch_bytes(pairs, g_.n_ff_exp));
+            peer_.ex_scr = palloc(ex_scr_bytes);
             peer_.ex_rows = pf(pairs * E);
+            peer_.ex_owner = static_cast<uint32_t*>(palloc(64));
+            peer_.ex_done = static_cast<int32_t*>(palloc(16));
             peer_.moe_part = pf(R * E);
             peer_.logits_p1 = pf(R * m_.head_v1());
             peer_.ex_tally = static_cast<uint32_t*>(palloc((size_t) expert_pairs() * 4));
@@ -307,20 +373,39 @@ public:
             }
             cudaMemsetAsync(peer_.ex_tally, 0, (size_t) expert_pairs() * 4, peer_.stream);
             cudaMemsetAsync(peer_.rec_n, 0, (size_t) g_.visits.size() * 4, peer_.stream);
+            cudaMemsetAsync(peer_.ex_done, 0, 16, peer_.stream);
+            cudaMemsetAsync(peer_.prep_scr, 0, prep_scr_bytes, peer_.stream);
+            if (upload_static_owner && peer_.ex_owner)
+                cudaMemcpyAsync(peer_.ex_owner, static_owner_mask, sizeof(static_owner_mask), cudaMemcpyHostToDevice, peer_.stream);
             cudaStreamSynchronize(peer_.stream);
             cudaSetDevice(dev0_);
             if (!comm_.init(dev0_, dev1_, (int) (R * E), kPromptChunk * (int) E, err)) return false;
         }
 #endif
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err))   // DSPARK HOOK
-            return false;
 #if defined(BASALT_HIP)
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err,
+                          dev0_, tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr))   // DSPARK HOOK
+            return false;
         prompt_ = make_prompt(m_, vc_, dspark_, stream_, err, tp2_ ? &comm_ : nullptr, tp2_ ? peer_.stream : nullptr,
                               tp2_ ? &peer_.vc : nullptr);   // PROMPT HOOK
 #else
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err))   // DSPARK HOOK
+            return false;
         prompt_ = make_prompt(m_, vc_, dspark_, stream_, err);   // PROMPT HOOK
 #endif
         return prompt_ != nullptr || err.empty();
+    }
+
+    model::Result prepare() override {
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            std::string err;
+            if (!dspark_.attach_peer(dev0_, dev1_, peer_.stream, err))
+                return {model::Status::Error, "inkling2: " + err};
+        }
+#endif
+        if (prompt_) prompt_->prepare();
+        return {};
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
@@ -329,6 +414,7 @@ public:
         std::string err;
         if (!ensure_positions(r.pos + r.n_tokens, err)) return {model::Status::Refused, "inkling2: " + err};
         hist_.resize((size_t) r.pos);
+        bool synced0 = false;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxRows) {
             const int n = std::min(kMaxRows, r.n_tokens - t0);
             const bool last = t0 + n == r.n_tokens;
@@ -338,18 +424,24 @@ public:
             lookups_ += (int64_t) n * g_.n_used * (int64_t) g_.visits.size();
             for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
             head_rows_ = head;
-            if (!want) continue;
+            if (!want) {
+                synced0 = false;
+                continue;
+            }
             if (!pick(r, t0, head, err)) return {model::Status::Error, "inkling2: " + err};
+            synced0 = true;
             if (r.row_tokens)
                 for (int i = 0; i < n; ++i) r.row_tokens[t0 + i] = picks_[(size_t) i];
             if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
-            if (last && r.logits)
+            if (last && r.logits) {
                 cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
+                synced0 = false;
+            }
         }
-        const cudaError_t e0 = cudaStreamSynchronize(stream_);
+        const cudaError_t e0 = synced0 ? cudaSuccess : cudaStreamSynchronize(stream_);
         cudaError_t e1 = cudaSuccess;
 #if defined(BASALT_HIP)
-        if (tp2_) {
+        if (tp2_ && !(synced0 && head_rows_ > 0)) {
             cudaSetDevice(dev1_);
             e1 = cudaStreamSynchronize(peer_.stream);
             cudaSetDevice(dev0_);
@@ -364,7 +456,11 @@ public:
         if (r.pos == 0) restart_positions(r.n_tokens);
         if (std::string e; !ensure_positions(r.pos + r.n_tokens, e)) return {model::Status::Refused, "inkling2: " + e};
         hist_.resize((size_t) r.pos);
+#if defined(BASALT_HIP)
+        if (prompt_ && r.n_tokens > 16 && !m_.tp2_asym_experts()) return prompt_->read(r, hist_);   // PROMPT HOOK
+#else
         if (prompt_ && r.n_tokens > 16) return prompt_->read(r, hist_);   // PROMPT HOOK
+#endif
         std::string err;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxRows) {
             if (r.stop && r.stop()) break;
@@ -412,7 +508,11 @@ public:
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
         if (std::string e; !ensure_positions(pos + n_rows, e)) return {model::Status::Refused, "inkling2: " + e};
         hist_.resize((size_t) pos);
+#if defined(BASALT_HIP)
+        if (prompt_ && n_rows > 16 && !m_.tp2_asym_experts()) return prompt_->read_rows(rows, n_rows, pos, g_.image_token, hist_);
+#else
         if (prompt_ && n_rows > 16) return prompt_->read_rows(rows, n_rows, pos, g_.image_token, hist_);
+#endif
         std::string err;
         for (int at = 0; at < n_rows; at += kMaxRows) {
             const int n = std::min(kMaxRows, n_rows - at);
@@ -787,12 +887,16 @@ public:
     std::vector<CardExperts> experts_by_card() const override {
 #if defined(BASALT_HIP)
         if (tp2_) {
+            const int n0 = m_.tp2_replicated_experts() ? g_.n_expert : m_.tp2_n0_experts();
+            const int n1 = m_.tp2_replicated_experts() ? g_.n_expert : m_.tp2_n1_experts();
+            const int64_t total0 = (int64_t) g_.n_layers * n0;
+            const int64_t total1 = (int64_t) g_.n_layers * n1;
             uint64_t b0 = 0, b1 = 0;
             for (int l = 0; l < g_.n_layers; ++l) {
-                b0 += (uint64_t) (g_.n_expert / 2) * m_.layer(l).expert_stride;
-                b1 += (uint64_t) (g_.n_expert / 2) * m_.peer_layer(l).expert_stride;
+                b0 += (uint64_t) n0 * m_.layer(l).expert_stride;
+                b1 += (uint64_t) n1 * m_.peer_layer(l).expert_stride;
             }
-            return {{m_.device(), expert_pairs() / 2, b0}, {m_.peer_device(), expert_pairs() / 2, b1}};
+            return {{m_.device(), total0, b0}, {m_.peer_device(), total1, b1}};
         }
 #endif
         uint64_t bytes = 0;
@@ -832,7 +936,8 @@ private:
     // the previous pass's messages [kStreams][rows][E]; `full_keys` bounds a full-attention visit's keys. Writes its
     // output to `out` (not `hid`), and to `tap` too when set.
     void run_layer(const Visit& v, const float* hid, const float* const* blocks, int n_blocks, const float* msgs, int rows,
-                   int64_t full_keys, float* out, float* tap) {
+                   int64_t full_keys, float* out, float* tap, bool skip_in_mix = false,
+                   const MixNorm* next_mn = nullptr, int next_n_out = 0) {
         const int l = v.layer;
         const LayerWeights& w = m_.layer(l);
         const bool full = !g_.swa[(size_t) l];
@@ -841,6 +946,26 @@ private:
         VisitCache& c = vc_[(size_t) v.slot];
         const float* norms[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
         const int n_in = full ? 3 : 1;   // the attention's distinct inputs before the controllers
+#if defined(BASALT_HIP)
+        const bool can_fp8_geom = (E == kWidth && rows >= 1 && rows <= kDecodeRows);
+        const bool can_soa_geom = can_fp8_geom && rows <= opt_soa_dense_max_t_;
+        const bool use_fp8_qkv = can_fp8_geom && opt_fp8_qkv() && w.proj_fp8 && w.proj_fp8_scale;
+        const bool use_soa_qkv = can_soa_geom && !use_fp8_qkv && opt_soa_dense_ && w.proj_q8_soa != nullptr;
+        const bool use_fp8_out = can_fp8_geom && opt_fp8_out() && w.out_fp8 && w.out_fp8_scale;
+        const bool use_soa_out = can_soa_geom && !use_fp8_out && opt_soa_dense_ && w.out_q8_soa != nullptr;
+        const bool use_fp8_moe = can_fp8_geom && opt_fp8_moe_ && g_.n_ff_exp == 1152 && w.experts_fp8 && w.blob_table_fp8;
+        const bool fuse_qkv_prep = (use_fp8_qkv && opt_fp8_qkv_prep_ && prep_scr_ != nullptr) ||
+                                   (use_soa_qkv && opt_soa_qkv_prep_ && prep_scr_ != nullptr);
+#else
+        const bool use_fp8_qkv = false, use_soa_qkv = false, use_fp8_out = false, use_soa_out = false,
+                   use_fp8_moe = false, fuse_qkv_prep = false;
+        (void) use_soa_qkv;
+        (void) use_soa_out;
+        (void) fuse_qkv_prep;
+        (void) skip_in_mix;
+        (void) next_mn;
+        (void) next_n_out;
+#endif
         // the attention's inputs: the mixes (layer 0's input as it is), normed into q8_1; in the loop's later passes each
         // first takes its message through its controller
         MixNorm mn;
@@ -860,11 +985,16 @@ private:
         mn.ring_a = c.a_ring;
 #endif
         if (!msgs) {
-            for (int j = 0; j < n_in; ++j) {
-                mn.norm[j] = norms[j];
-                mn.q8[j] = xq_[j];
+            if (!skip_in_mix) {
+                for (int j = 0; j < n_in; ++j) {
+                    mn.norm[j] = norms[j];
+                    mn.q8[j] = use_fp8_qkv ? nullptr : xq_[j];
+#if defined(BASALT_HIP)
+                    if (use_fp8_qkv) mn.norm_out_arr[j] = nrm_qkv_[j];
+#endif
+                }
+                mix_norm(mn, n_in, rows, stream_);
             }
-            mix_norm(mn, n_in, rows, stream_);
         } else {
             mn.mix_out = mix_;
             mn.out_stride = (int64_t) RE;
@@ -876,57 +1006,26 @@ private:
                 ca.down[s] = w.ctrl_down[s];
                 ca.up[s] = w.ctrl_gf[s];
                 ca.norm[s] = norms[s];
-                ca.q8[s] = xq_[s];
+                ca.q8[s] = use_fp8_qkv ? nullptr : xq_[s];
+#if defined(BASALT_HIP)
+                if (use_fp8_qkv) ca.norm_out_arr[s] = nrm_qkv_[s];
+#endif
             }
             ca.scratch = ctrl_scr_;
             ca.rank = g_.gate_rank;
             ca.eps = g_.rms_eps;
+            ca.fuse_mix = false;
             controllers(ca, 3, rows, stream_);
         }
         // the projections: one product over every row of the fused matrix when the three inputs are one
         AttnPrep ap;
-        if (!full && !msgs) {
-            bk::native_q8_0_mmvq(w.proj, xq_[0], y_, E, kProj, rows, stream_);
-            ap.yq = y_;
-            ap.yk = y_ + kProjQ;
-            ap.yv = y_ + kProjQ + kProjKV;
-            ap.ldq = ap.ldk = ap.ldv = kProj;
-        } else {
-            float* yk = y_ + (size_t) rows * kProjQ;
-            float* yv = yk + (size_t) rows * kProjKV;
-            // the three products in one launch, each row range with its own input (the same bits as three calls)
-            bk::Q80Segments sg;
-            sg.n = 3;
-            sg.row0[0] = 0, sg.row0[1] = kRowK, sg.row0[2] = kRowV;
-            sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
-            sg.x[0] = xq_[0], sg.x[1] = xq_[1], sg.x[2] = xq_[2];
-            sg.y[0] = y_, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_0_mmvq_segments(w.proj, sg, E, rows, stream_);
-            ap.yq = y_;
-            ap.yk = yk;
-            ap.yv = yv;
-            ap.ldq = kProjQ;
-            ap.ldk = ap.ldv = kProjKV;
-        }
-        // a window of up to kGuessRows rows: the experts guessed for this visit beside the visit before's router (each row's
-        // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
-        // run (it starts once the projections are done)
-        const int vi = (int) (&v - g_.visits.data());
-#if defined(BASALT_HIP)
-        const bool guess = false;
-#else
-        const bool guess = rows <= kGuessRows;
-        if (guess && vi > 0) {
-            const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-            cudaEventRecord(pf_ev_, stream_);
-            cudaStreamWaitEvent(pf_st_, pf_ev_, 0);
-            cudaStreamWaitEvent(pf_st_, gs_ev_, 0);
-            expert_prefetch(gs_ids_ + (size_t) vi * kGuessExperts, kGuessExperts / rows * rows, w.blob_table, (uint64_t) Lx.down_off & ~(uint64_t) 15,
-                            pf_sink_, pf_st_);
-            pf_on_ = true;
-        }
-#endif
-        // convolutions, clips, caches (the attention prepares them)
+        float* yk = (!full && !msgs) ? (y_ + kProjQ) : (y_ + (size_t) rows * kProjQ);
+        float* yv = (!full && !msgs) ? (y_ + kProjQ + kProjKV) : (yk + (size_t) rows * kProjKV);
+        ap.yq = y_;
+        ap.yk = yk;
+        ap.yv = yv;
+        ap.ldq = (!full && !msgs) ? kProj : kProjQ;
+        ap.ldk = ap.ldv = (!full && !msgs) ? kProj : kProjKV;
         ap.pos = pos_d_;
         ap.full = full;
         ap.k_conv = w.k_conv;
@@ -947,6 +1046,50 @@ private:
         ap.q = q_;
         ap.r = r_;
         ap.sink = sink_;
+#if defined(BASALT_HIP)
+        if (use_fp8_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            fp8_qkv_prep_decode_hip(w.proj_fp8, w.proj_fp8_scale,
+                                    nrm_qkv_[0], seg_inputs ? nrm_qkv_[1] : nrm_qkv_[0],
+                                    seg_inputs ? nrm_qkv_[2] : nrm_qkv_[0],
+                                    seg_inputs, ap, rows, fuse_qkv_prep, prep_scr_, stream_);
+        } else if (use_soa_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            q8_soa_qkv_prep_decode_hip(w.proj_q8_soa,
+                                       xq_[0], seg_inputs ? xq_[1] : xq_[0], seg_inputs ? xq_[2] : xq_[0],
+                                       seg_inputs, ap, rows, fuse_qkv_prep, prep_scr_, stream_);
+        } else
+#endif
+        if (!full && !msgs) {
+            bk::native_q8_0_mmvq(w.proj, xq_[0], y_, E, kProj, rows, stream_);
+        } else {
+            // the three products in one launch, each row range with its own input (the same bits as three calls)
+            bk::Q80Segments sg;
+            sg.n = 3;
+            sg.row0[0] = 0, sg.row0[1] = kRowK, sg.row0[2] = kRowV;
+            sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
+            sg.x[0] = xq_[0], sg.x[1] = xq_[1], sg.x[2] = xq_[2];
+            sg.y[0] = y_, sg.y[1] = yk, sg.y[2] = yv;
+            bk::native_q8_0_mmvq_segments(w.proj, sg, E, rows, stream_);
+        }
+        // a window of up to kGuessRows rows: the experts guessed for this visit beside the visit before's router (each row's
+        // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
+        // run (it starts once the projections are done)
+        const int vi = (int) (&v - g_.visits.data());
+#if defined(BASALT_HIP)
+        const bool guess = false;
+#else
+        const bool guess = rows <= kGuessRows;
+        if (guess && vi > 0) {
+            const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            cudaEventRecord(pf_ev_, stream_);
+            cudaStreamWaitEvent(pf_st_, pf_ev_, 0);
+            cudaStreamWaitEvent(pf_st_, gs_ev_, 0);
+            expert_prefetch(gs_ids_ + (size_t) vi * kGuessExperts, kGuessExperts / rows * rows, w.blob_table, (uint64_t) Lx.down_off & ~(uint64_t) 15,
+                            pf_sink_, pf_st_);
+            pf_on_ = true;
+        }
+#endif
         // the attention, gated by its row's gate projection and rounded for the output projection
         AttnArgs aa;
         aa.q = q_;
@@ -962,9 +1105,34 @@ private:
         aa.scale = 1.0f / std::sqrt((float) kHeadDim);
         aa.gate = ap.yq + kOffGate;
         aa.gate_ld = ap.ldq;
-        aa.q8 = xo_;
-        attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, att_scr_, stream_);
+        aa.q8 = use_fp8_out ? nullptr : xo_;
+#if defined(BASALT_HIP)
+        const int64_t max_keys = c.ring ? std::min<int64_t>((int64_t) g_.window, full_keys) : full_keys;
+#else
+        const int64_t max_keys = c.ring ? (int64_t) g_.window : full_keys;
+#endif
+#if defined(BASALT_HIP)
+        if (fuse_qkv_prep) {
+            attention_decode(aa, rows, max_keys, att_scr_, use_fp8_out ? xo_f32_ : nullptr, stream_);
+        } else if (use_fp8_out) {
+            decode_prepare(ap, rows, stream_);
+            attention_decode(aa, rows, max_keys, att_scr_, xo_f32_, stream_);
+        } else {
+            attention_window(ap, aa, rows, max_keys, att_scr_, stream_);
+        }
+        if (use_fp8_out) {
+            Fp8OutDirectPush no_push;
+            fp8_out_decode_hip(w.out_fp8, w.out_fp8_scale, xo_f32_, o_, kOutRows, rows, no_push, stream_);
+        } else if (use_soa_out) {
+            Q8SoaOutDirectPush no_push;
+            q8_soa_out_decode_hip(w.out_q8_soa, xo_, o_, kOutRows, rows, no_push, stream_);
+        } else {
+            bk::native_q8_0_mmvq(w.out, xo_, o_, kOutRows, E, rows, stream_);
+        }
+#else
+        attention_window(ap, aa, rows, max_keys, att_scr_, stream_);
         bk::native_q8_0_mmvq(w.out, xo_, o_, kOutRows, E, rows, stream_);
+#endif
 #if !defined(BASALT_HIP)
         // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
         // before the experts runs (it starts once the output projection is done)
@@ -989,11 +1157,48 @@ private:
         pa.query = w.ffn_query;
         pa.norm = w.ffn_norm;
         pa.eps = g_.rms_eps;
-        pa.q8 = xq_[0];
+        pa.q8 = use_fp8_moe ? nullptr : xq_[0];
         float* nrm = guess ? nrm1_ + (size_t) vi * kGuessRows * E : nrm_;   // a visit's own rows: the next visit's guess reads them later
         pa.norm_out = nrm;
         if (msgs) pa.mix_out = mix_;
+#if defined(BASALT_HIP)
+        const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
+        const bool router_geom_ok = (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 &&
+                                     rows >= 1 && rows <= 8 && ex_done_ != nullptr);
+        const bool fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr);
+        const bool fuse_pa_router = opt_fuse_post_attn_router_ && router_geom_ok && (msgs == nullptr);
+        const bool fused_router = fuse_ctrl_router || fuse_pa_router;
+        RouterFuseArgs rf;
+        if (fused_router) {
+            rf.gate = w.router;
+            rf.bias = w.router_bias;
+            rf.k = g_.n_used;
+            rf.weight_scale = g_.expert_scale;
+            rf.blobs = btab;
+            rf.rank = -1;
+            rf.logits = rlog_;
+            rf.ids = ids_;
+            rf.rw = rw_;
+            rf.ptr = ex_ptr_;
+            rf.start = ex_start_;
+            rf.n_groups = ex_ng_;
+            rf.dst = ex_dst_;
+            rf.tok = ex_tok_;
+            rf.owner_mask = nullptr;
+            rf.done_cnt = ex_done_;
+            rf.tally = ex_tally_ + (size_t) l * g_.n_expert;
+            rf.rec_blobs = nullptr;
+            rf.rec_n = nullptr;
+            rf.bias_pct = 100;
+        }
+        if (fuse_pa_router) {
+            post_attn_router_hip(pa, rf, rows, stream_);
+        } else {
+            post_attn(pa, rows, stream_);
+        }
+#else
         post_attn(pa, rows, stream_);
+#endif
         if (msgs) {
             CtrlArgs ca;
             ca.dest[0] = mix_;
@@ -1001,11 +1206,17 @@ private:
             ca.down[0] = w.ctrl_down[3];
             ca.up[0] = w.ctrl_gf[3];
             ca.norm[0] = w.ffn_norm;
-            ca.q8[0] = xq_[0];
+            ca.q8[0] = use_fp8_moe ? nullptr : xq_[0];
             ca.norm_out = nrm;
             ca.scratch = ctrl_scr_;
             ca.rank = g_.gate_rank;
             ca.eps = g_.rms_eps;
+#if defined(BASALT_HIP)
+            if (fuse_ctrl_router) {
+                ca.router = rf;
+                ca.fuse_router = true;
+            }
+#endif
             controllers(ca, 1, rows, stream_);
         }
         // the experts
@@ -1028,9 +1239,6 @@ private:
             cudaEventRecord(gs_ev_, ra_st_);
             ra_on_ = true;
         }
-#else
-        bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
-#endif
         moe_plan(ids_, rows, g_.n_used, g_.n_expert, w.blob_table, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, stream_,
                  ex_tally_ + (size_t) l * g_.n_expert, rec_blobs_ + (size_t) vi * kAheadExperts, rec_n_ + vi);
         bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
@@ -1039,6 +1247,36 @@ private:
         const int pairs = rows * g_.n_used;
         bk::native_expert_grouped(L, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, std::min(pairs, g_.n_expert), pairs, xq_[0], ex_scr_,
                                   ex_rows_, stream_);
+#else
+        if (!fused_router) {
+            if (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= 8 && ex_done_) {
+                router_moe_plan_ep2_balanced(nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
+                                             g_.expert_scale, btab, /*rank=*/-1, rlog_, ids_, rw_, ex_ptr_, ex_start_,
+                                             ex_ng_, ex_dst_, ex_tok_, /*owner_mask=*/nullptr, ex_done_, stream_,
+                                             ex_tally_ + (size_t) l * g_.n_expert, nullptr, nullptr);
+            } else {
+                bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
+                moe_plan(ids_, rows, g_.n_used, g_.n_expert, btab, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_,
+                         stream_, ex_tally_ + (size_t) l * g_.n_expert, rec_blobs_ + (size_t) vi * kAheadExperts,
+                         rec_n_ + vi);
+            }
+        }
+        const int pairs = rows * g_.n_used;
+        const int grid_groups = std::min(pairs, g_.n_expert);
+        if (use_fp8_moe) {
+            fp8_moe_coda_decode_hip(ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, grid_groups, pairs,
+                                    nrm, ex_scr_, ex_rows_, g_.gate_softcap, g_.up_softcap, stream_);
+        } else if (w.nvfp4_soa_) {
+            nvfp4_soa_moe_decode_hip(ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, grid_groups, pairs,
+                                     xq_[0], ex_scr_, ex_rows_, g_.gate_softcap, g_.up_softcap, stream_);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gate_softcap = g_.gate_softcap;
+            L.up_softcap = g_.up_softcap;
+            bk::native_expert_grouped(L, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, grid_groups, pairs, xq_[0], ex_scr_,
+                                      ex_rows_, stream_);
+        }
+#endif
         MoeFinish mf;
         mf.rows = ex_rows_;
         mf.w = rw_;
@@ -1049,7 +1287,15 @@ private:
         mf.resid = resid_;
         mf.out = out;
         mf.tap = tap;
+#if defined(BASALT_HIP)
+        if (next_mn != nullptr && next_n_out >= 1 && next_n_out <= 3) {
+            moe_finish_mix_norm_hip(mf, *next_mn, next_n_out, rows, stream_);
+        } else {
+            moe_finish(mf, rows, stream_);
+        }
+#else
         moe_finish(mf, rows, stream_);
+#endif
     }
 
     float* buf(Buf b) const { return role_[(int) b]; }
@@ -1077,40 +1323,39 @@ private:
         }
         cudaMemcpyAsync(io_d_, io, (size_t) 2 * kMaxRows * 4, cudaMemcpyHostToDevice, stream_);
         cudaEventRecord(stage_ev_[slot], stream_);
-        float* x0 = buf(Buf::X0);
+        const bool embed_in_graph = (emb == nullptr);
         if (emb) {
-            cudaMemcpyAsync(x0, emb, RE * 4, cudaMemcpyHostToDevice, stream_);
-        } else {
-            bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, rows, E, emb_, stream_);
-            bk::rms_norm_rows(emb_, m_.embed_norm(), rows, E, g_.rms_eps, x0, stream_);
+            cudaMemcpyAsync(buf(Buf::X0), emb, RE * 4, cudaMemcpyHostToDevice, stream_);
         }
 #if defined(BASALT_HIP)
         if (tp2_) {
             cudaSetDevice(dev1_);
             cudaMemcpyAsync(peer_.io_d, io, (size_t) 2 * kMaxRows * 4, cudaMemcpyHostToDevice, peer_.stream);
             cudaEventRecord(peer_.stage_ev[slot], peer_.stream);
-            float* x1 = peer_.role[(int) Buf::X0];
             if (emb) {
-                cudaMemcpyAsync(x1, emb, RE * 4, cudaMemcpyHostToDevice, peer_.stream);
-            } else {
-                bk::iq_embed_rows(kTypeBF16, m_.embedding_peer(), (size_t) E * 2, peer_.tok_d, rows, E, peer_.emb, peer_.stream);
-                bk::rms_norm_rows(peer_.emb, m_.embed_norm_peer(), rows, E, g_.rms_eps, x1, peer_.stream);
+                cudaMemcpyAsync(peer_.role[(int) Buf::X0], emb, RE * 4, cudaMemcpyHostToDevice, peer_.stream);
             }
             cudaSetDevice(dev0_);
         }
 #endif
-        // the full-attention visits' launch bound: the window's keys rounded up to a power of two
+        // the full-attention visits' launch bound: the window's keys rounded up to a power of two, clamped to context
+#if defined(BASALT_HIP)
+        int64_t full_keys = 512;
+#else
         int64_t full_keys = 1024;
+#endif
         while (full_keys < pos0 + rows) full_keys <<= 1;
-        if (!layers(rows, head, full_keys, err) || !check(err)) return false;
+        full_keys = std::min<int64_t>(full_keys, m_.context());
+        if (!layers(rows, head, full_keys, embed_in_graph, err) || !check(err)) return false;
         dspark_.note(pos0, rows);   // DSPARK HOOK: the host's record of the rows the drafter took
         return true;
     }
 
     // The layers and the head of a window of `rows` rows: replayed from its shape's graph, captured on the shape's second
     // window (its first runs direct, outside a capture).
-    bool layers(int rows, int head, int64_t full_keys, std::string& err) {
-        const uint64_t key = ((uint64_t) full_keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    bool layers(int rows, int head, int64_t full_keys, bool embed_in_graph, std::string& err) {
+        const uint64_t key =
+            ((uint64_t) full_keys << 17) | ((uint64_t) (embed_in_graph ? 1 : 0) << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
 #if defined(BASALT_HIP)
         if (tp2_) {
             auto it = graphs_.find(key);
@@ -1122,20 +1367,20 @@ private:
                 return ok;
             }
             if (direct_.insert(key).second) {
-                visits_and_head_tp2_lockstep(rows, head, full_keys);
+                visits_and_head_tp2_lockstep(rows, head, full_keys, embed_in_graph);
                 return true;
             }
             core::CapturedGraph g0, g1;
             cudaSetDevice(dev0_);
             if (!g0.begin(stream_, err)) return false;
-            visits_and_head_tp2_rank(0, rows, head, full_keys);
+            visits_and_head_tp2_rank(0, rows, head, full_keys, embed_in_graph);
             if (!g0.end(stream_, err)) return false;
             cudaSetDevice(dev1_);
             if (!g1.begin(peer_.stream, err)) {
                 cudaSetDevice(dev0_);
                 return false;
             }
-            visits_and_head_tp2_rank(1, rows, head, full_keys);
+            visits_and_head_tp2_rank(1, rows, head, full_keys, embed_in_graph);
             if (!g1.end(peer_.stream, err)) {
                 cudaSetDevice(dev0_);
                 return false;
@@ -1155,12 +1400,12 @@ private:
         auto it = graphs_.find(key);
         if (it != graphs_.end()) return it->second.launch(stream_, err);
         if (direct_.insert(key).second) {
-            body(rows, head, full_keys);
+            body(rows, head, full_keys, embed_in_graph);
             return true;
         }
         core::CapturedGraph g;
         if (!g.begin(stream_, err)) return false;
-        body(rows, head, full_keys);
+        body(rows, head, full_keys, embed_in_graph);
         if (!g.end(stream_, err)) return false;
         return graphs_.emplace(key, std::move(g)).first->second.launch(stream_, err);
     }
@@ -1177,12 +1422,17 @@ private:
         void* att_scr = nullptr;
         void* const* xq = nullptr;
         void* xo = nullptr;
+        float* xo_f32 = nullptr;
+        float* const* nrm_qkv = nullptr;
+        void* prep_scr = nullptr;
         float *rlog = nullptr, *rw = nullptr;
         int32_t* ids = nullptr;
         unsigned long long* ex_ptr = nullptr;
         int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
         void* ex_scr = nullptr;
         float* ex_rows = nullptr;
+        uint32_t* ex_owner = nullptr;
+        int32_t* ex_done = nullptr;
         float* moe_part = nullptr;
         uint32_t* ex_tally = nullptr;
         unsigned long long* rec_blobs = nullptr;
@@ -1193,17 +1443,19 @@ private:
     RankCtx rank_ctx(int rank) {
         if (rank == 0) {
             return RankCtx{0, dev0_, stream_, &vc_, role_, mix_, msg_, ctrl_scr_, nrm_, y_, q_, r_, sink_, o_, resid_, fin_,
-                           att_scr_, xq_, xo_, rlog_, rw_, ids_, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, ex_scr_,
-                           ex_rows_, moe_part_, ex_tally_, rec_blobs_, rec_n_, pos_d_};
+                           att_scr_, xq_, xo_, xo_f32_, nrm_qkv_, prep_scr_, rlog_, rw_, ids_, ex_ptr_, ex_start_, ex_ng_,
+                           ex_dst_, ex_tok_, ex_scr_, ex_rows_, ex_owner_, ex_done_, moe_part_, ex_tally_, rec_blobs_,
+                           rec_n_, pos_d_};
         }
         return RankCtx{1, dev1_, peer_.stream, &peer_.vc, peer_.role, peer_.mix, peer_.msg, peer_.ctrl_scr, peer_.nrm, peer_.y,
                        peer_.q, peer_.r, peer_.sink, peer_.o, peer_.resid, peer_.fin, peer_.att_scr, peer_.xq, peer_.xo,
-                       peer_.rlog, peer_.rw, peer_.ids, peer_.ex_ptr, peer_.ex_start, peer_.ex_ng, peer_.ex_dst, peer_.ex_tok,
-                       peer_.ex_scr, peer_.ex_rows, peer_.moe_part, peer_.ex_tally, peer_.rec_blobs, peer_.rec_n, peer_.pos_d};
+                       peer_.xo_f32, peer_.nrm_qkv, peer_.prep_scr, peer_.rlog, peer_.rw, peer_.ids, peer_.ex_ptr,
+                       peer_.ex_start, peer_.ex_ng, peer_.ex_dst, peer_.ex_tok, peer_.ex_scr, peer_.ex_rows, peer_.ex_owner,
+                       peer_.ex_done, peer_.moe_part, peer_.ex_tally, peer_.rec_blobs, peer_.rec_n, peer_.pos_d};
     }
 
-    void tp2_phase_a(const RankCtx& rc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
-                     const float* msgs, int rows, int64_t full_keys) {
+    bool tp2_phase_a(const RankCtx& rc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
+                     const float* msgs, int rows, int64_t full_keys, bool skip_in_mix = false) {
         const int l = v.layer;
         const LayerWeights& w = rc.rank ? m_.peer_layer(l) : m_.layer(l);
         const bool full = !g_.swa[(size_t) l];
@@ -1215,6 +1467,15 @@ private:
         constexpr int kOffGate_h = kNH * (kHeadDim + kRel);
         const float* norms[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
         const int n_in = full ? 3 : 1;
+        const bool can_fp8_geom = (E == kWidth && rows >= 1 && rows <= kDecodeRows);
+        const bool can_soa_geom = can_fp8_geom && rows <= opt_soa_dense_max_t_;
+        const bool use_fp8_qkv = can_fp8_geom && opt_fp8_qkv() && w.proj_fp8 && w.proj_fp8_scale;
+        const bool use_soa_qkv = can_soa_geom && !use_fp8_qkv && opt_soa_dense_ && w.proj_q8_soa != nullptr;
+        const bool use_fp8_out = can_fp8_geom && opt_fp8_out() && w.out_fp8 && w.out_fp8_scale;
+        const bool use_soa_out = can_soa_geom && !use_fp8_out && opt_soa_dense_ && w.out_q8_soa != nullptr;
+        const bool fuse_qkv_prep = (use_fp8_qkv && opt_fp8_qkv_prep_ && rc.prep_scr != nullptr) ||
+                                   (use_soa_qkv && opt_soa_qkv_prep_ && rc.prep_scr != nullptr);
+        const bool use_direct_push = (use_fp8_out || use_soa_out) && opt_out_direct_push_;
 
         MixNorm mn;
         for (int i = 0; i < n_blocks; ++i) mn.st.s[mn.st.n++] = blocks[i];
@@ -1222,15 +1483,20 @@ private:
         mn.queries = w.attn_query;
         mn.eps = g_.rms_eps;
         if (!msgs) {
-            for (int j = 0; j < n_in; ++j) {
-                mn.norm[j] = norms[j];
-                mn.q8[j] = rc.xq[j];
+            if (!skip_in_mix) {
+                for (int j = 0; j < n_in; ++j) {
+                    mn.norm[j] = norms[j];
+                    mn.q8[j] = use_fp8_qkv ? nullptr : rc.xq[j];
+                    if (use_fp8_qkv) mn.norm_out_arr[j] = rc.nrm_qkv[j];
+                }
+                mix_norm(mn, n_in, rows, rc.stream);
             }
-            mix_norm(mn, n_in, rows, rc.stream);
         } else {
-            mn.mix_out = rc.mix;
-            mn.out_stride = (int64_t) RE;
-            mix_norm(mn, n_in, rows, rc.stream);
+            if (!skip_in_mix) {
+                mn.mix_out = rc.mix;
+                mn.out_stride = (int64_t) RE;
+                mix_norm(mn, n_in, rows, rc.stream);
+            }
             CtrlArgs ca;
             for (int s = 0; s < 3; ++s) {
                 ca.dest[s] = rc.mix + (full ? s : 0) * RE;
@@ -1238,37 +1504,24 @@ private:
                 ca.down[s] = w.ctrl_down[s];
                 ca.up[s] = w.ctrl_gf[s];
                 ca.norm[s] = norms[s];
-                ca.q8[s] = rc.xq[s];
+                ca.q8[s] = use_fp8_qkv ? nullptr : rc.xq[s];
+                if (use_fp8_qkv) ca.norm_out_arr[s] = rc.nrm_qkv[s];
             }
             ca.scratch = rc.ctrl_scr;
             ca.rank = g_.gate_rank;
             ca.eps = g_.rms_eps;
+            ca.fuse_mix = false;
             controllers(ca, 3, rows, rc.stream);
         }
 
         AttnPrep ap;
-        if (!full && !msgs) {
-            bk::native_q8_0_mmvq(w.proj, rc.xq[0], rc.y, E, kProj_h, rows, rc.stream);
-            ap.yq = rc.y;
-            ap.yk = rc.y + kProjQ_h;
-            ap.yv = rc.y + kProjQ_h + kProjKV_h;
-            ap.ldq = ap.ldk = ap.ldv = kProj_h;
-        } else {
-            float* yk = rc.y + (size_t) rows * kProjQ_h;
-            float* yv = yk + (size_t) rows * kProjKV_h;
-            bk::Q80Segments sg;
-            sg.n = 3;
-            sg.row0[0] = 0, sg.row0[1] = kRowK_h, sg.row0[2] = kRowV_h;
-            sg.n_out[0] = kProjQ_h, sg.n_out[1] = sg.n_out[2] = kProjKV_h;
-            sg.x[0] = rc.xq[0], sg.x[1] = rc.xq[1], sg.x[2] = rc.xq[2];
-            sg.y[0] = rc.y, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_0_mmvq_segments(w.proj, sg, E, rows, rc.stream);
-            ap.yq = rc.y;
-            ap.yk = yk;
-            ap.yv = yv;
-            ap.ldq = kProjQ_h;
-            ap.ldk = ap.ldv = kProjKV_h;
-        }
+        float* yk = (!full && !msgs) ? (rc.y + kProjQ_h) : (rc.y + (size_t) rows * kProjQ_h);
+        float* yv = (!full && !msgs) ? (rc.y + kProjQ_h + kProjKV_h) : (yk + (size_t) rows * kProjKV_h);
+        ap.yq = rc.y;
+        ap.yk = yk;
+        ap.yv = yv;
+        ap.ldq = (!full && !msgs) ? kProj_h : kProjQ_h;
+        ap.ldk = ap.ldv = (!full && !msgs) ? kProj_h : kProjKV_h;
         ap.pos = rc.pos_d;
         ap.full = full;
         ap.k_conv = w.k_conv;
@@ -1291,6 +1544,29 @@ private:
         ap.sink = rc.sink;
         ap.kv_heads = kKvH;
 
+        if (use_fp8_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            fp8_qkv_prep_decode_hip(w.proj_fp8, w.proj_fp8_scale,
+                                    rc.nrm_qkv[0], seg_inputs ? rc.nrm_qkv[1] : rc.nrm_qkv[0],
+                                    seg_inputs ? rc.nrm_qkv[2] : rc.nrm_qkv[0],
+                                    seg_inputs, ap, rows, fuse_qkv_prep, rc.prep_scr, rc.stream);
+        } else if (use_soa_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            q8_soa_qkv_prep_decode_hip(w.proj_q8_soa,
+                                       rc.xq[0], seg_inputs ? rc.xq[1] : rc.xq[0], seg_inputs ? rc.xq[2] : rc.xq[0],
+                                       seg_inputs, ap, rows, fuse_qkv_prep, rc.prep_scr, rc.stream);
+        } else if (!full && !msgs) {
+            bk::native_q8_0_mmvq(w.proj, rc.xq[0], rc.y, E, kProj_h, rows, rc.stream);
+        } else {
+            bk::Q80Segments sg;
+            sg.n = 3;
+            sg.row0[0] = 0, sg.row0[1] = kRowK_h, sg.row0[2] = kRowV_h;
+            sg.n_out[0] = kProjQ_h, sg.n_out[1] = sg.n_out[2] = kProjKV_h;
+            sg.x[0] = rc.xq[0], sg.x[1] = rc.xq[1], sg.x[2] = rc.xq[2];
+            sg.y[0] = rc.y, sg.y[1] = yk, sg.y[2] = yv;
+            bk::native_q8_0_mmvq_segments(w.proj, sg, E, rows, rc.stream);
+        }
+
         AttnArgs aa;
         aa.q = rc.q;
         aa.r = rc.r;
@@ -1305,21 +1581,96 @@ private:
         aa.scale = 1.0f / std::sqrt((float) kHeadDim);
         aa.gate = ap.yq + kOffGate_h;
         aa.gate_ld = ap.ldq;
-        aa.q8 = rc.xo;
+        aa.q8 = use_fp8_out ? nullptr : rc.xo;
         aa.kv_heads = kKvH;
-        attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, rc.att_scr, rc.stream);
-        bk::native_q8_0_mmvq(w.out, rc.xo, rc.o, kOutH, E, rows, rc.stream);
-        comm_.allreduce_decode(rc.rank, rc.o, rc.o, rows * E, rc.stream);
+#if defined(BASALT_HIP)
+        const int64_t max_keys = c.ring ? std::min<int64_t>((int64_t) g_.window, full_keys) : full_keys;
+#else
+        const int64_t max_keys = c.ring ? (int64_t) g_.window : full_keys;
+#endif
+        if (fuse_qkv_prep) {
+            attention_decode(aa, rows, max_keys, rc.att_scr, use_fp8_out ? rc.xo_f32 : nullptr, rc.stream);
+        } else if (use_fp8_out) {
+            decode_prepare(ap, rows, rc.stream);
+            attention_decode(aa, rows, max_keys, rc.att_scr, rc.xo_f32, rc.stream);
+        } else {
+            attention_window(ap, aa, rows, max_keys, rc.att_scr, rc.stream);
+        }
+        if (use_fp8_out) {
+            Fp8OutDirectPush push;
+            if (use_direct_push) {
+                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(rc.rank, rows);
+                push.enabled = true;
+                for (int s = 0; s < 4; ++s) push.peer_slots[s] = dt.peer_pa1_in[s];
+                push.seq_d = dt.pa1_seq_d;
+                push.done_d = dt.pa1_done_d;
+                push.peer_flag = dt.peer_pa1_flag;
+                push.use_fp16 = dt.decode_fp16;
+            }
+            fp8_out_decode_hip(w.out_fp8, w.out_fp8_scale, rc.xo_f32, rc.o, kOutH, rows, push, rc.stream);
+        } else if (use_soa_out) {
+            Q8SoaOutDirectPush push;
+            if (use_direct_push) {
+                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(rc.rank, rows);
+                push.enabled = true;
+                for (int s = 0; s < 4; ++s) {
+                    push.peer_pa1_in[s] = dt.peer_pa1_in[s];
+                    push.peer_tail[s] = dt.peer_tail[s];
+                }
+                push.pa1_seq_d = dt.pa1_seq_d;
+                push.pa1_done_d = dt.pa1_done_d;
+                push.peer_pa1_flag = dt.peer_pa1_flag;
+                push.decode_fp16 = dt.decode_fp16;
+            }
+            q8_soa_out_decode_hip(w.out_q8_soa, rc.xo, rc.o, kOutH, rows, push, rc.stream);
+        } else {
+            bk::native_q8_0_mmvq(w.out, rc.xo, rc.o, kOutH, E, rows, rc.stream);
+        }
+        if (rows > kDecodeRows) comm_.allreduce_decode(rc.rank, rc.o, rc.o, rows * E, rc.stream);
+        return use_direct_push;
     }
 
     void tp2_phase_b(const RankCtx& rc, const Visit& v, const float* hid, const float* const* blocks, int n_blocks,
-                     const float* msgs, int rows) {
+                     const float* msgs, int rows, bool out_already_pushed) {
         const int l = v.layer;
         const LayerWeights& w = rc.rank ? m_.peer_layer(l) : m_.layer(l);
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
         const VisitCache& c = (*rc.vc)[(size_t) v.slot];
-        const int vi = (int) (&v - g_.visits.data());
+        const bool use_fp8_moe = (E == kWidth && g_.n_ff_exp == 1152 && rows >= 1 && rows <= kDecodeRows) &&
+                                 opt_fp8_moe_ && w.experts_fp8 && w.blob_table_fp8;
+
+        const bool rep_ep2 = m_.tp2_replicated_experts();
+        const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
+        uint32_t* tally_ptr = m_.spill().any() ? (rc.ex_tally + (size_t) l * g_.n_expert) : nullptr;
+        const bool router_geom_ok = rep_ep2 && E == 2304 && g_.n_expert == 128 &&
+                                    g_.n_used <= 16 && rows >= 1 && rows <= 8 && rc.ex_done != nullptr;
+        const bool fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr);
+        const bool fuse_pa_router = opt_fuse_post_attn_router_ && router_geom_ok && (msgs == nullptr);
+        const bool fused_router = fuse_ctrl_router || fuse_pa_router;
+        RouterFuseArgs rf;
+        if (fused_router) {
+            rf.gate = w.router;
+            rf.bias = w.router_bias;
+            rf.k = g_.n_used;
+            rf.weight_scale = g_.expert_scale;
+            rf.blobs = btab;
+            rf.rank = rc.rank;
+            rf.logits = rc.rlog;
+            rf.ids = rc.ids;
+            rf.rw = rc.rw;
+            rf.ptr = rc.ex_ptr;
+            rf.start = rc.ex_start;
+            rf.n_groups = rc.ex_ng;
+            rf.dst = rc.ex_dst;
+            rf.tok = rc.ex_tok;
+            rf.owner_mask = rc.ex_owner;
+            rf.done_cnt = rc.ex_done;
+            rf.tally = tally_ptr;
+            rf.rec_blobs = nullptr;
+            rf.rec_n = nullptr;
+            rf.bias_pct = 0;
+        }
 
         PostAttn pa;
         pa.o = rc.o;
@@ -1333,10 +1684,13 @@ private:
         pa.query = w.ffn_query;
         pa.norm = w.ffn_norm;
         pa.eps = g_.rms_eps;
-        pa.q8 = rc.xq[0];
+        pa.q8 = use_fp8_moe ? nullptr : rc.xq[0];
         pa.norm_out = rc.nrm;
         if (msgs) pa.mix_out = rc.mix;
-        post_attn(pa, rows, rc.stream);
+        const RouterFuseArgs* pa_rf = fuse_pa_router ? &rf : nullptr;
+        if (rows == 1) comm_.allreduce_post_attn_1row(rc.rank, pa, rc.stream, out_already_pushed, pa_rf);
+        else if (rows <= kDecodeRows) comm_.allreduce_post_attn_mrow(rc.rank, pa, rows, rc.stream, out_already_pushed, pa_rf);
+        else post_attn(pa, rows, rc.stream);
         if (msgs) {
             CtrlArgs ca;
             ca.dest[0] = rc.mix;
@@ -1344,76 +1698,196 @@ private:
             ca.down[0] = w.ctrl_down[3];
             ca.up[0] = w.ctrl_gf[3];
             ca.norm[0] = w.ffn_norm;
-            ca.q8[0] = rc.xq[0];
+            ca.q8[0] = use_fp8_moe ? nullptr : rc.xq[0];
             ca.norm_out = rc.nrm;
             ca.scratch = rc.ctrl_scr;
             ca.rank = g_.gate_rank;
             ca.eps = g_.rms_eps;
+            if (fuse_ctrl_router) {
+                ca.router = rf;
+                ca.fuse_router = true;
+            }
             controllers(ca, 1, rows, rc.stream);
         }
 
-        bk::RouterArgs ra;
-        ra.n_expert = g_.n_expert;
-        ra.n_embd = E;
-        ra.k = g_.n_used;
-        ra.weight_scale = g_.expert_scale;
-        ra.gate = bk::RouterGate::Sigmoid;
-        bk::router(rc.nrm, w.router, w.router_bias, rows, ra, rc.rlog, rc.ids, rc.rw, rc.stream);
-        moe_plan(rc.ids, rows, g_.n_used, g_.n_expert, w.blob_table, rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok,
-                 rc.stream, rc.ex_tally + (size_t) l * g_.n_expert, rc.rec_blobs + (size_t) vi * kAheadExperts, rc.rec_n + vi);
-        bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-        L.gate_softcap = g_.gate_softcap;
-        L.up_softcap = g_.up_softcap;
+        if (!fused_router) {
+            if (rep_ep2 && E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= 8) {
+                router_moe_plan_ep2_balanced(rc.nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
+                                             g_.expert_scale, btab, rc.rank, rc.rlog, rc.ids, rc.rw, rc.ex_ptr,
+                                             rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok, rc.ex_owner, rc.ex_done,
+                                             rc.stream, tally_ptr, nullptr, nullptr);
+            } else {
+                bk::RouterArgs ra;
+                ra.n_expert = g_.n_expert;
+                ra.n_embd = E;
+                ra.k = g_.n_used;
+                ra.weight_scale = g_.expert_scale;
+                ra.gate = bk::RouterGate::Sigmoid;
+                bk::router(rc.nrm, w.router, w.router_bias, rows, ra, rc.rlog, rc.ids, rc.rw, rc.stream);
+                if (rep_ep2) {
+                    moe_plan_ep2_balanced(rc.ids, rows, g_.n_used, g_.n_expert, btab, rc.rank, rc.ex_ptr, rc.ex_start,
+                                          rc.ex_ng, rc.ex_dst, rc.ex_tok, rc.ex_owner, rc.stream, tally_ptr, nullptr,
+                                          nullptr);
+                } else {
+                    moe_plan(rc.ids, rows, g_.n_used, g_.n_expert, btab, rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst,
+                             rc.ex_tok, rc.stream, tally_ptr, nullptr, nullptr);
+                }
+            }
+        }
         const int pairs = rows * g_.n_used;
-        bk::native_expert_grouped(L, rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok, std::min(pairs, g_.n_expert / 2), pairs,
-                                  rc.xq[0], rc.ex_scr, rc.ex_rows, rc.stream);
-        moe_combine_ep2(rc.ex_rows, rc.rw, rc.ids, rows, g_.n_used, rc.rank, rc.moe_part, rc.stream);
-        comm_.allreduce_decode(rc.rank, rc.moe_part, rc.moe_part, rows * E, rc.stream);
+        const int n_local_ex = rep_ep2 ? (g_.n_expert / 2) : (rc.rank ? m_.tp2_n1_experts() : m_.tp2_n0_experts());
+        const int grid_groups = rep_ep2 ? std::min(std::max(1, (pairs + 1) / 2), n_local_ex)
+                                        : std::min(pairs, n_local_ex);
+        if (use_fp8_moe) {
+            fp8_moe_coda_decode_hip(rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok,
+                                    grid_groups, pairs, rc.nrm, rc.ex_scr, rc.ex_rows,
+                                    g_.gate_softcap, g_.up_softcap, rc.stream);
+        } else if (w.nvfp4_soa_) {
+            nvfp4_soa_moe_decode_hip(rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok,
+                                     grid_groups, pairs, rc.xq[0], rc.ex_scr, rc.ex_rows,
+                                     g_.gate_softcap, g_.up_softcap, rc.stream);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gate_softcap = g_.gate_softcap;
+            L.up_softcap = g_.up_softcap;
+            bk::native_expert_grouped(L, rc.ex_ptr, rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok,
+                                      grid_groups, pairs, rc.xq[0], rc.ex_scr, rc.ex_rows, rc.stream);
+        }
     }
 
-    void tp2_phase_c(const RankCtx& rc, const Visit& v, float* out, float* tap, int rows) {
+    bool prepare_tp2_next_mn(const RankCtx& rc, size_t si, int rows, int head, bool tapped_rank,
+                             MixNorm& next_mn, int& next_n_out, bool& fused_final_head) const {
+        next_mn = MixNorm{};
+        next_n_out = 0;
+        if (!opt_tp2_fuse_moe_mix_ || g_.n_embd != kWidth || rows < 1 || rows > kDecodeRows) return false;
+        const size_t RE = (size_t) rows * (size_t) g_.n_embd;
+        if (si + 1 < walk_.steps.size()) {
+            const Step& nx = walk_.steps[si + 1];
+            const Visit& nv = g_.visits[(size_t) nx.visit];
+            const int nl = nv.layer;
+            const LayerWeights& nw = rc.rank ? m_.peer_layer(nl) : m_.layer(nl);
+            const bool n_full = !g_.swa[(size_t) nl];
+            const int n_out = n_full ? 3 : 1;
+            const float* n_norms[3] = {n_full ? nw.q_norm : nw.attn_norm,
+                                       n_full ? nw.k_norm : nw.attn_norm,
+                                       n_full ? nw.v_norm : nw.attn_norm};
+            for (int i = 0; i < nx.n_blocks; ++i) next_mn.st.s[next_mn.st.n++] = rc.role[(int) nx.blocks[i]];
+            next_mn.st.s[next_mn.st.n++] = rc.role[(int) nx.hid];
+            next_mn.queries = nw.attn_query;
+            next_mn.eps = g_.rms_eps;
+            if (!nx.msgs) {
+                const bool n_fp8_qkv = opt_fp8_qkv() && nw.proj_fp8 && nw.proj_fp8_scale;
+                for (int j = 0; j < n_out; ++j) {
+                    next_mn.norm[j] = n_norms[j];
+                    next_mn.q8[j] = n_fp8_qkv ? nullptr : rc.xq[j];
+                    if (n_fp8_qkv) next_mn.norm_out_arr[j] = rc.nrm_qkv[j];
+                }
+            } else {
+                next_mn.mix_out = rc.mix;
+                next_mn.out_stride = (int64_t) RE;
+            }
+            next_n_out = n_out;
+            return true;
+        }
+        if (tp2_should_fuse_final_head(head)) {
+            for (int i = 0; i < walk_.n_blocks; ++i) next_mn.st.s[next_mn.st.n++] = rc.role[(int) walk_.blocks[i]];
+            next_mn.st.s[next_mn.st.n++] = rc.role[(int) walk_.final_hid];
+            next_mn.queries = rc.rank ? m_.output_query_peer() : m_.output_query();
+            next_mn.norm[0] = rc.rank ? m_.output_norm_peer() : m_.output_norm();
+            next_mn.q8[0] = rc.xq[0];
+            next_mn.norm_out = tapped_rank ? dspark_.tap(kDsTargets - 1) : rc.fin;
+            next_mn.eps = g_.rms_eps;
+            next_n_out = 1;
+            fused_final_head = true;
+        }
+        return false;
+    }
+
+    void tp2_phase_c(const RankCtx& rc, const Visit& v, float* out, float* tap, int rows,
+                     const MixNorm* next_mn = nullptr, int next_n_out = 0) {
         const LayerWeights& w = rc.rank ? m_.peer_layer(v.layer) : m_.layer(v.layer);
         const VisitCache& c = (*rc.vc)[(size_t) v.slot];
-        moe_post_conv_decode(rc.moe_part, rc.pos_d, w.ffn_post_conv, c.m_ring, rc.resid, rows, out, tap, rc.stream);
+        const uint32_t* owner_mask = (m_.tp2_replicated_experts() || m_.tp2_asym_experts()) ? rc.ex_owner : nullptr;
+        if (next_mn != nullptr && next_n_out >= 1 && next_n_out <= 3) {
+            comm_.allreduce_moe_postconv_mix_norm_decode(
+                rc.rank, rc.ex_rows, rc.rw, rc.ids, rows, g_.n_used, rc.pos_d, w.ffn_post_conv, c.m_ring, rc.resid,
+                out, tap, *next_mn, next_n_out, rc.stream, owner_mask);
+        } else {
+            comm_.allreduce_moe_postconv_decode(rc.rank, rc.ex_rows, rc.rw, rc.ids, rows, g_.n_used, rc.pos_d,
+                                                w.ffn_post_conv, c.m_ring, rc.resid, out, tap, rc.stream,
+                                                owner_mask);
+        }
     }
 
-    void tp2_final_head_rank0_pre(int rows, int head, bool tapped) {
+    void tp2_final_head_rank0_pre(int rows, int head, bool tapped, bool skip_head_mix = false) {
         const int E = g_.n_embd;
-        const int first = tapped ? 0 : rows - head, n_fin = rows - first;
-        MixNorm hn;
-        for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = buf(walk_.blocks[i]) + (size_t) first * E;
-        hn.st.s[hn.st.n++] = buf(walk_.final_hid) + (size_t) first * E;
-        hn.queries = m_.output_query();
-        hn.norm[0] = m_.output_norm();
-        hn.q8[0] = xq_[0];
-        hn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
-        hn.eps = g_.rms_eps;
-        mix_norm(hn, 1, n_fin, stream_);
+        const int first = (tapped || skip_head_mix) ? 0 : rows - head, n_fin = rows - first;
+        if (!skip_head_mix) {
+            MixNorm hn;
+            for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = buf(walk_.blocks[i]) + (size_t) first * E;
+            hn.st.s[hn.st.n++] = buf(walk_.final_hid) + (size_t) first * E;
+            hn.queries = m_.output_query();
+            hn.norm[0] = m_.output_norm();
+            hn.q8[0] = xq_[0];
+            hn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
+            hn.eps = g_.rms_eps;
+            mix_norm(hn, 1, n_fin, stream_);
+        }
         if (head > 0) {
             const size_t q8_row = (size_t) E / 32 * 36;
-            bk::native_q8_0_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_p0_, E,
-                                 (int) m_.head_v0(), head, stream_);
-            comm_.head_store_rank0(logits_p0_, logits_, head, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap, stream_);
+            const uint8_t* x_head = (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row;
+            if (opt_tp2_head_fuse_scatter_) {
+                if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_q8_soa() != nullptr) {
+                    q8_soa_head_scatter_decode_hip(
+                        m_.head_q8_soa(), x_head, logits_, E, (int) m_.head_v0(), head, g_.logit_softcap, g_.n_vocab,
+                        0, stream_);
+                } else {
+                    bk::native_q8_0_mmvq_softcap_scatter(
+                        m_.head(), x_head, logits_, E, (int) m_.head_v0(), head, g_.logit_softcap, g_.n_vocab, 0,
+                        stream_);
+                }
+            } else {
+                bk::native_q8_0_mmvq(m_.head(), x_head, logits_p0_, E, (int) m_.head_v0(), head, stream_);
+                comm_.head_store_rank0(logits_p0_, logits_, head, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
+                                       stream_);
+            }
         }
         if (tapped) dspark_.commit(pos_d_, rows, stream_);
     }
 
-    void tp2_final_head_rank1(int rows, int head) {
+    void tp2_final_head_rank1(int rows, int head, bool skip_head_mix = false) {
         if (head <= 0) return;
         const int E = g_.n_embd;
         const int first = rows - head;
-        MixNorm hn;
-        for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = peer_.role[(int) walk_.blocks[i]] + (size_t) first * E;
-        hn.st.s[hn.st.n++] = peer_.role[(int) walk_.final_hid] + (size_t) first * E;
-        hn.queries = m_.output_query_peer();
-        hn.norm[0] = m_.output_norm_peer();
-        hn.q8[0] = peer_.xq[0];
-        hn.norm_out = peer_.fin;
-        hn.eps = g_.rms_eps;
-        mix_norm(hn, 1, head, peer_.stream);
-        bk::native_q8_0_mmvq(m_.head_peer(), peer_.xq[0], peer_.logits_p1, E, (int) m_.head_v1(), head, peer_.stream);
-        comm_.head_push_rank1(peer_.logits_p1, logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, g_.logit_softcap,
-                              peer_.stream);
+        if (!skip_head_mix) {
+            MixNorm hn;
+            for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = peer_.role[(int) walk_.blocks[i]] + (size_t) first * E;
+            hn.st.s[hn.st.n++] = peer_.role[(int) walk_.final_hid] + (size_t) first * E;
+            hn.queries = m_.output_query_peer();
+            hn.norm[0] = m_.output_norm_peer();
+            hn.q8[0] = peer_.xq[0];
+            hn.norm_out = peer_.fin;
+            hn.eps = g_.rms_eps;
+            mix_norm(hn, 1, head, peer_.stream);
+        }
+        const size_t q8_row = (size_t) E / 32 * 36;
+        const uint8_t* x_head = (const uint8_t*) peer_.xq[0] + (size_t) (skip_head_mix ? first : 0) * q8_row;
+        if (opt_tp2_head_fuse_scatter_) {
+            if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_peer_q8_soa() != nullptr) {
+                q8_soa_head_scatter_decode_hip(
+                    m_.head_peer_q8_soa(), x_head, logits_, E, (int) m_.head_v1(), head, g_.logit_softcap, g_.n_vocab,
+                    (int) m_.head_v0(), peer_.stream);
+            } else {
+                bk::native_q8_0_mmvq_softcap_scatter(
+                    m_.head_peer(), x_head, logits_, E, (int) m_.head_v1(), head, g_.logit_softcap, g_.n_vocab,
+                    (int) m_.head_v0(), peer_.stream);
+            }
+            comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
+        } else {
+            bk::native_q8_0_mmvq(m_.head_peer(), x_head, peer_.logits_p1, E, (int) m_.head_v1(), head, peer_.stream);
+            comm_.head_push_rank1(peer_.logits_p1, logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
+                                  g_.logit_softcap, peer_.stream);
+        }
     }
 
     void tp2_step_msgs(const RankCtx& rc, const Step& s, int rows) {
@@ -1428,13 +1902,25 @@ private:
         mix_norm(mm, core * kStreams, rows, rc.stream);
     }
 
-    void visits_and_head_tp2_lockstep(int rows, int head, int64_t full_keys) {
+    void visits_and_head_tp2_lockstep(int rows, int head, int64_t full_keys, bool embed_in_graph) {
         bk::PdlScope pdl(true);
         const RankCtx r0 = rank_ctx(0), r1 = rank_ctx(1);
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
+        if (embed_in_graph) {
+            cudaSetDevice(dev0_);
+            bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, rows, E, emb_, stream_);
+            bk::rms_norm_rows(emb_, m_.embed_norm(), rows, E, g_.rms_eps, buf(Buf::X0), stream_);
+            cudaSetDevice(dev1_);
+            bk::iq_embed_rows(kTypeBF16, m_.embedding_peer(), (size_t) E * 2, peer_.tok_d, rows, E, peer_.emb, peer_.stream);
+            bk::rms_norm_rows(peer_.emb, m_.embed_norm_peer(), rows, E, g_.rms_eps, peer_.role[(int) Buf::X0], peer_.stream);
+            cudaSetDevice(dev0_);
+        }
         const float *blocks0[kMaxMix], *blocks1[kMaxMix];
         bool tapped_in = false;
+        const bool tapped = dspark_.on();
+        bool skip_in_mix0 = false, skip_in_mix1 = false;
+        bool fused_final_head0 = false, fused_final_head1 = false;
         for (size_t si = 0; si < walk_.steps.size(); ++si) {
             const Step& s = walk_.steps[si];
             const Visit& v = g_.visits[(size_t) s.visit];
@@ -1464,43 +1950,66 @@ private:
             }
             tapped_in = tap != nullptr;
 
-            tp2_phase_a(r0, v, r0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, rows, full_keys);
+            MixNorm next_mn0, next_mn1;
+            int next_n_out0 = 0, next_n_out1 = 0;
+            const bool skip_next0 =
+                prepare_tp2_next_mn(r0, si, rows, head, tapped, next_mn0, next_n_out0, fused_final_head0);
+            const bool skip_next1 =
+                prepare_tp2_next_mn(r1, si, rows, head, false, next_mn1, next_n_out1, fused_final_head1);
+
+            const bool pushed0 =
+                tp2_phase_a(r0, v, r0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, rows, full_keys, skip_in_mix0);
             cudaSetDevice(dev1_);
-            tp2_phase_a(r1, v, r1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, rows, full_keys);
+            const bool pushed1 =
+                tp2_phase_a(r1, v, r1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, rows, full_keys, skip_in_mix1);
 
             cudaSetDevice(dev0_);
-            tp2_phase_b(r0, v, r0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, rows);
+            tp2_phase_b(r0, v, r0.role[(int) s.hid], blocks0, s.n_blocks, msgs0, rows, pushed0);
             cudaSetDevice(dev1_);
-            tp2_phase_b(r1, v, r1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, rows);
+            tp2_phase_b(r1, v, r1.role[(int) s.hid], blocks1, s.n_blocks, msgs1, rows, pushed1);
 
             cudaSetDevice(dev0_);
-            tp2_phase_c(r0, v, r0.role[(int) s.out], tap, rows);
+            tp2_phase_c(r0, v, r0.role[(int) s.out], tap, rows, next_n_out0 ? &next_mn0 : nullptr, next_n_out0);
             cudaSetDevice(dev1_);
-            tp2_phase_c(r1, v, r1.role[(int) s.out], nullptr, rows);
+            tp2_phase_c(r1, v, r1.role[(int) s.out], nullptr, rows, next_n_out1 ? &next_mn1 : nullptr, next_n_out1);
+
+            skip_in_mix0 = skip_next0;
+            skip_in_mix1 = skip_next1;
         }
-        const bool tapped = dspark_.on();
         if (head <= 0 && !tapped) {
             cudaSetDevice(dev0_);
             return;
         }
         cudaSetDevice(dev0_);
-        tp2_final_head_rank0_pre(rows, head, tapped);
+        tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head0);
         if (head > 0) {
             cudaSetDevice(dev1_);
-            tp2_final_head_rank1(rows, head);
+            tp2_final_head_rank1(rows, head, fused_final_head1);
             cudaSetDevice(dev0_);
             comm_.head_wait_rank0(stream_);
         }
         cudaSetDevice(dev0_);
     }
 
-    void visits_and_head_tp2_rank(int rank, int rows, int head, int64_t full_keys) {
+    void visits_and_head_tp2_rank(int rank, int rows, int head, int64_t full_keys, bool embed_in_graph) {
         bk::PdlScope pdl(true);
         const RankCtx rc = rank_ctx(rank);
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
+        if (embed_in_graph) {
+            if (rank == 0) {
+                bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, rows, E, emb_, stream_);
+                bk::rms_norm_rows(emb_, m_.embed_norm(), rows, E, g_.rms_eps, buf(Buf::X0), stream_);
+            } else {
+                bk::iq_embed_rows(kTypeBF16, m_.embedding_peer(), (size_t) E * 2, peer_.tok_d, rows, E, peer_.emb, peer_.stream);
+                bk::rms_norm_rows(peer_.emb, m_.embed_norm_peer(), rows, E, g_.rms_eps, peer_.role[(int) Buf::X0], peer_.stream);
+            }
+        }
         const float* blocks[kMaxMix];
         bool tapped_in = false;
+        const bool tapped = (rank == 0) && dspark_.on();
+        bool skip_in_mix = false;
+        bool fused_final_head = false;
         for (size_t si = 0; si < walk_.steps.size(); ++si) {
             const Step& s = walk_.steps[si];
             const Visit& v = g_.visits[(size_t) s.visit];
@@ -1520,26 +2029,29 @@ private:
                 }
                 tapped_in = tap != nullptr;
             }
-            tp2_phase_a(rc, v, rc.role[(int) s.hid], blocks, s.n_blocks, msgs, rows, full_keys);
-            tp2_phase_b(rc, v, rc.role[(int) s.hid], blocks, s.n_blocks, msgs, rows);
-            tp2_phase_c(rc, v, rc.role[(int) s.out], tap, rows);
+            MixNorm next_mn;
+            int next_n_out = 0;
+            const bool skip_next = prepare_tp2_next_mn(rc, si, rows, head, tapped, next_mn, next_n_out, fused_final_head);
+            const bool pushed = tp2_phase_a(rc, v, rc.role[(int) s.hid], blocks, s.n_blocks, msgs, rows, full_keys, skip_in_mix);
+            tp2_phase_b(rc, v, rc.role[(int) s.hid], blocks, s.n_blocks, msgs, rows, pushed);
+            tp2_phase_c(rc, v, rc.role[(int) s.out], tap, rows, next_n_out ? &next_mn : nullptr, next_n_out);
+            skip_in_mix = skip_next;
         }
         if (rank == 0) {
-            const bool tapped = dspark_.on();
             if (head <= 0 && !tapped) return;
-            tp2_final_head_rank0_pre(rows, head, tapped);
+            tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head);
             if (head > 0) comm_.head_wait_rank0(stream_);
         } else {
-            tp2_final_head_rank1(rows, head);
+            tp2_final_head_rank1(rows, head, fused_final_head);
         }
     }
 #endif
 
     // Launches only: the visits, then the head. Each kernel may start while the one before it finishes (it waits for it
     // before reading what it wrote), so a product streams its first weights during the glue before it.
-    void body(int rows, int head, int64_t full_keys) {
+    void body(int rows, int head, int64_t full_keys, bool embed_in_graph) {
         ra_on_ = pf_on_ = false;
-        visits_and_head(rows, head, full_keys);
+        visits_and_head(rows, head, full_keys, embed_in_graph);
         if (ra_on_) {   // the side streams join the window's
             cudaEventRecord(ra_join_, ra_st_);
             cudaStreamWaitEvent(stream_, ra_join_, 0);
@@ -1550,12 +2062,19 @@ private:
         }
     }
 
-    void visits_and_head(int rows, int head, int64_t full_keys) {
+    void visits_and_head(int rows, int head, int64_t full_keys, bool embed_in_graph) {
         bk::PdlScope pdl(true);
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
+        if (embed_in_graph) {
+            bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, tok_d_, rows, E, emb_, stream_);
+            bk::rms_norm_rows(emb_, m_.embed_norm(), rows, E, g_.rms_eps, buf(Buf::X0), stream_);
+        }
         const float* blocks[kMaxMix];
         bool tapped_in = false;   // the visit's input rows were written to its drafter tap by the visit before
+        bool skip_in_mix = false;
+        bool fused_final_head = false;
+        const bool tapped = dspark_.on();   // DSPARK HOOK: the drafter reads every row's final normed state
         for (size_t si = 0; si < walk_.steps.size(); ++si) {
             const Step& s = walk_.steps[si];
             const Visit& v = g_.visits[(size_t) s.visit];
@@ -1583,27 +2102,92 @@ private:
                 if (int k = dspark_.slot_of_visit(nx.visit); k >= 0 && nx.hid == s.out) tap = dspark_.tap(k);
             }
             tapped_in = tap != nullptr;
-            run_layer(v, buf(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, buf(s.out), tap);
+            MixNorm next_mn;
+            const MixNorm* next_mn_ptr = nullptr;
+            int next_n_out = 0;
+            bool skip_next_in_mix = false;
+#if defined(BASALT_HIP)
+            if (E == kWidth && rows >= 1 && rows <= kDecodeRows) {
+                if (si + 1 < walk_.steps.size()) {
+                    const Step& nx = walk_.steps[si + 1];
+                    if (!nx.msgs) {
+                        const Visit& nv = g_.visits[(size_t) nx.visit];
+                        const int nl = nv.layer;
+                        const LayerWeights& nw = m_.layer(nl);
+                        const bool n_full = !g_.swa[(size_t) nl];
+                        const int n_out = n_full ? 3 : 1;
+                        const bool n_fp8_qkv = opt_fp8_qkv() && nw.proj_fp8 && nw.proj_fp8_scale;
+                        const float* n_norms[3] = {n_full ? nw.q_norm : nw.attn_norm,
+                                                   n_full ? nw.k_norm : nw.attn_norm,
+                                                   n_full ? nw.v_norm : nw.attn_norm};
+                        for (int i = 0; i < nx.n_blocks; ++i) next_mn.st.s[next_mn.st.n++] = buf(nx.blocks[i]);
+                        next_mn.st.s[next_mn.st.n++] = buf(nx.hid);
+                        next_mn.queries = nw.attn_query;
+                        next_mn.eps = g_.rms_eps;
+                        for (int j = 0; j < n_out; ++j) {
+                            next_mn.norm[j] = n_norms[j];
+                            next_mn.q8[j] = n_fp8_qkv ? nullptr : xq_[j];
+                            if (n_fp8_qkv) next_mn.norm_out_arr[j] = nrm_qkv_[j];
+                        }
+                        next_mn_ptr = &next_mn;
+                        next_n_out = n_out;
+                        skip_next_in_mix = true;
+                    }
+                } else if ((head > 0 || tapped) && (tapped || head == rows)) {
+                    for (int i = 0; i < walk_.n_blocks; ++i) next_mn.st.s[next_mn.st.n++] = buf(walk_.blocks[i]);
+                    next_mn.st.s[next_mn.st.n++] = buf(walk_.final_hid);
+                    next_mn.queries = m_.output_query();
+                    next_mn.norm[0] = m_.output_norm();
+                    next_mn.q8[0] = xq_[0];
+                    next_mn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
+                    next_mn.eps = g_.rms_eps;
+                    next_mn_ptr = &next_mn;
+                    next_n_out = 1;
+                    fused_final_head = true;
+                }
+            }
+#endif
+            run_layer(v, buf(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, buf(s.out), tap,
+                      skip_in_mix, next_mn_ptr, next_n_out);
+            skip_in_mix = skip_next_in_mix;
         }
-        const bool tapped = dspark_.on();   // DSPARK HOOK: the drafter reads every row's final normed state
         if (head <= 0 && !tapped) return;
         // the final normed state over the last `head` rows (every row for the drafter), then the head over the last `head`
         const int first = tapped ? 0 : rows - head, n_fin = rows - first;
-        MixNorm hn;
-        for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = buf(walk_.blocks[i]) + (size_t) first * E;
-        hn.st.s[hn.st.n++] = buf(walk_.final_hid) + (size_t) first * E;
-        hn.queries = m_.output_query();
-        hn.norm[0] = m_.output_norm();
-        hn.q8[0] = xq_[0];
-        hn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
-        hn.eps = g_.rms_eps;
-        mix_norm(hn, 1, n_fin, stream_);
+        if (!fused_final_head) {
+            MixNorm hn;
+            for (int i = 0; i < walk_.n_blocks; ++i) hn.st.s[hn.st.n++] = buf(walk_.blocks[i]) + (size_t) first * E;
+            hn.st.s[hn.st.n++] = buf(walk_.final_hid) + (size_t) first * E;
+            hn.queries = m_.output_query();
+            hn.norm[0] = m_.output_norm();
+            hn.q8[0] = xq_[0];
+            hn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
+            hn.eps = g_.rms_eps;
+            mix_norm(hn, 1, n_fin, stream_);
+        }
         if (tapped) dspark_.commit(pos_d_, rows, stream_);   // DSPARK HOOK: the rows' context for the drafter
         if (head <= 0) return;
         const size_t q8_row = (size_t) E / 32 * 36;   // the head's rows' q8_1 blocks follow the rows before them
+#if defined(BASALT_HIP)
+        if (g_.logit_softcap > 0.f) {
+            const uint8_t* x_head = (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row;
+            if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_q8_soa() != nullptr) {
+                q8_soa_head_scatter_decode_hip(
+                    m_.head_q8_soa(), x_head, logits_, E, g_.n_vocab, head, g_.logit_softcap, g_.n_vocab, 0, stream_);
+            } else {
+                bk::native_q8_0_mmvq_softcap_scatter(
+                    m_.head(), x_head, logits_, E, g_.n_vocab, head, g_.logit_softcap, g_.n_vocab, 0, stream_);
+            }
+        } else {
+            bk::native_q8_0_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_, E, g_.n_vocab, head,
+                                 stream_);
+            softcap(logits_, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
+        }
+#else
         bk::native_q8_0_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, logits_, E, g_.n_vocab, head,
                              stream_);
         softcap(logits_, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
+#endif
     }
 
     bool check(std::string& err) {
@@ -1679,6 +2263,9 @@ private:
     const Geometry& g_;
     int dev0_ = 0;
 #if defined(BASALT_HIP)
+    bool opt_fp8_qkv() const { return opt_fp8_dense_ == 1 || opt_fp8_dense_ == 2; }
+    bool opt_fp8_out() const { return opt_fp8_dense_ == 1 || opt_fp8_dense_ == 3; }
+
     struct PeerState {
         cudaStream_t stream = nullptr;
         std::vector<void*> bufs;
@@ -1691,12 +2278,17 @@ private:
         void* att_scr = nullptr;
         void* xq[3] = {};
         void* xo = nullptr;
+        float* xo_f32 = nullptr;
+        float* nrm_qkv[3] = {};
+        void* prep_scr = nullptr;
         float *rlog = nullptr, *rw = nullptr;
         int32_t* ids = nullptr;
         unsigned long long* ex_ptr = nullptr;
         int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
         void* ex_scr = nullptr;
         float* ex_rows = nullptr;
+        uint32_t* ex_owner = nullptr;
+        int32_t* ex_done = nullptr;
         float* moe_part = nullptr;
         float* logits_p1 = nullptr;
         uint32_t* ex_tally = nullptr;
@@ -1707,10 +2299,27 @@ private:
     };
     bool tp2_ = false;
     int dev1_ = -1;
+    int opt_fp8_dense_ = 0;
+    bool opt_fp8_qkv_prep_ = true;
+    bool opt_soa_dense_ = true;
+    int opt_soa_dense_max_t_ = 4;
+    bool opt_soa_qkv_prep_ = true;
+    bool opt_out_direct_push_ = false;
+    bool opt_fp8_moe_ = true;
+    bool opt_fuse_router_ = true;
+    bool opt_fuse_post_attn_router_ = false;
+    bool opt_tp2_head_fuse_scatter_ = true;
+    bool opt_soa_head_ = true;
+    bool opt_tp2_fuse_moe_mix_ = true;
     Tp2Comm comm_;
     PeerState peer_;
+    float* xo_f32_ = nullptr;
+    float* nrm_qkv_[3] = {};
+    void* prep_scr_ = nullptr;
     float* moe_part_ = nullptr;
     float* logits_p0_ = nullptr;
+    uint32_t* ex_owner_ = nullptr;
+    int32_t* ex_done_ = nullptr;
 #endif
     cudaStream_t stream_ = nullptr;
     std::vector<void*> bufs_, pinned_;

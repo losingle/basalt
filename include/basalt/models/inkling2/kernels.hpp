@@ -47,10 +47,89 @@ void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, f
 
 // ---- loop controllers -------------------------------------------------------------------------------------------------
 
-/// pair[r] = [rms(dest[r]) | rms(msg[r])] (unweighted, eps 1e-6): the controller's [2 kWidth] input.
+/// out = (1 - tanh f) dest + tanh g msg with [g | f] = up_s . (down_s . [rms(dest) | rms(msg)]) and helpers.
 void ctrl_pair_norm(const float* dest, const float* msg, int rows, float* pair, void* stream);
 /// out[r] = (1 - tanh(f[r])) dest[r] + tanh(g[r]) msg[r], with gf[r] = [g | f] (2 kWidth). `out` may be `dest`.
 void ctrl_blend(const float* dest, const float* msg, const float* gf, int rows, float* out, void* stream);
+
+#if defined(BASALT_HIP)
+/// Compute all 4 pass messages at once from `s0`, `s1` and `queries[4][kWidth]`, writing `out[q][rows][kWidth]`
+/// and each query's inverse RMS `inv_out[q][rows]` in a single kernel launch.
+void msg_mix_all4_inv(const float* s0, const float* s1, const float* queries, int rows, float eps, float* out,
+                      int64_t out_stride, float* inv_out, int64_t inv_stride, void* stream);
+/// Block-attention residual mix plus inverse RMS per output `inv_out[q][rows]` (`n_q == 1` or `3`).
+void attnres_mix_inv(const MixStates& st, const float* queries, int n_q, int rows, float eps, float* out,
+                     int64_t out_stride, float* inv_out, int64_t inv_stride, void* stream);
+/// Fused block-attention residual mix -> RMSNorm -> clamped FP16 (`xh_out[q * fp16_stride + r * kWidth]`),
+/// optionally writing unquantized normed FP32 to `f32_out` (for `n_q == 1`, e.g. FFN router input).
+void attnres_mix_norm_fp16(const MixStates& st, const float* queries, int n_q, const float* n0, const float* n1,
+                           const float* n2, int rows, float eps, uint16_t* xh_out, int64_t fp16_stride,
+                           float* f32_out, void* stream);
+/// Single-pass RMSNorm -> clamped FP16 `xh_out[rows][kWidth]` (and optional FP32 `f32_out`).
+void rms_norm_to_fp16(const float* x, const float* norm_w, int rows, float eps, uint16_t* xh_out, float* f32_out,
+                      void* stream);
+/// Fused attn_gate -> clamped FP16 (`xh_out[rows][out_dim]`).
+void attn_gate_to_fp16(const float* attn, const float* yq, int rows, uint16_t* xh_out, void* stream,
+                       int kv_heads = kKvHeads);
+/// Fused block-attention residual mix -> RMSNorm -> Q8_SoA (`xq_out[q * q_stride + r * kWidth]`, `xd_out[q * d_stride + r * 72]`).
+void attnres_mix_norm_q8(const MixStates& st, const float* queries, int n_q, const float* n0, const float* n1,
+                         const float* n2, int rows, float eps, int8_t* xq_out, int64_t q_stride, uint16_t* xd_out,
+                         int64_t d_stride, float* f32_out, void* stream);
+/// Single-pass RMSNorm -> Q8_SoA (`xq_out[rows][kWidth]`, `xd_out[rows][72]`, optional `f32_out`).
+void rms_norm_to_q8(const float* x, const float* norm_w, int rows, float eps, int8_t* xq_out, uint16_t* xd_out,
+                    float* f32_out, void* stream);
+/// Fused attn_gate -> Q8_SoA (`xq_out[rows][out_dim]`, `xd_out[rows][out_dim/32]`).
+void attn_gate_to_q8(const float* attn, const float* yq, int rows, int8_t* xq_out, uint16_t* xd_out, void* stream,
+                     int kv_heads = kKvHeads);
+/// Fused block-attention residual mix -> RMSNorm -> row-scaled E4M3 FP8 (`x_fp8[rows][kWidth]`, `x_scale[rows] = amax/448`) + optional `f32_out`.
+void attnres_mix_norm_fp8(const MixStates& st, const float* queries, const float* norm_w, int rows, float eps,
+                          uint8_t* x_fp8, float* x_scale, float* f32_out, void* stream);
+/// Multi-query block-attention residual mix -> RMSNorm -> row-scaled E4M3 FP8 (`n_q == 1` or `3`).
+void attnres_mix_norm_fp8(const MixStates& st, const float* queries, int n_q, const float* n0, const float* n1,
+                          const float* n2, int rows, float eps, uint8_t* x_fp8, int64_t fp8_stride,
+                          float* x_scale, int64_t scale_stride, float* f32_out, void* stream);
+/// Single-pass RMSNorm -> row-scaled E4M3 FP8 (`x_fp8[rows][kWidth]`, `x_scale[rows]`) + optional `f32_out`.
+void rms_norm_to_fp8(const float* x, const float* norm_w, int rows, float eps, uint8_t* x_fp8, float* x_scale,
+                     float* f32_out, void* stream);
+/// Fused attn_gate -> row-scaled E4M3 FP8 (`x_fp8[rows][out_dim]`, `x_scale[rows]`).
+void attn_gate_to_fp8(const float* attn, const float* yq, int rows, uint8_t* x_fp8, float* x_scale, void* stream,
+                      int kv_heads = kKvHeads);
+/// Fused controller pair-norm + down BF16 WMMA projection: `hid[rows][rank]`.
+void ctrl_down_pair_wmma(const float* dest, const float* msg, const float* inv_d, const float* inv_m,
+                         const uint16_t* down_w, float* hid, int rows, int rank, void* stream);
+/// Fused controller up BF16 WMMA (`gf_w[2*kWidth][rank]`) + fast tanh blend directly into `out` (may alias `dest`).
+void ctrl_up_blend(const float* hid, const uint16_t* gf_w, const float* dest, const float* msg, float* out,
+                   int rows, int rank, void* stream);
+/// Compute softmax mix weights `[8][w_stride]` (`w0[0..3]`, `w1[0..3]`), exact inverse RMS `[4][inv_stride]`, and
+/// only stream 3's materialized message `msg3_out[rows][kWidth]` from `s0`, `s1`.
+void msg_mix_weights_s3(const float* s0, const float* s1, const float* queries, int rows, float eps, float* w_out,
+                        int64_t w_stride, float* inv_out, int64_t inv_stride, float* msg3_out, void* stream);
+/// 3-stream fused controller pair-norm + down BF16 WMMA writing `hid_out[j * hid_stride + r * rank]`.
+void ctrl_down_3stream_wmma(const float* dest0, const float* dest1, const float* dest2, bool same_dest,
+                            const float* bank0, const float* bank1, const float* inv_d, int64_t inv_d_stride,
+                            const float* w_msg, int64_t w_stride, const float* inv_m, int64_t inv_m_stride,
+                            const uint16_t* down_w0, const uint16_t* down_w1, const uint16_t* down_w2, float* hid_out,
+                            int64_t hid_stride, int rows, int rank, void* stream);
+/// 3-stream fused controller up BF16 WMMA + inline bank mix blend + RMSNorm directly into clamped FP16 `xh_out`.
+void ctrl_up_blend_norm_3stream_fp16(const float* hid, int64_t hid_stride, const uint16_t* gf_w0,
+                                     const uint16_t* gf_w1, const uint16_t* gf_w2, const float* dest0,
+                                     const float* dest1, const float* dest2, bool same_dest, const float* bank0,
+                                     const float* bank1, const float* w_msg, int64_t w_stride, const float* wn0,
+                                     const float* wn1, const float* wn2, float eps, uint16_t* xh_out,
+                                     int64_t xh_stride, int rows, int rank, void* stream);
+/// 3-stream fused controller up BF16 WMMA + inline bank mix blend + RMSNorm directly into row-scaled FP8 `x_fp8`.
+void ctrl_up_blend_norm_3stream_fp8(const float* hid, int64_t hid_stride, const uint16_t* gf_w0,
+                                    const uint16_t* gf_w1, const uint16_t* gf_w2, const float* dest0,
+                                    const float* dest1, const float* dest2, bool same_dest, const float* bank0,
+                                    const float* bank1, const float* w_msg, int64_t w_stride, const float* wn0,
+                                    const float* wn1, const float* wn2, float eps, uint8_t* x_fp8,
+                                    int64_t fp8_stride, float* x_scale, int64_t scale_stride, int rows,
+                                    int rank, void* stream);
+/// Single-stream fused controller up BF16 WMMA + fast tanh blend + RMSNorm directly into row-scaled FP8 + `f32_out`.
+void ctrl_up_blend_norm_fp8(const float* hid, const uint16_t* gf_w, const float* dest, const float* msg,
+                            const float* norm_w, float eps, uint8_t* x_fp8, float* x_scale, float* f32_out,
+                            int rows, int rank, void* stream);
+#endif
 
 // ---- attention ---------------------------------------------------------------------------------------------------------
 
@@ -72,6 +151,12 @@ struct AttnPrep {
     float* v_ring = nullptr;
     void* k_cache = nullptr;           ///< [cap][kKvHeads][kHeadDim], position p in cell p % cap; fp16 or E4M3 (fp8 set)
     void* v_cache = nullptr;
+#if defined(BASALT_HIP)
+    float* k_ring_hi = nullptr;        ///< Optional split-KV heads 4..7 conv ring [kConvRing][kv_heads/2 * kHeadDim]
+    float* v_ring_hi = nullptr;
+    void* k_cache_hi = nullptr;        ///< Optional split-KV heads 4..7 cache [cap][kv_heads/2][kHeadDim]
+    void* v_cache_hi = nullptr;
+#endif
     int64_t cap = 0;
     bool fp8 = false;                  ///< unit-scale E4M3 codes (keys are clipped and values normed, so they fit)
     float* q = nullptr;                ///< out: the clipped (and scaled) queries [rows][kHeads][kHeadDim]
@@ -132,6 +217,24 @@ void post_conv(const float* x, const int32_t* pos, const float* taps, float* rin
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
               unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
+#if defined(BASALT_HIP)
+/// Returns the EP2 LPT load-balance bias percentage (`BASALT_EP2_BIAS_PCT`, default 100, range 50..200).
+int ep2_bias_pct();
+/// Replicated dynamic-balanced EP2 decode planner: counts experts, assigns used experts across ranks 0/1 using
+/// greedy LPT (cost 24 + count, deterministic ascending tie-break), writes 512-bit `owner_mask` (16 uint32s), and
+/// builds grouped plan containing only `rank`'s owned experts.
+void moe_plan_ep2_balanced(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, int rank,
+                           unsigned long long* ptr, int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok,
+                           uint32_t* owner_mask, void* stream, uint32_t* tally = nullptr,
+                           unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
+/// Fused router (E=2304, N=128 sigmoid + bias top-k, 1..8 rows) and replicated dynamic-balanced EP2 planner.
+void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float* bias, int rows, int k, int n_expert,
+                                  float weight_scale, const unsigned long long* blobs, int rank, float* logits,
+                                  int32_t* ids, float* rw, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
+                                  int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt, void* stream,
+                                  uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr,
+                                  int32_t* rec_n = nullptr);
+#endif
 constexpr int kAheadExperts = 8;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
 /// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
 /// 128 KiB step in flight: run on a side stream while the glue before the experts runs; reads only.
@@ -142,8 +245,14 @@ void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64
 void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs, uint64_t bytes, uint32_t* sink, void* stream);
 /// y[r] = sum_slot w[r][slot] * out[r * k + slot] in slot order (fp32).
 void moe_combine(const float* out, const float* w, int rows, int k, float* y, void* stream);
-/// EP2 partial combine: sums only slots where (ids[r * k + slot] & 1) == rank.
-void moe_combine_ep2(const float* out, const float* w, const int32_t* ids, int rows, int k, int rank, float* y, void* stream);
+/// EP2 partial combine: sums only slots owned by `rank` (according to `owner_mask` if set, else `(eid & 1) == rank`).
+void moe_combine_ep2(const float* out, const float* w, const int32_t* ids, int rows, int k, int rank, float* y, void* stream,
+                     const uint32_t* owner_mask = nullptr);
+#if defined(BASALT_HIP)
+void moe_combine_fp16(const uint16_t* out_fp16, const float* w, int rows, int k, float* y, void* stream);
+void moe_combine_ep2_fp16(const uint16_t* out_fp16, const float* w, const int32_t* ids, int rows, int k, int rank,
+                          float* y, void* stream, const uint32_t* owner_mask = nullptr);
+#endif
 
 // ---- a decode window's fused glue (kernels/glue.cu): at most kDecodeRows rows --------------------------------------------
 //
@@ -152,15 +261,16 @@ void moe_combine_ep2(const float* out, const float* w, const int32_t* ids, int r
 // (row r at r * width / 32 blocks of 36 bytes: an fp16 scale and sum, 32 int8).
 
 /// Mixes, then norms: output j is the mix of `st` scored by query j (queries + j * kWidth), or the last state as it is
-/// when `queries` is null; then its RMS norm with norm[j] (eps) rounded to q8_1 at q8[j], and output 0's
-/// normed rows in fp32 at norm_out when set. With `mix_out` set the mixes are written there instead (output j's row r at
-/// mix_out + j * out_stride + r * kWidth) and nothing is normed.
+/// when `queries` is null; then its RMS norm with norm[j] (eps) rounded to q8_1 at q8[j] (skipped when q8[j] is null),
+/// and normed rows in fp32 at norm_out_arr[j] when set (or output 0 at norm_out when set). With `mix_out` set the mixes
+/// are written there instead (output j's row r at mix_out + j * out_stride + r * kWidth) and nothing is normed.
 struct MixNorm {
     MixStates st;
     const float* queries = nullptr;
     const float* norm[3] = {};
     void* q8[3] = {};
     float* norm_out = nullptr;
+    float* norm_out_arr[3] = {};
     float eps = 1e-6f;
     float* mix_out = nullptr;
     int64_t out_stride = 0;
@@ -182,10 +292,40 @@ struct MixNorm {
 /// n_out: 1 to 3, or any number with mix_out (the messages of a whole pass).
 void mix_norm(const MixNorm& a, int n_out, int rows, void* stream);
 
+/// Parameters for fusing 128-expert router GEMV + Top-K + EP1/EP2 LPT MoE planner into decode glue kernels (HIP).
+/// `done_cnt` must point to at least 2 zero-initialized `int32_t` words (`[0]` router arrival, `[1]` `nrm_ready`
+/// arrival; both are self-resetting for hipGraph replay safety).
+struct RouterFuseArgs {
+    const float* gate = nullptr;                 ///< [128][2304] router weight matrix (F32)
+    const float* bias = nullptr;                 ///< [128] optional router bias (F32)
+    int k = 8;                                   ///< top-k experts per token (<= 16)
+    float weight_scale = 1.f;                    ///< expert routing weight scale
+    const unsigned long long* blobs = nullptr;   ///< [128] expert device blob pointers
+    int rank = -1;                               ///< -1: 1-GPU (EP1); 0 or 1: TP2 replicated-balanced EP2
+    float* logits = nullptr;                     ///< [rows][128] scratch logits
+    int32_t* ids = nullptr;                      ///< [rows][k] output selected expert ids
+    float* rw = nullptr;                         ///< [rows][k] output normalized weights
+    unsigned long long* ptr = nullptr;           ///< [rows*k] grouped plan expert pointers
+    int32_t* start = nullptr;                    ///< [rows*k + 2] grouped plan offsets
+    int32_t* n_groups = nullptr;                 ///< [1] grouped plan group count
+    int32_t* dst = nullptr;                      ///< [rows*k] grouped plan entry -> pair idx
+    int32_t* tok = nullptr;                      ///< [rows*k] grouped plan entry -> token idx
+    uint32_t* owner_mask = nullptr;              ///< [16] optional EP2 512-bit owner mask
+    int32_t* done_cnt = nullptr;                 ///< [2] zero-init CTA arrival counters (self-resetting)
+    uint32_t* tally = nullptr;                   ///< [128] optional expert lookup tally
+    unsigned long long* rec_blobs = nullptr;     ///< optional read-ahead blobs
+    int32_t* rec_n = nullptr;                    ///< optional read-ahead count
+    int bias_pct = 0;                            ///< EP2 LPT bias % (<= 0 -> read BASALT_EP2_BIAS_PCT)
+};
+
 /// Up to kMaxStreams loop controllers over the same rows: stream s blends dest[s] with msg[s] (rows at r * kWidth),
 /// out = (1 - tanh f) dest + tanh g msg with [g | f] = up_s . (down_s . [rms(dest) | rms(msg)]), then norms the blend with
-/// norm[s] (eps) into q8_1 at q8[s]; stream 0's normed rows also in fp32 at norm_out when set. down_s is BF16
-/// [rank][2 kWidth], up_s BF16 [2 kWidth][rank] (the gain rows, then the forget rows). `scratch`: ctrl_scratch_floats.
+/// norm[s] (eps) into q8_1 at q8[s] (skipped when q8[s] is null) and fp32 at norm_out_arr[s] (or stream 0 at norm_out) when
+/// set. down_s is BF16 [rank][2 kWidth], up_s BF16 [2 kWidth][rank] (the gain rows, then the forget rows). `scratch`:
+/// ctrl_scratch_floats. When `fuse_mix` is true, Stage 0 computes `mix_in` (`mix_n_in` inputs: 1 for SWA shared dest or
+/// `streams` for Full per-stream dest, writing `mix_in.mix_out` with `mix_in.out_stride`) inline before Stage 1.
+/// When `fuse_router` is true (with `streams == 1` on HIP), Stage 4 runs the fused 128-expert router + EP1/EP2 planner
+/// directly on GL2-hot `norm_out` without a separate kernel launch.
 struct CtrlArgs {
     const float* dest[kMaxStreams] = {};
     const float* msg[kMaxStreams] = {};
@@ -194,9 +334,15 @@ struct CtrlArgs {
     const float* norm[kMaxStreams] = {};
     void* q8[kMaxStreams] = {};
     float* norm_out = nullptr;
+    float* norm_out_arr[kMaxStreams] = {};
     float* scratch = nullptr;
     int rank = 0;
     float eps = 1e-6f;
+    MixNorm mix_in = {};
+    int mix_n_in = 0;
+    bool fuse_mix = false;
+    RouterFuseArgs router = {};
+    bool fuse_router = false;
 };
 size_t ctrl_scratch_floats(int rank);
 void controllers(const CtrlArgs& a, int streams, int rows, void* stream);
@@ -231,6 +377,12 @@ struct PostAttn {
     float* mix_out = nullptr;
 };
 void post_attn(const PostAttn& a, int rows, void* stream);
+#if defined(BASALT_HIP)
+/// Single-GPU fused 64-CTA `post_attn` + 128-expert router + EP1 `moe_plan` (`a.mix_out` must be null, `a.norm_out` set).
+/// CTAs `0..rows-1` compute `post_attn` + `a.norm_out` (SCOPE_AGENT) + optional `a.q8`, while CTAs `rows..63` preload
+/// their 2 router rows into VGPRs; then all 64 CTAs compute router logits + last-CTA Top-K / EP1 plan.
+void post_attn_router_hip(const PostAttn& a, const RouterFuseArgs& r, int rows, void* stream);
+#endif
 
 /// The experts' sum of each row (w[r][slot] * rows[r * k + slot], slot order), its convolution (the ring for the positions
 /// before the window) plus `resid` into `out`.
@@ -246,6 +398,12 @@ struct MoeFinish {
     float* tap = nullptr;              ///< set: the output rows also here (the drafter's copy of the next visit's input)
 };
 void moe_finish(const MoeFinish& a, int rows, void* stream);
+#if defined(BASALT_HIP)
+/// Single-GPU fused `moe_finish(mf)` + next-visit `mix_norm(mn)` (1 block/row, 768 threads).
+/// Any `mn.st.s[i]` matching `mf.out` reads the in-register `moe_finish` output directly (also written to `mf.out`/`mf.tap`).
+/// Supports `n_out` in [1, 3] with `mn.q8[q]` and/or `mn.norm_out_arr[q]` (or `mn.norm_out` for q == 0), or `mn.mix_out`.
+void moe_finish_mix_norm_hip(const MoeFinish& mf, const MixNorm& mn, int n_out, int rows, void* stream);
+#endif
 /// Decode post-conv + residual after an external EP2 AllReduce has already produced `moe_full` [rows][kWidth].
 void moe_post_conv_decode(const float* moe_full, const int32_t* pos, const float* taps, float* ring, const float* resid,
                           int rows, float* out, float* tap, void* stream);

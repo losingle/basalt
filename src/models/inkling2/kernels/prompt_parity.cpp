@@ -1239,7 +1239,7 @@ void test_dense_q8_hip() {
             }
         char name[96];
         std::snprintf(name, sizeof name, "Q8_0 product HIP (FP16 WMMA), %d x %d, vs CPU", n_out, cols);
-        report(name, std::vector<float>(got.begin(), got.begin() + 4 * n_out), ref, 1e-2);
+        report("Q8_0 product HIP (FP16 WMMA) vs CPU", std::vector<float>(got.begin(), got.begin() + 4 * n_out), ref, 1e-2);
         report("  vs native_q8_0_mmvq (300 rows)", got, dec, 1e-2);
         float* y2 = zeros<float>((size_t) 100 * n_out);
         uint16_t* xh2 = zeros<uint16_t>((size_t) 100 * cols);

@@ -144,7 +144,13 @@ struct HipNvfp4Moe {
     int32_t* blk_off = nullptr;        ///< scratch: [n + 1] 128-row block offsets
     float gate_softcap = 0.0f;
     float up_softcap = 0.0f;
+    bool x_fp16_ready = false;
+    bool x_fp8_ready = false;
+    uint16_t* out_fp16 = nullptr;       ///< optional FP16 output [pairs, E]; when set, down_fp8 writes clamped FP16 instead of FP32 `out`
+    int64_t active_pairs_ub = 0;        ///< optional upper bound on active pairs for this GPU (0 = use `pairs`)
+    bool soa_repacked = false;          ///< weights are in gfx1201 in-place SoA layout (contiguous qs + sanitized d, verbatim tail)
 };
 void hip_run_nvfp4_moe(const HipNvfp4Moe& m, void* stream);
+void hip_run_nvfp4_moe_fp8(const HipNvfp4Moe& m, void* stream);
 
 }  // namespace basalt::prefill::fp4

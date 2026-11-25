@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 namespace basalt::kernels {
@@ -145,6 +146,96 @@ router_logits_rows_kernel(const float* __restrict__ x, const float* __restrict__
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(192)
+router_logits_2304_rows1_kernel(const float* __restrict__ x, const float* __restrict__ gate, int n_expert,
+                                int n_tokens, float* __restrict__ logits) {
+    constexpr int kThreads = 192;
+    constexpr int kWarps = kThreads / 32;
+    constexpr int NV = 3;
+    __shared__ float red[kMaxTok * kWarps];
+    const int r = blockIdx.x, t0 = blockIdx.y * kMaxTok, nt = min(kMaxTok, n_tokens - t0);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float4 w[NV];
+#pragma unroll
+    for (int c = 0; c < NV; ++c)
+        w[c] = reinterpret_cast<const float4*>(gate + (size_t) r * 2304)[threadIdx.x + c * kThreads];
+    pdl_wait();
+    pdl_launch_dependents();
+    for (int t = 0; t < nt; ++t) {
+        const float4* xv = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * 2304);
+        float acc = 0.f;
+#pragma unroll
+        for (int c = 0; c < NV; ++c) {
+            const float4 v = xv[threadIdx.x + c * kThreads];
+            acc = fmaf(w[c].x, v.x, acc);
+            acc = fmaf(w[c].y, v.y, acc);
+            acc = fmaf(w[c].z, v.z, acc);
+            acc = fmaf(w[c].w, v.w, acc);
+        }
+        const float sum = warp_sum(acc);
+        if (lane == 0) red[t * kWarps + warp] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < nt) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) s += red[threadIdx.x * kWarps + i];
+        logits[(size_t) (t0 + threadIdx.x) * n_expert + r] = s;
+    }
+}
+
+template <int G>
+__global__ void __launch_bounds__(192)
+router_logits_2304_rows_kernel(const float* __restrict__ x, const float* __restrict__ gate, int n_expert,
+                               int n_tokens, float* __restrict__ logits) {
+    constexpr int kThreads = 192;
+    constexpr int kWarps = kThreads / 32;
+    constexpr int NV = 3;
+    __shared__ float red[G][kMaxTok * kWarps];
+    const int r0 = blockIdx.x * G, t0 = blockIdx.y * kMaxTok, nt = min(kMaxTok, n_tokens - t0);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float4 w[G][NV];
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+#pragma unroll
+        for (int c = 0; c < NV; ++c)
+            w[g][c] = reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * 2304)[threadIdx.x + c * kThreads];
+    pdl_wait();
+    pdl_launch_dependents();
+    for (int t = 0; t < nt; ++t) {
+        const float4* xv = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * 2304);
+        float acc[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) acc[g] = 0.f;
+#pragma unroll
+        for (int c = 0; c < NV; ++c) {
+            const float4 v = xv[threadIdx.x + c * kThreads];
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[g] = fmaf(w[g][c].x, v.x, acc[g]);
+                acc[g] = fmaf(w[g][c].y, v.y, acc[g]);
+                acc[g] = fmaf(w[g][c].z, v.z, acc[g]);
+                acc[g] = fmaf(w[g][c].w, v.w, acc[g]);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float sum = warp_sum(acc[g]);
+            if (lane == 0) red[g][t * kWarps + warp] = sum;
+        }
+    }
+    __syncthreads();
+    const int g = threadIdx.x / kMaxTok, t = threadIdx.x % kMaxTok;
+    if (g < G && t < nt) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) s += red[g][t * kWarps + i];
+        logits[(size_t) (t0 + t) * n_expert + r0 + g] = s;
+    }
+}
+#endif
+
 __device__ __forceinline__ float sqrt_softplus(float x) {
     const float sp = x > 20.f ? x : logf(1.f + expf(x));
     return sqrtf(sp);
@@ -228,6 +319,196 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
                                 weights + (size_t) t * k, sh, held, prior);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <bool kPrior>
+__global__ void __launch_bounds__(32)
+router_select_128_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int k, float scale,
+                         int gate, int32_t* __restrict__ ids, float* __restrict__ weights, ResidentTabs held,
+                         float prior) {
+    pdl_wait();
+    pdl_launch_dependents();
+
+    const int t = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const float* lg = logits + (size_t) t * 128;
+
+    float s[4], b[4];
+    bool picked[4] = {false, false, false, false};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = lane + 32 * j;
+        const float si = score(lg[e], gate);
+        float bi = si + bias[e];
+        if (kPrior && held.held(e)) bi += prior;
+        s[j] = si;
+        b[j] = bi;
+    }
+
+    int32_t* out_ids = ids + (size_t) t * k;
+    float* out_w = weights + (size_t) t * k;
+    int my_id = 0;
+    float my_sel = 0.f;
+
+    for (int r = 0; r < k; ++r) {
+        float lv = -INFINITY, ls = 0.f;
+        int li = 0x7FFFFFFF;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (!picked[j]) {
+                const int e = lane + 32 * j;
+                const float v = b[j];
+                if (v > lv || (v == lv && e < li)) {
+                    lv = v;
+                    li = e;
+                    ls = s[j];
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lv, o);
+            const int oidx = __shfl_xor_sync(0xffffffffu, li, o);
+            const float os = __shfl_xor_sync(0xffffffffu, ls, o);
+            if (ov > lv || (ov == lv && oidx < li)) {
+                lv = ov;
+                li = oidx;
+                ls = os;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if ((lane + 32 * j) == li) picked[j] = true;
+        }
+        if (lane == r) {
+            my_id = li;
+            my_sel = ls;
+        }
+    }
+
+    float sum = 0.f;
+    for (int r = 0; r < k; ++r) {
+        sum += __shfl_sync(0xffffffffu, my_sel, r);
+    }
+    if (lane < k) {
+        out_ids[lane] = my_id;
+        out_w[lane] = my_sel / (sum + 1e-20f) * scale;
+    }
+}
+
+static __device__ int g_rtr_done[64] = {};
+
+__global__ void __launch_bounds__(192)
+router_fused_2304_128_kernel(const float* __restrict__ x, const float* __restrict__ gate,
+                             const float* __restrict__ bias, int n_tokens, int k, float scale,
+                             float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights) {
+    constexpr int kThreads = 192;
+    constexpr int kWarps = kThreads / 32;
+    constexpr int NV = 3;
+    constexpr int kMaxFusedTok = 8;
+    __shared__ float red[kMaxFusedTok * kWarps];
+    __shared__ bool is_last;
+
+    const int r = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    float4 w[NV];
+#pragma unroll
+    for (int c = 0; c < NV; ++c)
+        w[c] = reinterpret_cast<const float4*>(gate + (size_t) r * 2304)[threadIdx.x + c * kThreads];
+    pdl_wait();
+    for (int t = 0; t < n_tokens; ++t) {
+        const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * 2304);
+        float acc = 0.f;
+#pragma unroll
+        for (int c = 0; c < NV; ++c) {
+            const float4 v = xv[threadIdx.x + c * kThreads];
+            acc = fmaf(w[c].x, v.x, acc);
+            acc = fmaf(w[c].y, v.y, acc);
+            acc = fmaf(w[c].z, v.z, acc);
+            acc = fmaf(w[c].w, v.w, acc);
+        }
+        const float sum = warp_sum(acc);
+        if (lane == 0) red[t * kWarps + warp] = sum;
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < n_tokens) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) s += red[threadIdx.x * kWarps + i];
+        logits[(size_t) threadIdx.x * 128 + r] = s;
+    }
+    __syncthreads();
+    const unsigned slot = (unsigned) ((reinterpret_cast<std::uintptr_t>(logits) >> 10) & 63u);
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const int done = atomicAdd(&g_rtr_done[slot], 1);
+        is_last = (done == 127);
+        if (is_last) g_rtr_done[slot] = 0;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+
+    for (int t = warp; t < n_tokens; t += kWarps) {
+        const float* lg = logits + (size_t) t * 128;
+        float s[4], b[4];
+        bool picked[4] = {false, false, false, false};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = lane + 32 * j;
+            const float si = 1.f / (1.f + expf(-lg[e]));
+            const float bi = si + (bias ? bias[e] : 0.f);
+            s[j] = si;
+            b[j] = bi;
+        }
+        int32_t* out_ids = ids + (size_t) t * k;
+        float* out_w = weights + (size_t) t * k;
+        int my_id = 0;
+        float my_sel = 0.f;
+        for (int pick = 0; pick < k; ++pick) {
+            float lv = -INFINITY, ls = 0.f;
+            int li = 0x7FFFFFFF;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (!picked[j]) {
+                    const int e = lane + 32 * j;
+                    const float v = b[j];
+                    if (v > lv || (v == lv && e < li)) {
+                        lv = v;
+                        li = e;
+                        ls = s[j];
+                    }
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, lv, o);
+                const int oidx = __shfl_xor_sync(0xffffffffu, li, o);
+                const float os = __shfl_xor_sync(0xffffffffu, ls, o);
+                if (ov > lv || (ov == lv && oidx < li)) {
+                    lv = ov;
+                    li = oidx;
+                    ls = os;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if ((lane + 32 * j) == li) picked[j] = true;
+            }
+            if (lane == pick) {
+                my_id = li;
+                my_sel = ls;
+            }
+        }
+        float sum = 0.f;
+        for (int pick = 0; pick < k; ++pick) sum += __shfl_sync(0xffffffffu, my_sel, pick);
+        if (lane < k) {
+            out_ids[lane] = my_id;
+            out_w[lane] = my_sel / (sum + 1e-20f) * scale;
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
@@ -235,12 +516,34 @@ void router(const float* x, const float* gate, const float* bias, int n_tokens, 
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (a.n_embd == 2304 && a.n_expert == 128 && a.k <= 16 && a.gate == RouterGate::Sigmoid &&
+        !(a.prior > 0.0f && a.held.n > 0) && n_tokens >= 1 && n_tokens <= 8) {
+        router_fused_2304_128_kernel<<<128, 192, 0, st>>>(x, gate, bias, n_tokens, a.k, a.weight_scale, logits, ids, weights);
+        if (!stream) cudaStreamSynchronize(nullptr);
+        return;
+    }
+#endif
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
     // a prompt's many tokens: gate rows four to a block where a thread's columns fit (the same bits, a quarter of the reads of x)
     constexpr int kRowsG = 4;
     const bool rows4 = n_tokens >= kRowsMinTok && a.n_embd == 4 * 3 * kLogitThreads && a.n_expert % kRowsG == 0;
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (a.n_embd == 2304) {
+            if (nt <= kMaxTok) {
+                launch_pdl(router_logits_2304_rows1_kernel, dim3(a.n_expert, 1), dim3(192), 0, st,
+                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
+            if (a.n_expert % 4 == 0) {
+                launch_pdl(router_logits_2304_rows_kernel<4>, dim3(a.n_expert / 4, (nt + kMaxTok - 1) / kMaxTok), dim3(192),
+                           0, st, x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
+        }
+#endif
         if (rows4) {
             router_logits_rows_kernel<3, kRowsG><<<dim3(a.n_expert / kRowsG, (nt + kMaxTok - 1) / kMaxTok), kLogitThreads, 0, st>>>(
                 x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
@@ -257,6 +560,18 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (a.n_expert == 128 && a.k <= 16) {
+        if (a.prior > 0.0f && a.held.n > 0)
+            launch_pdl(router_select_128_kernel<true>, dim3(n_tokens), dim3(32), 0, st, logits, bias, a.k, a.weight_scale,
+                       (int) a.gate, ids, weights, a.held, a.prior);
+        else
+            launch_pdl(router_select_128_kernel<false>, dim3(n_tokens), dim3(32), 0, st, logits, bias, a.k,
+                       a.weight_scale, (int) a.gate, ids, weights, a.held, 0.0f);
+        if (!stream) cudaStreamSynchronize(nullptr);
+        return;
+    }
+#endif
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);

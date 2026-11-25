@@ -57,11 +57,37 @@ struct DsparkLayer {
     void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;            ///< NVFP4 planes (Q8_0 until finish())
     void *gate = nullptr, *up = nullptr, *down = nullptr;                        ///< NVFP4 planes (Q8_0 until finish())
     float* fp4_scale = nullptr;                                                  ///< the planes' FP32 scales [7]: q k v o gate up down
-    void *k_ctx = nullptr, *v_ctx = nullptr;                                     ///< Q8_0
+    void *kv_ctx = nullptr, *k_ctx = nullptr, *v_ctx = nullptr;                  ///< Q8_0 (k_ctx and v_ctx contiguous in kv_ctx)
     float *attn_norm = nullptr, *post_norm = nullptr, *dflare_norm = nullptr;    ///< [width]
     float *q_norm = nullptr, *k_norm = nullptr, *k_ctx_norm = nullptr;           ///< [head width]
     bool local = false;
 };
+
+struct alignas(16) DsMeta {
+    int32_t anchor = 0;
+    int32_t pos = 0;
+    int32_t stop_flag = 0;
+    int32_t made = 0;
+    float cutoff[kDsDrafts] = {};
+};
+
+struct alignas(16) DsPeerTop64 {
+    float2 cand[64];   ///< up to 64 (score, global_row_as_float) candidates from GPU 1
+    float2 part;       ///< (M_1, E_1) collapsed partition sum of GPU 1's tiles
+    int32_t cnt;       ///< valid candidate count in cand[0..cnt)
+    int32_t pad;
+};
+
+#if defined(BASALT_HIP)
+struct alignas(16) DsHeadActRow {
+    int32_t xi[kWidth / 4];           ///< 72 x 8 int32 q8_1 codes (16-byte aligned per group)
+    float xdxs[(kWidth / 32) * 2];    ///< 72 x {xdd, xs} pairs (8-byte aligned per group)
+};
+struct alignas(16) DsFoldAct {
+    int32_t xi[kDsRank / 4];          ///< 8 x 8 int32 q8_1 codes (16-byte aligned per group)
+    float xdxs[(kDsRank / 32) * 2];   ///< 8 x {xdd, xs} pairs (8-byte aligned per group)
+};
+#endif
 
 /// The drafter's weights on the main card, and what it shares with the target.
 class DsparkWeights {
@@ -70,6 +96,16 @@ public:
     /// After the start's reads have landed: the recurrence's projection split, the head folds made from the target's
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
+#if defined(BASALT_HIP)
+    model::Result init_peer(int dev0, int dev1);
+    bool peer_ready() const { return peer_dev_ >= 0 && head_sc_peer_ != nullptr && fold_sc_peer_ != nullptr; }
+    int peer_dev() const { return peer_dev_; }
+    int tiles0() const { return tiles0_; }
+    int tiles1() const { return tiles1_; }
+    const void* head_sc_peer() const { return head_sc_peer_; }
+    const void* fold_sc_peer() const { return fold_sc_peer_; }
+    const float* fold_bp_peer() const { return fold_bp_peer_; }
+#endif
     uint64_t bytes() const { return bytes_; }
     DsHead head_args() const;
 
@@ -96,6 +132,14 @@ private:
     void* dev(size_t bytes, bool& ok);
     void* mapped(size_t bytes, bool& ok);   ///< mapped host memory; the device's pointer to it
     std::vector<void*> allocs_, pinned_;
+#if defined(BASALT_HIP)
+    int peer_dev_ = -1;
+    int tiles0_ = 0, tiles1_ = 0;
+    void* head_sc_peer_ = nullptr;
+    void* fold_sc_peer_ = nullptr;
+    float* fold_bp_peer_ = nullptr;
+    std::vector<void*> peer_allocs_;
+#endif
     uint64_t bytes_ = 0;
     bool finished_ = false;
 };
@@ -115,7 +159,11 @@ public:
     /// `w` null: no drafter. `context` the session's positions; `tap_rows` the most rows one forward fills the tap with.
     /// `dump` (--diag-dump's directory, may be empty): every committed run's features and the first blocks' outputs (their
     /// final rows, every draft's logits, the drafts) go to dspark.bin there in order, to replay against a reference.
-    bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, const std::string& dump, std::string& err);
+    bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, const std::string& dump, std::string& err,
+              int dev0 = 0, int peer_dev = -1, void* peer_stream = nullptr);
+#if defined(BASALT_HIP)
+    bool attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err);
+#endif
     bool on() const { return w_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
     int slot_of_visit(int visit) const;
@@ -124,6 +172,12 @@ public:
     /// Enqueues the context keys and values of the forward's `rows` rows (positions pos_d[0..rows), contiguous, on the
     /// device) from the tap. Only fixed addresses: a captured forward may hold it.
     void commit(const int32_t* pos_d, int rows, void* stream);
+#if defined(BASALT_HIP)
+    /// Prompt prefill commit with tap offset (`tap_row_off`), optional sliding-window tail skipping before
+    /// `prompt_end - (window + kDsBlock)`, and optional external tap pointers (defaults to `tap_` when `ext_taps` is null).
+    void commit_prompt(const int32_t* pos_d, int64_t pos0, int rows, int tap_row_off, int64_t prompt_end, void* stream,
+                       const float* const* ext_taps = nullptr);
+#endif
     /// The host's record of the same rows (outside a captured forward).
     void note(int64_t pos0, int rows);
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
@@ -142,9 +196,17 @@ private:
         int64_t cap = 0;
         bool ring = false;
     };
+    static constexpr int kAttBuckets = 6;   ///< power-of-2 split buckets: 1, 2, 4, 8, 16, 32
     void* dev(size_t bytes, bool& ok);
+    void destroy_graphs();
     void stage(int k, int n, void* stream);
-    bool stage_graph(int k, int n, void* stream);
+    void run_full(int n, int bucket, void* stream);
+    bool run_full_graph(int n, int bucket, void* stream);
+#if defined(BASALT_HIP)
+    bool peer_ready() const { return peer_dev_ >= 0 && peer_stream_ != nullptr && w_ != nullptr && w_->peer_ready() && !dump_; }
+    bool use_peer_for(int n) const;
+    void stage_head_peer(int n, void* peer_stream);
+#endif
     const DsparkWeights* w_ = nullptr;
     std::vector<void*> allocs_, pinned_;
     std::vector<Cache> cache_;
@@ -164,22 +226,54 @@ private:
 #endif
     // block
     float *x_ = nullptr, *q_ = nullptr, *qr_ = nullptr, *attn_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr;
+    int32_t* att_tickets_ = nullptr;        ///< inlined last-split merge tickets for gqa_window_attn_dev
     void *act_a_ = nullptr, *act_h_ = nullptr;   ///< the window gemm's bf16 rows: a product's input, SwiGLU's output
     basalt::kernels::wgemm::Workspace ws_;
     int32_t* pos3b_ = nullptr;
     int64_t att_cells_ = 0;
     // head
     float *approx_ = nullptr, *ctx_h_ = nullptr, *ctx_f_ = nullptr, *state_ = nullptr, *latent_ = nullptr;
-    void *hq_ = nullptr, *lat_q_ = nullptr, *head_scr_ = nullptr;   ///< q8_1 draft rows and latents [kDsDrafts], the screen's scratch
+    void *hq_ = nullptr, *lat_q_ = nullptr, *head_scr_ = nullptr;   ///< q8_1 draft rows and latents [kDsDrafts], cached GPU 0 scratch
     int32_t *prev_ = nullptr, *ids_d_ = nullptr;
     uint16_t* w1_row_ = nullptr;            ///< the previous draft's row of the Markov head's w1 (host memory), on the card
     float* conf_d_ = nullptr;
     int32_t* ids_h_ = nullptr;
-    // the block's stages as graphs: the layers' (by layer), the last with the head (by drafts)
-    int32_t *meta_h_ = nullptr, *meta_d_ = nullptr;   ///< {anchor, position} of the block, pinned and on the device
+    int32_t* made_h_ = nullptr;             ///< pinned host copy of meta_d_->made (early-stop count)
+    // single captured graph per (drafts, attention-split bucket)
+    DsMeta *meta_h_ = nullptr, *meta_d_ = nullptr;   ///< {anchor, pos, stop_flag, made, cutoff[]}
+    float cutoff_h_[kDsDrafts] = {};        ///< live policy-probed early-stop thresholds (0 = off)
+    bool has_need_ = false;
     float* frc_ = nullptr;                  ///< the Markov head's context of the block (block inputs copy it)
-    cudaGraphExec_t g_stage_[kDsMaxLayers] = {};
-    cudaGraphExec_t g_head_[kDsBlock] = {};
+    cudaGraphExec_t g_full_[kDsBlock][kAttBuckets] = {};
+    bool g_seen_[kDsBlock][kAttBuckets] = {};
+#if defined(BASALT_HIP)
+    int dev0_ = 0, peer_dev_ = -1;
+    int cu0_ = 0, cu1_ = 0;
+    void* peer_stream_ = nullptr;
+    float* norm_ss_ = nullptr;              ///< fused wgemm norm_pack partial sum-of-squares [256 * 8]
+    int32_t* norm_done_ = nullptr;          ///< fused wgemm norm_pack last-tile arrival counter
+    void* hq_act_ = nullptr;                ///< pre-unpacked DsHeadActRow[kDsDrafts] on GPU 0 (~20 KiB)
+    void* lat_act_ = nullptr;               ///< pre-unpacked DsFoldAct[kDsDrafts] on GPU 0 (2240 B)
+    uint32_t* pick_bar_ = nullptr;          ///< {state, done} 8-CTA fused head_final+markov handshake (16 B)
+    DsPeerTop64* cta_summary_ = nullptr;    ///< 64-CTA fold summaries on GPU 0 (~34 KiB)
+    uint32_t* persist_bar_ = nullptr;       ///< {arrived, gen} for persistent 64-CTA loop on GPU 0
+    float* approx_peer_ = nullptr;
+    void* head_scr_peer_ = nullptr;         ///< cached GPU 1 scratch for GPU 1's tiles1
+    void* hq_peer_ = nullptr;               ///< uncached GPU 1 DsHeadActRow[kDsDrafts] (~20 KiB)
+    void* lat_q_peer_ = nullptr;            ///< uncached GPU 1 slots [kDsDrafts] x 288 B
+    void* hq_peer_cached_ = nullptr;        ///< cached GPU 1 staging copy of hq_peer_ (~20 KiB)
+    void* lat_q_peer_cached_ = nullptr;     ///< cached GPU 1 staging copy of lat_q_peer_ (~2 KiB)
+    uint32_t* lat_cached_seq_ = nullptr;    ///< cached GPU 1 sequence marker for lat_q_peer_cached_
+    DsPeerTop64* cta_summary_peer_ = nullptr;   ///< 64-CTA fold summaries on GPU 1 (~34 KiB)
+    uint32_t* persist_bar_peer_ = nullptr;      ///< {arrived, gen, stop} for persistent 64-CTA loop on GPU 1
+    DsPeerTop64* peer_top64_ = nullptr;     ///< uncached GPU 0 slots [kDsDrafts] x 528 B
+    uint32_t *flag_0to1_ = nullptr, *flag_1to0_ = nullptr;
+    uint32_t *seq_0_sig_ = nullptr, *seq_0_wait_ = nullptr;
+    uint32_t *seq_1_sig_ = nullptr, *seq_1_wait_ = nullptr;
+    int32_t *ticket_0to1_ = nullptr, *ticket_1_ = nullptr;
+    cudaGraphExec_t g_head_peer_[kDsBlock] = {};
+    std::vector<void*> peer_allocs_, uncached_allocs_, uncached_peer_allocs_;
+#endif
     bool graphs_ = true;
     float* conf_h_ = nullptr;
     // the host's record: positions [lo_, hi_) have their context in the caches; a block is in flight

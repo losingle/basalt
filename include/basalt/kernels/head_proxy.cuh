@@ -112,6 +112,45 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
     float (*red)[32] = sh.red;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+#if defined(__HIP_PLATFORM_AMD__)
+    const int row = tile * 32 + lane;
+    const int32_t id = (MAPPED && warp == 0 && row < n_rows) ? __ldg(map + row) : 0;
+    pdl_wait();
+    for (int i = tid; i < N_IN / 4; i += 128) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
+    if (tid < NB) {
+        const int* q = reinterpret_cast<const int*>(x[tid].qs);
+        int sum = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
+        const float d8 = __low2float(x[tid].ds);
+        xdd[tid] = d8;
+        xs[tid] = d8 * (float) sum;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    for (int j = 0; j < NW; ++j) {
+        const uint4 wj = __ldcs(wq + base + (size_t) j * 32);
+        const uint32_t sj = __ldcs(sc + base + (size_t) j * 32);
+        const int w4 = warp * NW + j;
+        const uint32_t ww[4] = {wj.x, wj.y, wj.z, wj.w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int g = 2 * w4 + h;
+            int P = 0;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t v = ww[2 * h + c];
+                const int4 x0 = *reinterpret_cast<const int4*>(&xi[g * 8 + c * 4]);
+                P = DP4A((int) (v & 0x03030303u), x0.x, P);
+                P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
+                P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
+                P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+            }
+            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (sj >> 16) : (sj & 0xffff))));
+            acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
+        }
+    }
+#else
     uint4 w[NW];
     uint32_t s[NW];
 #pragma unroll
@@ -155,6 +194,7 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
             acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
         }
     }
+#endif
     red[warp][lane] = acc;
     __syncthreads();
     if (warp != 0) return;

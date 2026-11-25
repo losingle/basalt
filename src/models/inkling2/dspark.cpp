@@ -22,6 +22,7 @@
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #if defined(BASALT_HIP)
+#include "basalt/models/inkling2/tp2_comm.hpp"
 #include "basalt/prefill/q8_0_hip.hpp"
 #endif
 
@@ -33,8 +34,178 @@
 #include <cstring>
 #include <stdexcept>
 
+namespace basalt::kernels {
+void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
+                         const int32_t* pos_dev, int T, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
+                         int splits_override, int32_t* tickets, float* out, void* stream, bool block = false);
+#if defined(BASALT_HIP)
+namespace wgemm {
+void pack_f16(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream);
+void norm_pack_f16(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);
+void gemm_f16_act(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
+void gemm_f32_act(const Call& c, const float* act, int T, const Workspace& ws, void* stream);
+void gemm_f16_act_norm(const Call& c, const void* act, int T, const Workspace& ws,
+                       const float* norm_w, float norm_eps, void* norm_act_out,
+                       float* norm_ss, int32_t* norm_done, void* stream);
+void gemm_f32_act_norm(const Call& c, const float* act, int T, const Workspace& ws,
+                       const float* norm_w, float norm_eps, void* norm_act_out,
+                       float* norm_ss, int32_t* norm_done, void* stream);
+}  // namespace wgemm
+#endif
+}  // namespace basalt::kernels
+
 namespace basalt::models::inkling2 {
+
+void dspark_markov_step_quant(const float* ctx_h, const float* ctx_f, const float* bias, const uint16_t* w_sp,
+                              const uint16_t* w1_row, const float* state_in, float* state_out, float* latent,
+                              void* lat_q, void* peer_lat_q, int32_t* ticket_0to1, uint32_t* seq_0_sig,
+                              uint32_t* flag_0to1, const int32_t* stop_flag, void* stream);
+void dspark_head_pick_es(const DsHead& h, const void* hq, const void* latq, const float* approx, int i, int n_drafts,
+                         void* scratch, int32_t* prev, int32_t* ids, float* conf, const uint16_t* w1,
+                         uint16_t* w1_row, int32_t* stop_flag, int32_t* made, const float* cutoff, void* stream);
+#if defined(BASALT_HIP)
+void dspark_block_inputs_norm_f16(const uint16_t* embedding, const int32_t* meta, const float* embed_norm, float eps,
+                                  const float* mask, int block, float* x, int32_t* pos3, int32_t* prev, float* state,
+                                  const float* fr, int fr_cap, float* fr_out, const uint16_t* w1, uint16_t* w1_row,
+                                  const float* attn_norm0, void* act_a_f16, void* stream);
+void dspark_final_norm_quant_hq(const float* x, const float* norm_w, float eps, int rows, float* h, void* hq,
+                                void* hq_act, void* hq_act_peer, int32_t* ticket_0to1, uint32_t* seq_0_sig,
+                                uint32_t* flag_0to1, void* stream);
+void dspark_markov_ctx_fused(const float* hd, const float* frc, const uint16_t* w_h, const uint16_t* w_f,
+                             float* ctx_h, float* ctx_f, int n_rows, void* stream);
+void dspark_markov_step_quant_hip(const float* ctx_h, const float* ctx_f, const float* bias, const uint16_t* w_sp,
+                                  const uint16_t* w1_row, const float* state_in, float* state_out, float* latent,
+                                  void* lat_q, void* lat_act, void* peer_lat_act, int32_t* ticket_0to1,
+                                  uint32_t* seq_0_sig, uint32_t* flag_0to1, const int32_t* stop_flag, void* stream);
+void dspark_head_step_reduce_hip(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard,
+                                 const void* lat_act, const float* approx_shard, float cap, int64_t n_vocab,
+                                 int tile_offset, int n_local_tiles, void* head_soa_dst, const int32_t* stop_flag,
+                                 int& out_grid_g, void* stream);
+void dspark_head_step_peer_reduce_hip(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard,
+                                      const void* lat_act_peer, void* lat_act_cached, uint32_t* lat_cached_seq,
+                                      const float* approx_shard, float cap, int64_t n_vocab, int tile_offset,
+                                      int n_local_tiles, void* head_soa_local, void* peer_top64_dst,
+                                      int32_t* ticket_1, uint32_t* seq_1_wait, const uint32_t* flag_0to1,
+                                      uint32_t* seq_1_sig, uint32_t* flag_1to0, void* stream);
+void dspark_head_final_reduce_hip(const DsHead& h, const void* hq, const void* latq, int i, int n_drafts,
+                                  int grid_g, const void* head_soa, const void* peer_top64, uint32_t* seq_0_wait,
+                                  const uint32_t* flag_1to0, int32_t* prev, int32_t* ids, float* conf,
+                                  const uint16_t* w1, uint16_t* w1_row, int32_t* stop_flag, int32_t* made,
+                                  const float* cutoff, bool fuse_next_markov, const float* next_ctx_h,
+                                  const float* ctx_f, const float* rnn_b, const uint16_t* w_sp,
+                                  const float* next_state_in, float* next_state_out, float* latent, void* next_lat_q,
+                                  void* next_lat_act, void* next_peer_lat_act, int32_t* ticket_0to1,
+                                  uint32_t* seq_0_sig, uint32_t* flag_0to1, uint32_t* pick_bar, void* stream);
+void dspark_quantize_unpack_hq(const float* hd, int rows, void* hq, void* hq_act, void* hq_act_peer,
+                               int32_t* ticket_0to1, uint32_t* seq_0_sig, uint32_t* flag_0to1, void* stream);
+void dspark_head_base_prepacked(const void* head_sc, int64_t layout_n_rows, const void* hq_act, int rows,
+                                int n_local_tiles, float* approx, void* stream);
+void dspark_draft_loop_fused(const DsHead& h, const float* ctx_h, const float* ctx_f, const float* rnn_b,
+                             const uint16_t* w_sp, const uint16_t* w1, uint16_t* w1_row, float* state, float* latent,
+                             const void* hq, void* lat_q, void* peer_lat_q, const float* approx, int n_drafts,
+                             int tiles0, void* cta_summary, uint32_t* persist_bar, const void* peer_top64,
+                             int32_t* ticket_0to1, uint32_t* seq_0_sig, uint32_t* flag_0to1, uint32_t* seq_0_wait,
+                             const uint32_t* flag_1to0, int32_t* prev, int32_t* ids, float* conf,
+                             int32_t* stop_flag, int32_t* made, const float* cutoff, int grid_ctas, void* stream);
+void dspark_draft_loop_peer_fused(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard,
+                                  const void* latq_peer, void* latq_cached, const float* approx_shard, float cap,
+                                  int64_t n_vocab, int n_drafts, int tile_offset, int n_local_tiles,
+                                  void* cta_summary_peer, uint32_t* persist_bar_peer, void* peer_top64_dst,
+                                  uint32_t* seq_1_wait, const uint32_t* flag_0to1, uint32_t* seq_1_sig,
+                                  uint32_t* flag_1to0, int grid_ctas, void* stream);
+void dspark_p2p_wait_copy(uint32_t* seq_d, const uint32_t* my_flag, const void* src_uncached, void* dst_cached,
+                          size_t bytes, void* stream);
+void dspark_head_step_shard_es(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard,
+                               const void* latq, const float* approx_shard, float cap, int64_t n_vocab,
+                               int tile_offset, int n_local_tiles, void* head_scr_dst,
+                               const int32_t* stop_flag, void* stream);
+void dspark_head_step_peer_fused(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard,
+                                 const void* latq_peer, void* latq_cached, uint32_t* lat_cached_seq,
+                                 const float* approx_shard, float cap, int64_t n_vocab,
+                                 int tile_offset, int n_local_tiles, void* head_scr_local, void* peer_top64_dst,
+                                 int32_t* ticket_1, uint32_t* seq_1_wait, const uint32_t* flag_0to1,
+                                 uint32_t* seq_1_sig, uint32_t* flag_1to0, void* stream);
+void dspark_head_final_peer_fused(const DsHead& h, const void* hq, const void* latq, int i, int n_drafts,
+                                  int tiles0, const void* scratch0, const void* peer_top64,
+                                  uint32_t* seq_0_wait, const uint32_t* flag_1to0, int32_t* prev,
+                                  int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row,
+                                  int32_t* stop_flag, int32_t* made, const float* cutoff, void* stream);
+#endif
+
 namespace {
+
+#if defined(BASALT_HIP)
+int peer_step_min_n() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_PEER_STEP_MIN_N");
+        return e ? std::max(0, std::atoi(e)) : 1;
+    }();
+    return v;
+}
+
+bool dspark_persist_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_PERSIST");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
+
+bool dspark_fuse_markov_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_FUSE_MARKOV");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+bool dspark_fuse_step_final_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_FUSE_STEP_FINAL");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+int query_cu_count(int dev) {
+    int mp = 0;
+    if (dev < 0 || cudaDeviceGetAttribute(&mp, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || mp <= 0)
+        return 0;
+    // On RDNA3/4 (e.g. gfx1201 R9700), ROCm reports WGP count (32) rather than CU count (64), while each WGP
+    // hosts >= 2 co-resident 512-thread CTAs (7 KiB LDS, <=109 VGPR -> 8 waves/SIMD <= 1536 VGPRs).
+    int max_t = 0, max_sh = 0;
+    const bool t_ok = hipDeviceGetAttribute(&max_t, hipDeviceAttributeMaxThreadsPerMultiProcessor, dev) == hipSuccess;
+    const bool s_ok = cudaDeviceGetAttribute(&max_sh, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess;
+    const int per_mp = (t_ok && s_ok && max_t >= 1024 && max_sh >= 16384) ? 2 : 1;
+    return mp * per_mp;
+}
+#endif
+
+bool early_stop_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_EARLY_STOP");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+bool dspark_graphs_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_DSPARK_NO_GRAPHS");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    return v;
+}
+
+// Map chunk count (32 cells/chunk) onto split buckets {1, 2, 4, 8, 16}:
+// on 64 CUs with 8 KV heads, gx=8 is 1 full wave (64 CTAs), gx=16 is 2 waves (128 CTAs).
+int att_splits_bucket(int64_t chunks) {
+    if (chunks <= 1) return 0;     // gx = 1 (direct register output, no merge kernel)
+    if (chunks <= 2) return 1;     // gx = 2
+    if (chunks <= 4) return 2;     // gx = 4
+    if (chunks <= 16) return 3;    // gx = 8  (<= 512 cells, 1 full wave)
+    return 4;                      // gx = 16 (> 512 cells, 2 full waves)
+}
 
 namespace bk = basalt::kernels;
 
@@ -98,6 +269,15 @@ uint64_t dspark_ws_bytes(const DsparkGeometry& d) {
 // ---- weights --------------------------------------------------------------------------------------------------------------
 
 DsparkWeights::~DsparkWeights() {
+#if defined(BASALT_HIP)
+    if (peer_dev_ >= 0 && !peer_allocs_.empty()) {
+        int prev = 0;
+        cudaGetDevice(&prev);
+        cudaSetDevice(peer_dev_);
+        for (void* p : peer_allocs_) cudaFree(p);
+        cudaSetDevice(prev);
+    }
+#endif
     for (void* p : allocs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -183,6 +363,24 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     auto q8 = [&](const std::string& name, uint64_t rows, uint64_t n_in) {
         return load(name, kTypeBF16, rows * n_in, core::Conv::Bf16ToQ8_0, q8_bytes(rows, n_in));
     };
+    auto q8_into = [&](const std::string& name, uint64_t rows, uint64_t n_in, void* dst) {
+        if (!ok) return;
+        const TensorRef* t = pack.find(name);
+        const uint64_t want = rows * n_in * 2;
+        if (!t || t->type != kTypeBF16 || t->bytes != want) {
+            err = name + (t ? " has another type or size" : " is missing");
+            ok = false;
+            return;
+        }
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = dst;
+        it.device = device;
+        it.conv = core::Conv::Bf16ToQ8_0;
+        reads.add(it);
+    };
     w->layer.assign((size_t) d.n_layers, DsparkLayer{});
     for (int l = 0; l < d.n_layers; ++l) {
         DsparkLayer& L = w->layer[(size_t) l];
@@ -192,8 +390,12 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
         L.wk = q8(b + "attn_k.weight", kKV, kE);
         L.wv = q8(b + "attn_v.weight", kKV, kE);
         L.wo = q8(b + "attn_output.weight", kE, kQ);
-        L.k_ctx = q8(b + "attn_k_ctx.weight", kKV, kE);
-        L.v_ctx = q8(b + "attn_v_ctx.weight", kKV, kE);
+        const size_t kv_half = (size_t) q8_bytes(kKV, kE);
+        L.kv_ctx = w->dev(2 * kv_half, ok);
+        L.k_ctx = L.kv_ctx;
+        L.v_ctx = L.kv_ctx ? static_cast<uint8_t*>(L.kv_ctx) + kv_half : nullptr;
+        q8_into(b + "attn_k_ctx.weight", kKV, kE, L.k_ctx);
+        q8_into(b + "attn_v_ctx.weight", kKV, kE, L.v_ctx);
         L.gate = q8(b + "ffn_gate.weight", (uint64_t) d.n_ff, kE);
         L.up = q8(b + "ffn_up.weight", (uint64_t) d.n_ff, kE);
         L.down = q8(b + "ffn_down.weight", kE, (uint64_t) d.n_ff);
@@ -209,9 +411,20 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     w->mask = f32("dspark.mask_embed", kE);
     w->norm = f32("dspark.norm.weight", kE);
     w->markov_norm = f32("dspark.markov.dflare_norm.weight", kE);
-    {   // the Markov head's token rows in mapped host memory: a step reads the previous draft's row
+    bool w1_host = true;
+    {   // the Markov head's token rows: in device VRAM on HIP when ample VRAM is free, else mapped host memory
         const uint64_t n = (uint64_t) g.n_vocab * kDsRank;
-        w->w1 = (uint16_t*) load("dspark.markov.w1.weight", kTypeBF16, n, core::Conv::Copy, n * 2, true);
+#if defined(BASALT_HIP)
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice(device) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b > (20ull << 30)) {
+            w1_host = false;
+        }
+        cudaSetDevice(prev_dev);
+#endif
+        w->w1 = (uint16_t*) load("dspark.markov.w1.weight", kTypeBF16, n, core::Conv::Copy, n * 2, w1_host);
     }
     w->rnn_w = bf16("dspark.markov.rnn.weight", (uint64_t) kDsRnn * (2 * kDsRank + 2 * kE));
     w->rnn_b = f32("dspark.markov.rnn.bias", kDsRnn);
@@ -228,9 +441,9 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     w->fold_sc = w->dev(dspark_screen_bytes(kDsRank, g.n_vocab), ok);
     if (!ok) return fail("out of device memory");
     basalt::log::info("basalt inkling2", "drafter: DSpark, %d layers reading target visits %d, %d, %d, %.2f GiB on the GPU (NVFP4 block products, Q8_0 context projections, the screen's copies), "
-                      "%.0f MB of token rows in host memory",
+                      "%.0f MB of token rows in %s memory",
                       d.n_layers, d.targets[0], d.targets[1], d.targets[2], (double) w->bytes() / (double) (1ull << 30),
-                      (double) g.n_vocab * kDsRank * 2 / 1e6);
+                      (double) g.n_vocab * kDsRank * 2 / 1e6, w1_host ? "host" : "GPU");
     out = std::move(w);
     return {};
 }
@@ -286,6 +499,78 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
     return {};
 }
 
+#if defined(BASALT_HIP)
+model::Result DsparkWeights::init_peer(int dev0, int dev1) {
+    if (!finished_ || peer_ready() || dev1 < 0 || dev1 == dev0) return {};
+    const int n_tiles = (int) ((n_vocab + 31) / 32);
+    if (n_tiles < 2) return {};
+    int prev = 0;
+    cudaGetDevice(&prev);
+    int c01 = 0, c10 = 0;
+    if (cudaDeviceCanAccessPeer(&c01, dev0, dev1) != cudaSuccess || cudaDeviceCanAccessPeer(&c10, dev1, dev0) != cudaSuccess ||
+        !c01 || !c10) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    if (cudaSetDevice(dev0) == cudaSuccess) {
+        (void) cudaDeviceEnablePeerAccess(dev1, 0);
+        (void) cudaGetLastError();
+    }
+    if (cudaSetDevice(dev1) == cudaSuccess) {
+        (void) cudaDeviceEnablePeerAccess(dev0, 0);
+        (void) cudaGetLastError();
+    }
+    const int t0 = n_tiles / 2, t1 = n_tiles - t0;
+    const size_t hs_bytes = dspark_screen_bytes(kE, (int64_t) t1 * 32);
+    const size_t fs_bytes = dspark_screen_bytes(kDsRank, (int64_t) t1 * 32);
+    const size_t fbp_bytes = (size_t) t1 * 32 * sizeof(float);
+
+    void *hs_p = nullptr, *fs_p = nullptr;
+    float* fbp_p = nullptr;
+    if (cudaSetDevice(dev1) != cudaSuccess || cudaMalloc(&hs_p, hs_bytes) != cudaSuccess ||
+        cudaMalloc(&fs_p, fs_bytes) != cudaSuccess || cudaMalloc(&fbp_p, fbp_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (hs_p) cudaFree(hs_p);
+        if (fs_p) cudaFree(fs_p);
+        if (fbp_p) cudaFree(fbp_p);
+        cudaSetDevice(prev);
+        return {model::Status::Error, "inkling2: out of peer device memory for DSpark screen"};
+    }
+
+    size_t wq_off = 0, wq_b = 0, sc_src = 0, sc_dst = 0, sc_b = 0;
+    dspark_screen_split_offsets(kE, n_vocab, t0, t1, wq_off, wq_b, sc_src, sc_dst, sc_b);
+    bool copy_ok =
+        cudaMemcpyPeerAsync((char*) hs_p, dev1, (const char*) head_sc + wq_off, dev0, wq_b, nullptr) == cudaSuccess &&
+        cudaMemcpyPeerAsync((char*) hs_p + sc_dst, dev1, (const char*) head_sc + sc_src, dev0, sc_b, nullptr) == cudaSuccess;
+
+    dspark_screen_split_offsets(kDsRank, n_vocab, t0, t1, wq_off, wq_b, sc_src, sc_dst, sc_b);
+    copy_ok = copy_ok &&
+              cudaMemcpyPeerAsync((char*) fs_p, dev1, (const char*) fold_sc + wq_off, dev0, wq_b, nullptr) == cudaSuccess &&
+              cudaMemcpyPeerAsync((char*) fs_p + sc_dst, dev1, (const char*) fold_sc + sc_src, dev0, sc_b, nullptr) == cudaSuccess &&
+              cudaMemcpyPeerAsync(fbp_p, dev1, fold_bp + (size_t) t0 * 32, dev0, fbp_bytes, nullptr) == cudaSuccess &&
+              cudaDeviceSynchronize() == cudaSuccess;
+    cudaSetDevice(prev);
+    if (!copy_ok) {
+        cudaSetDevice(dev1);
+        cudaFree(hs_p);
+        cudaFree(fs_p);
+        cudaFree(fbp_p);
+        cudaSetDevice(prev);
+        return {model::Status::Error, "inkling2: copying DSpark peer screen failed"};
+    }
+    peer_dev_ = dev1;
+    tiles0_ = t0;
+    tiles1_ = t1;
+    head_sc_peer_ = hs_p;
+    fold_sc_peer_ = fs_p;
+    fold_bp_peer_ = fbp_p;
+    peer_allocs_.push_back(hs_p);
+    peer_allocs_.push_back(fs_p);
+    peer_allocs_.push_back(fbp_p);
+    return {};
+}
+#endif
+
 DsHead DsparkWeights::head_args() const {
     DsHead h;
     h.head = head;
@@ -323,11 +608,39 @@ uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows) {
 
 // ---- the session's hook ---------------------------------------------------------------------------------------------------
 
+void DsparkHook::destroy_graphs() {
+#if defined(BASALT_HIP)
+    if (peer_dev_ >= 0) {
+        int prev = 0;
+        cudaGetDevice(&prev);
+        cudaSetDevice(peer_dev_);
+        if (peer_stream_) cudaStreamSynchronize((cudaStream_t) peer_stream_);
+        for (cudaGraphExec_t& g : g_head_peer_) {
+            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        }
+        cudaSetDevice(prev);
+    }
+#endif
+    for (int i = 0; i < kDsBlock; ++i)
+        for (int b = 0; b < kAttBuckets; ++b) {
+            if (g_full_[i][b]) { cudaGraphExecDestroy(g_full_[i][b]); g_full_[i][b] = nullptr; }
+            g_seen_[i][b] = false;
+        }
+}
+
 DsparkHook::~DsparkHook() {
-    for (cudaGraphExec_t g : g_stage_)
-        if (g) cudaGraphExecDestroy(g);
-    for (cudaGraphExec_t g : g_head_)
-        if (g) cudaGraphExecDestroy(g);
+    destroy_graphs();
+#if defined(BASALT_HIP)
+    if (peer_dev_ >= 0) {
+        int prev = 0;
+        cudaGetDevice(&prev);
+        cudaSetDevice(peer_dev_);
+        for (void* p : uncached_peer_allocs_) tp2_free_dev(p);
+        for (void* p : peer_allocs_) cudaFree(p);
+        cudaSetDevice(prev);
+    }
+    for (void* p : uncached_allocs_) tp2_free_dev(p);
+#endif
     if (dump_) {
         basalt::log::info("basalt inkling2", "--diag-dump: %lld drafts, %lld screened picks differ from the exact head's",
                           (long long) dump_drafts_, (long long) dump_differ_);
@@ -349,7 +662,7 @@ void* DsparkHook::dev(size_t bytes, bool& ok) {
 }
 
 bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, const std::string& dump,
-                      std::string& err) {
+                      std::string& err, int dev0, int peer_dev, void* peer_stream) {
     if (!w) return true;
     const DsparkGeometry& d = w->geo;
     const size_t E = kE, V = (size_t) w->n_vocab, ff = (size_t) d.n_ff, R = kDsBlock;
@@ -403,6 +716,7 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     pos3b_ = (int32_t*) dev(R * 3 * 4, ok);
     att_cells_ = std::max(ring_cells(d), full_cells(context));
     att_scr_ = f(bk::gqa_decode_scratch_floats(att_cells_, kDsBlock, kHeads, kHeadDim));
+    att_tickets_ = (int32_t*) dev(32 * 4, ok);
     approx_ = f((size_t) kDsDrafts * dspark_screen_rows((int64_t) V));
     hq_ = dev(bk::native_q8_1_bytes(kE, kDsDrafts), ok);
     ctx_h_ = f((size_t) kDsDrafts * kDsRnn);
@@ -410,20 +724,44 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     state_ = f(2 * kDsRank);
     latent_ = f(kDsRank);
     lat_q_ = dev(bk::native_q8_1_bytes(kDsRank, kDsDrafts), ok);
-    head_scr_ = dev(dspark_head_scratch_bytes((int64_t) V), ok);
+    // Always keep head_scr_ in normal cached GPU 0 VRAM (never uncached!); >= 72 KiB fits 128-CTA SoA summaries too.
+    head_scr_ = dev(std::max(dspark_head_scratch_bytes((int64_t) V), (size_t) 73728), ok);
+#if defined(BASALT_HIP)
+    dev0_ = dev0;
+    cu0_ = query_cu_count(dev0_);
+    norm_ss_ = f(256 * 8);
+    norm_done_ = (int32_t*) dev(16, ok);
+    hq_act_ = dev((size_t) kDsDrafts * sizeof(DsHeadActRow), ok);
+    lat_act_ = dev((size_t) kDsDrafts * sizeof(DsFoldAct), ok);
+    pick_bar_ = (uint32_t*) dev(4 * sizeof(uint32_t), ok);
+    cta_summary_ = (DsPeerTop64*) dev(64 * sizeof(DsPeerTop64), ok);
+    persist_bar_ = (uint32_t*) dev(4 * sizeof(uint32_t), ok);
+#else
+    (void) dev0;
+    (void) peer_dev;
+    (void) peer_stream;
+#endif
     prev_ = (int32_t*) dev(4, ok);
     w1_row_ = (uint16_t*) dev(kDsRank * 2, ok);
     ids_d_ = (int32_t*) dev(kDsBlock * 4, ok);
     conf_d_ = f(kDsBlock);
     frc_ = f(E);
-    meta_d_ = (int32_t*) dev(2 * 4, ok);
-    if (ok && cudaMallocHost((void**) &meta_h_, 2 * 4) != cudaSuccess) ok = false;
-    if (meta_h_) pinned_.push_back(meta_h_);
+    meta_d_ = (DsMeta*) dev(sizeof(DsMeta), ok);
+    if (ok && cudaMallocHost((void**) &meta_h_, sizeof(DsMeta)) != cudaSuccess) ok = false;
+    if (meta_h_) {
+        std::memset(meta_h_, 0, sizeof(DsMeta));
+        pinned_.push_back(meta_h_);
+    }
     if (ok && (cudaMallocHost((void**) &ids_h_, kDsBlock * 4) != cudaSuccess ||
-               cudaMallocHost((void**) &conf_h_, kDsBlock * 4) != cudaSuccess))
+               cudaMallocHost((void**) &conf_h_, kDsBlock * 4) != cudaSuccess ||
+               cudaMallocHost((void**) &made_h_, sizeof(int32_t)) != cudaSuccess))
         ok = false;
     if (ids_h_) pinned_.push_back(ids_h_);
     if (conf_h_) pinned_.push_back(conf_h_);
+    if (made_h_) {
+        *made_h_ = 0;
+        pinned_.push_back(made_h_);
+    }
     if (!dump.empty()) {
         dump_logits_ = f((size_t) kDsDrafts * V);
         const std::string path = dump + "/dspark.bin";
@@ -435,8 +773,121 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
         return false;
     }
     w_ = w;
+#if defined(BASALT_HIP)
+    if (!attach_peer(dev0, peer_dev, peer_stream, err)) return false;
+#endif
     return true;
 }
+
+#if defined(BASALT_HIP)
+bool DsparkHook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err) {
+    if (!w_ || !w_->peer_ready() || dump_ || peer_dev < 0 || !peer_stream || peer_ready()) return true;
+    dev0_ = dev0;
+    destroy_graphs();
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(dev0_);
+
+    bool ok = true;
+    std::vector<void*> new_dev0, new_unc0, new_dev1, new_unc1;
+    auto alloc0 = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) { ok = false; return nullptr; }
+        cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        new_dev0.push_back(p);
+        return p;
+    };
+    auto unc0 = [&](size_t bytes) -> void* {
+        void* p = ok ? tp2_alloc_uncached(std::max<size_t>(bytes, 16)) : nullptr;
+        if (!p) { ok = false; return nullptr; }
+        cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        new_unc0.push_back(p);
+        return p;
+    };
+
+    DsPeerTop64* p_top64 = (DsPeerTop64*) unc0((size_t) kDsDrafts * sizeof(DsPeerTop64));
+    uint32_t* f_1to0 = (uint32_t*) unc0(64);
+    uint32_t* s0_sig = (uint32_t*) alloc0(16);
+    uint32_t* s0_wait = (uint32_t*) alloc0(16);
+    int32_t* t_0to1 = (int32_t*) alloc0(16);
+
+    cudaSetDevice(peer_dev);
+    auto alloc1 = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) { ok = false; return nullptr; }
+        cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        new_dev1.push_back(p);
+        return p;
+    };
+    auto unc1 = [&](size_t bytes) -> void* {
+        void* p = ok ? tp2_alloc_uncached(std::max<size_t>(bytes, 16)) : nullptr;
+        if (!p) { ok = false; return nullptr; }
+        cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        new_unc1.push_back(p);
+        return p;
+    };
+
+    float* ap_p = (float*) alloc1((size_t) kDsDrafts * (size_t) w_->tiles1() * 32 * sizeof(float));
+    void* hscr_p = alloc1(std::max(dspark_head_scratch_bytes((int64_t) w_->tiles1() * 32), (size_t) 73728));
+    const size_t hq_peer_bytes = std::max(bk::native_q8_1_bytes(kE, kDsDrafts), (size_t) kDsDrafts * sizeof(DsHeadActRow));
+    const size_t lq_peer_bytes = std::max(bk::native_q8_1_bytes(kDsRank, kDsDrafts), (size_t) kDsDrafts * sizeof(DsFoldAct));
+    void* hq_p = unc1(hq_peer_bytes);
+    void* lq_p = unc1(lq_peer_bytes);
+    void* hq_pc = alloc1(hq_peer_bytes);
+    void* lq_pc = alloc1(lq_peer_bytes);
+    uint32_t* lq_cseq = (uint32_t*) alloc1(16);
+    DsPeerTop64* csum_p = (DsPeerTop64*) alloc1(64 * sizeof(DsPeerTop64));
+    uint32_t* pbar_p = (uint32_t*) alloc1(16);
+    uint32_t* f_0to1 = (uint32_t*) unc1(64);
+    uint32_t* s1_sig = (uint32_t*) alloc1(16);
+    uint32_t* s1_wait = (uint32_t*) alloc1(16);
+    int32_t* t_1 = (int32_t*) alloc1(16);
+
+    if (!ok) {
+        for (void* p : new_unc1) tp2_free_dev(p);
+        for (void* p : new_dev1) cudaFree(p);
+        cudaSetDevice(dev0_);
+        for (void* p : new_unc0) tp2_free_dev(p);
+        for (void* p : new_dev0) cudaFree(p);
+        cudaSetDevice(prev);
+        err = "out of device memory for DSpark peer head";
+        return false;
+    }
+    cudaSetDevice(prev);
+
+    for (void* p : new_dev0) allocs_.push_back(p);
+    for (void* p : new_unc0) uncached_allocs_.push_back(p);
+    for (void* p : new_dev1) peer_allocs_.push_back(p);
+    for (void* p : new_unc1) uncached_peer_allocs_.push_back(p);
+
+    peer_top64_ = p_top64;
+    flag_1to0_ = f_1to0;
+    seq_0_sig_ = s0_sig;
+    seq_0_wait_ = s0_wait;
+    ticket_0to1_ = t_0to1;
+    approx_peer_ = ap_p;
+    head_scr_peer_ = hscr_p;
+    hq_peer_ = hq_p;
+    lat_q_peer_ = lq_p;
+    hq_peer_cached_ = hq_pc;
+    lat_q_peer_cached_ = lq_pc;
+    lat_cached_seq_ = lq_cseq;
+    cta_summary_peer_ = csum_p;
+    persist_bar_peer_ = pbar_p;
+    flag_0to1_ = f_0to1;
+    seq_1_sig_ = s1_sig;
+    seq_1_wait_ = s1_wait;
+    ticket_1_ = t_1;
+    peer_dev_ = peer_dev;
+    cu1_ = query_cu_count(peer_dev_);
+    peer_stream_ = peer_stream;
+    return true;
+}
+
+bool DsparkHook::use_peer_for(int n) const {
+    return peer_ready() && n >= peer_step_min_n();
+}
+#endif
 
 int DsparkHook::slot_of_visit(int visit) const {
     return w_ && visit >= 0 && visit < (int) slot_.size() ? slot_[(size_t) visit] : -1;
@@ -451,25 +902,6 @@ void DsparkHook::commit(const int32_t* pos_d, int rows, void* stream) {
     ma.norm[kDsMixes - 1] = w_->markov_norm;
     ma.eps = d.rms_eps;
     const bk::RopeSpec rope = rope_of(d);
-#if defined(BASALT_HIP)
-    if (rows > kSlice && commit_batch_ > kSlice) {
-        for (int r0 = 0; r0 < rows; r0 += commit_batch_) {
-            const int n = std::min(commit_batch_, rows - r0);
-            dspark_mix(tap_ + (size_t) r0 * kE, (int64_t) tap_rows_ * kE, n, ma, mix_, (int64_t) commit_batch_ * kE,
-                       pos_d + r0, fr_, kFrRing, pos3_, stream);
-            for (int l = 0; l < d.n_layers; ++l) {
-                const DsparkLayer& L = w_->layer[(size_t) l];
-                const Cache& c = cache_[(size_t) l];
-                basalt::prefill::q8hip::f32_to_fp16(mix_ + (size_t) l * commit_batch_ * kE, act_fp16_, (int64_t) n * kE, stream);
-                basalt::prefill::q8hip::gemm(act_fp16_, (const uint8_t*) L.k_ctx, kb_, n, kKV, kE, stream);
-                basalt::prefill::q8hip::gemm(act_fp16_, (const uint8_t*) L.v_ctx, vb_, n, kKV, kE, stream);
-                bk::attn_qk_prepare(nullptr, kb_, vb_, nullptr, L.k_ctx_norm, d.rms_eps, rope, pos3_, n, 0, kKvHeads,
-                                    nullptr, c.k, c.v, 0, stream, kHeadDim, false, c.cap, pos_d + r0);
-            }
-        }
-        return;
-    }
-#endif
     for (int r0 = 0; r0 < rows; r0 += kSlice) {
         const int n = std::min(kSlice, rows - r0);
         dspark_mix(tap_ + (size_t) r0 * kE, (int64_t) tap_rows_ * kE, n, ma, mix_, (int64_t) kSlice * kE, pos_d + r0, fr_, kFrRing,
@@ -478,13 +910,70 @@ void DsparkHook::commit(const int32_t* pos_d, int rows, void* stream) {
             const DsparkLayer& L = w_->layer[(size_t) l];
             const Cache& c = cache_[(size_t) l];
             bk::native_quantize_q8_1(mix_ + (size_t) l * kSlice * kE, act_, kE, n, stream);
-            bk::native_q8_0_mmvq(L.k_ctx, act_, kb_, kE, kKV, n, stream);
-            bk::native_q8_0_mmvq(L.v_ctx, act_, vb_, kE, kKV, n, stream);
+            bk::Q80Segments seg;
+            seg.n = 2;
+            seg.row0[0] = 0;
+            seg.n_out[0] = kKV;
+            seg.x[0] = act_;
+            seg.y[0] = kb_;
+            seg.row0[1] = kKV;
+            seg.n_out[1] = kKV;
+            seg.x[1] = act_;
+            seg.y[1] = vb_;
+            bk::native_q8_0_mmvq_segments(L.kv_ctx, seg, kE, n, stream);
             bk::attn_qk_prepare(nullptr, kb_, vb_, nullptr, L.k_ctx_norm, d.rms_eps, rope, pos3_, n, 0, kKvHeads, nullptr, c.k, c.v,
                                 0, stream, kHeadDim, false, c.cap, pos_d + r0);
         }
     }
 }
+
+#if defined(BASALT_HIP)
+void DsparkHook::commit_prompt(const int32_t* pos_d, int64_t pos0, int rows, int tap_row_off, int64_t prompt_end,
+                               void* stream, const float* const* ext_taps) {
+    if (!w_ || rows <= 0) return;
+    if ((rows <= kSlice && tap_row_off == 0) || commit_batch_ <= kSlice) {
+        // Fallback when commit_batch_ is tiny (should not occur on prompt path where tap_rows >= kPromptChunk).
+        commit(pos_d, rows, stream);
+        return;
+    }
+    const DsparkGeometry& d = w_->geo;
+    DsMixArgs ma;
+    ma.alpha = w_->alpha;
+    for (int l = 0; l < d.n_layers; ++l) ma.norm[l] = w_->layer[(size_t) l].dflare_norm;
+    ma.norm[kDsMixes - 1] = w_->markov_norm;
+    ma.eps = d.rms_eps;
+    const bk::RopeSpec rope = rope_of(d);
+    const char* q8_env = std::getenv("BASALT_Q8_PREFILL_I8");
+    const bool use_i8 = (q8_env && q8_env[0] == '1' && q8_env[1] == '\0');
+    const int64_t swa_keep_from = (!dump_ && prompt_end > 0) ? (prompt_end - (int64_t) (d.window + kDsBlock)) : -1;
+    (void) ext_taps;
+    for (int r0 = 0; r0 < rows; r0 += commit_batch_) {
+        const int n = std::min(commit_batch_, rows - r0);
+        const int64_t batch_end = pos0 + r0 + n;
+        dspark_mix(tap_ + (size_t) (tap_row_off + r0) * kE, (int64_t) tap_rows_ * kE, n, ma, mix_,
+                   (int64_t) commit_batch_ * kE, pos_d + r0, fr_, kFrRing, pos3_, stream);
+        for (int l = 0; l < d.n_layers; ++l) {
+            const DsparkLayer& L = w_->layer[(size_t) l];
+            const Cache& c = cache_[(size_t) l];
+            if (c.ring && swa_keep_from > 0 && batch_end <= swa_keep_from) continue;
+            if (use_i8) {
+                int8_t* aq = reinterpret_cast<int8_t*>(act_fp16_);
+                uint16_t* ad = reinterpret_cast<uint16_t*>(
+                    reinterpret_cast<uint8_t*>(aq) + (((size_t) n * kE + 15u) & ~static_cast<size_t>(15u)));
+                basalt::prefill::q8hip::f32_to_q8_soa(mix_ + (size_t) l * commit_batch_ * kE, aq, ad, n, kE, stream);
+                basalt::prefill::q8hip::gemm_q8(aq, ad, (const uint8_t*) L.k_ctx, kb_, n, kKV, kE, stream);
+                basalt::prefill::q8hip::gemm_q8(aq, ad, (const uint8_t*) L.v_ctx, vb_, n, kKV, kE, stream);
+            } else {
+                basalt::prefill::q8hip::f32_to_fp16(mix_ + (size_t) l * commit_batch_ * kE, act_fp16_, (int64_t) n * kE, stream);
+                basalt::prefill::q8hip::gemm(act_fp16_, (const uint8_t*) L.k_ctx, kb_, n, kKV, kE, stream);
+                basalt::prefill::q8hip::gemm(act_fp16_, (const uint8_t*) L.v_ctx, vb_, n, kKV, kE, stream);
+            }
+            bk::attn_qk_prepare(nullptr, kb_, vb_, nullptr, L.k_ctx_norm, d.rms_eps, rope, pos3_, n, 0, kKvHeads,
+                                nullptr, c.k, c.v, 0, stream, kHeadDim, false, c.cap, pos_d + r0);
+        }
+    }
+}
+#endif
 
 void DsparkHook::note(int64_t pos0, int rows) {
     if (!w_ || rows <= 0) return;
@@ -514,8 +1003,21 @@ void DsparkHook::stage(int k, int n, void* stream) {
     bk::PdlScope pdl(true);   // each kernel may start while the one before it finishes: a product stages its first weights
     const DsparkWeights& w = *w_;
     const DsparkGeometry& d = w.geo;
-    if (k == 0) dspark_block_inputs(w.embedding, meta_d_, w.embed_norm, d.rms_eps, w.mask, kDsBlock, x_, pos3b_, prev_, state_, fr_,
-                                    kFrRing, frc_, w.w1, w1_row_, stream);
+    if (k == 0) {
+#if defined(BASALT_HIP)
+        if (!dump_) {
+            dspark_block_inputs_norm_f16(w.embedding, &meta_d_->anchor, w.embed_norm, d.rms_eps, w.mask, kDsBlock, x_,
+                                         pos3b_, prev_, state_, fr_, kFrRing, frc_, w.w1, w1_row_,
+                                         w.layer[0].attn_norm, act_a_, stream);
+        } else {
+            dspark_block_inputs(w.embedding, &meta_d_->anchor, w.embed_norm, d.rms_eps, w.mask, kDsBlock, x_, pos3b_,
+                                prev_, state_, fr_, kFrRing, frc_, w.w1, w1_row_, stream);
+        }
+#else
+        dspark_block_inputs(w.embedding, &meta_d_->anchor, w.embed_norm, d.rms_eps, w.mask, kDsBlock, x_, pos3b_, prev_, state_, fr_,
+                            kFrRing, frc_, w.w1, w1_row_, stream);
+#endif
+    }
     namespace wg = bk::wgemm;
     const auto mat = [](const void* p, int64_t rows, const float* scale, float* y, int64_t ld_y) {
         return wg::Matrix{(const uint8_t*) p, rows, scale, y, ld_y};
@@ -523,14 +1025,20 @@ void DsparkHook::stage(int k, int n, void* stream) {
     if (k > 0) {   // x += o attn; x += down(silu(gate z) * up z), z = post_norm(x)
         const DsparkLayer& L = w.layer[(size_t) k - 1];
         const float* sc = L.fp4_scale;
-        wg::pack(attn_, kQ, kQ, kDsBlock, act_a_, stream);
         wg::Call o;
         o.fmt = wg::Format::Nvfp4;
         o.K = kQ;
         o.epi = wg::Epilogue::Add;
         o.m[0] = mat(L.wo, kE, sc + 3, x_, kE);
+#if defined(BASALT_HIP)
+        // Wave B6 R2: SADDR Split-K=1 O GEMM reads L2-hot FP32 attn_ directly + parallel 8-CTA norm_pack_f16!
+        wg::gemm_f32_act(o, attn_, kDsBlock, ws_, stream);
+        wg::norm_pack_f16(x_, L.post_norm, d.rms_eps, kE, kDsBlock, act_a_, nullptr, stream);
+#else
+        wg::pack(attn_, kQ, kQ, kDsBlock, act_a_, stream);
         wg::gemm(o, act_a_, kDsBlock, ws_, stream);
         wg::norm_pack(x_, L.post_norm, d.rms_eps, kE, kDsBlock, act_a_, nullptr, stream);
+#endif
         wg::Call gu;
         gu.fmt = wg::Format::Nvfp4;
         gu.K = kE;
@@ -539,19 +1047,33 @@ void DsparkHook::stage(int k, int n, void* stream) {
         gu.m[0] = mat(L.gate, d.n_ff, sc + 4, nullptr, d.n_ff);
         gu.m[1] = mat(L.up, d.n_ff, sc + 5, nullptr, d.n_ff);
         gu.act_out = act_h_;
+#if defined(BASALT_HIP)
+        wg::gemm_f16_act(gu, act_a_, kDsBlock, ws_, stream);
+#else
         wg::gemm(gu, act_a_, kDsBlock, ws_, stream);
+#endif
         wg::Call dn;
         dn.fmt = wg::Format::Nvfp4;
         dn.K = d.n_ff;
         dn.epi = wg::Epilogue::Add;
         dn.m[0] = mat(L.down, kE, sc + 6, x_, kE);
+#if defined(BASALT_HIP)
+        // Wave B6 R2: SADDR Split-K=1 DN GEMM (zero partial/atomic overhead!).
+        wg::gemm_f16_act(dn, act_h_, kDsBlock, ws_, stream);
+#else
         wg::gemm(dn, act_h_, kDsBlock, ws_, stream);
+#endif
     }
     if (k < d.n_layers) {
         const DsparkLayer& L = w.layer[(size_t) k];
         const Cache& c = cache_[(size_t) k];
         const float* sc = L.fp4_scale;
+#if defined(BASALT_HIP)
+        // Layer 0 (!dump_) already fused attn_norm -> act_a_ inside dspark_block_inputs_norm_f16!
+        if (dump_ || k > 0) wg::norm_pack_f16(x_, L.attn_norm, d.rms_eps, kE, kDsBlock, act_a_, nullptr, stream);
+#else
         wg::norm_pack(x_, L.attn_norm, d.rms_eps, kE, kDsBlock, act_a_, nullptr, stream);
+#endif
         wg::Call qkv;
         qkv.fmt = wg::Format::Nvfp4;
         qkv.K = kE;
@@ -559,54 +1081,331 @@ void DsparkHook::stage(int k, int n, void* stream) {
         qkv.m[0] = mat(L.wq, kQ, sc + 0, q_, kQ);
         qkv.m[1] = mat(L.wk, kKV, sc + 1, kb_, kKV);
         qkv.m[2] = mat(L.wv, kKV, sc + 2, vb_, kKV);
+#if defined(BASALT_HIP)
+        wg::gemm_f16_act(qkv, act_a_, kDsBlock, ws_, stream);
+#else
         wg::gemm(qkv, act_a_, kDsBlock, ws_, stream);
+#endif
         bk::attn_qk_prepare(q_, kb_, vb_, L.q_norm, L.k_norm, d.rms_eps, rope_of(d), pos3b_, kDsBlock, kHeads, kKvHeads, qr_, c.k, c.v,
-                            0, stream, kHeadDim, false, c.cap, meta_d_ + 1);
+                            0, stream, kHeadDim, false, c.cap, &meta_d_->pos);
         return;
     }
-    bk::rms_norm_rows(x_, w.norm, kDsBlock, kE, d.rms_eps, h_, stream);
     // the head: the screen's head term of the draft rows (block rows 1..n), the recurrence's hidden and context terms
     const float* hd = h_ + kE;
     const DsHead head = w.head_args();
+    const size_t lq_stride = bk::native_q8_1_bytes(kDsRank, 1);
+#if defined(BASALT_HIP)
+    if (!dump_) {
+        const bool use_peer = use_peer_for(n);
+        const int local_tiles = use_peer ? w.tiles0() : (int) ((w.n_vocab + 31) / 32);
+        const int g0 = std::min(64, cu0_);
+        const int g1 = use_peer ? std::min(64, cu1_) : g0;
+        const bool use_persist = dspark_persist_enabled() && g0 >= 8 && g1 >= 8 &&
+                                 ((local_tiles + g0 - 1) / g0) <= 128 &&
+                                 (!use_peer || ((w.tiles1() + g1 - 1) / g1) <= 128);
+        // Wave B6: fused final RMS norm + Q8_1 quant + pre-unpack DsHeadActRow + uint4 PCIe dual-push (kills rms_norm_rows!).
+        dspark_final_norm_quant_hq(x_, w.norm, d.rms_eps, n, h_, hq_, hq_act_,
+                                   use_peer ? hq_peer_ : nullptr,
+                                   use_peer ? ticket_0to1_ : nullptr,
+                                   use_peer ? seq_0_sig_ : nullptr,
+                                   use_peer ? flag_0to1_ : nullptr, stream);
+        dspark_head_base_prepacked(w.head_sc, w.n_vocab, hq_act_, n, local_tiles, approx_, stream);
+        // Wave B6: fused w_h + w_f BF16 GEMV (256 CTAs x 64t, 3 rows/warp, uint4, 0 LDS/bar, kills 1 launch + ~40 us!).
+        dspark_markov_ctx_fused(hd, frc_, w.w_h, w.w_f, ctx_h_, ctx_f_, n, stream);
+        if (use_persist) {
+            dspark_draft_loop_fused(head, ctx_h_, ctx_f_, w.rnn_b, w.w_sp, w.w1, w1_row_, state_, latent_,
+                                    hq_, lat_q_, use_peer ? lat_q_peer_ : nullptr, approx_, n, local_tiles,
+                                    cta_summary_, persist_bar_, use_peer ? peer_top64_ : nullptr,
+                                    use_peer ? ticket_0to1_ : nullptr, use_peer ? seq_0_sig_ : nullptr,
+                                    use_peer ? flag_0to1_ : nullptr, use_peer ? seq_0_wait_ : nullptr,
+                                    use_peer ? flag_1to0_ : nullptr, prev_, ids_d_, conf_d_, &meta_d_->stop_flag,
+                                    &meta_d_->made, meta_d_->cutoff, g0, stream);
+        } else if (local_tiles <= 16384 && (!use_peer || w.tiles1() <= 16384)) {
+            // Wave B6 default (PERSIST=0): 128-CTA SoA local top-64 reduction on DEV0 (& DEV1), scalar-cache
+            // DsFoldActPod, unrolled q80_dot exact_logit, and 8-CTA fused head_final + markov_step_quant(i+1)!
+            const bool fuse_mk = dspark_fuse_markov_enabled() && cu0_ >= 8;
+            const bool try_fuse_step_final = dspark_fuse_step_final_enabled();
+            auto* lat_act_base = static_cast<DsFoldAct*>(lat_act_);
+            auto* peer_lat_act_base = use_peer ? static_cast<DsFoldAct*>(lat_q_peer_) : nullptr;
+            for (int i = 0; i < n; ++i) {
+                void* lq = static_cast<char*>(lat_q_) + (size_t) i * lq_stride;
+                DsFoldAct* la = lat_act_base + i;
+                DsFoldAct* la_p = use_peer ? (peer_lat_act_base + i) : nullptr;
+                if (i == 0 || !fuse_mk) {
+                    dspark_markov_step_quant_hip(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_,
+                                                 state_ + (i & 1) * kDsRank, state_ + ((i + 1) & 1) * kDsRank, latent_,
+                                                 lq, la, la_p, use_peer ? ticket_0to1_ : nullptr,
+                                                 use_peer ? seq_0_sig_ : nullptr, use_peer ? flag_0to1_ : nullptr,
+                                                 &meta_d_->stop_flag, stream);
+                }
+                const bool do_fuse_next = fuse_mk && (i + 1 < n);
+                const int ni = i + 1;
+                const bool did_fuse = try_fuse_step_final && dspark_head_step_final_reduce_hip(
+                    w.fold_sc, w.n_vocab, w.fold_bp, la,
+                    approx_ + (size_t) i * local_tiles * 32, 0, local_tiles, head_scr_,
+                    head, hq_, lq, i, n,
+                    use_peer ? (peer_top64_ + i) : nullptr,
+                    use_peer ? seq_0_wait_ : nullptr,
+                    use_peer ? flag_1to0_ : nullptr,
+                    prev_, ids_d_, conf_d_, w.w1, w1_row_, &meta_d_->stop_flag,
+                    &meta_d_->made, meta_d_->cutoff,
+                    do_fuse_next,
+                    do_fuse_next ? (ctx_h_ + (size_t) ni * kDsRnn) : nullptr,
+                    ctx_f_, w.rnn_b, w.w_sp,
+                    do_fuse_next ? (state_ + (ni & 1) * kDsRank) : nullptr,
+                    do_fuse_next ? (state_ + ((ni + 1) & 1) * kDsRank) : nullptr,
+                    latent_,
+                    do_fuse_next ? (static_cast<char*>(lat_q_) + (size_t) ni * lq_stride) : nullptr,
+                    do_fuse_next ? (lat_act_base + ni) : nullptr,
+                    (do_fuse_next && use_peer) ? (peer_lat_act_base + ni) : nullptr,
+                    use_peer ? ticket_0to1_ : nullptr,
+                    use_peer ? seq_0_sig_ : nullptr,
+                    use_peer ? flag_0to1_ : nullptr,
+                    pick_bar_, stream);
+                if (!did_fuse) {
+                    int grid_g = 0;
+                    dspark_head_step_reduce_hip(w.fold_sc, w.n_vocab, w.fold_bp, la,
+                                                approx_ + (size_t) i * local_tiles * 32, head.cap, head.n_vocab, 0,
+                                                local_tiles, head_scr_, &meta_d_->stop_flag, grid_g, stream);
+                    dspark_head_final_reduce_hip(head, hq_, lq, i, n, grid_g, head_scr_,
+                                                 use_peer ? (peer_top64_ + i) : nullptr,
+                                                 use_peer ? seq_0_wait_ : nullptr,
+                                                 use_peer ? flag_1to0_ : nullptr,
+                                                 prev_, ids_d_, conf_d_, w.w1, w1_row_, &meta_d_->stop_flag,
+                                                 &meta_d_->made, meta_d_->cutoff,
+                                                 do_fuse_next,
+                                                 do_fuse_next ? (ctx_h_ + (size_t) ni * kDsRnn) : nullptr,
+                                                 ctx_f_, w.rnn_b, w.w_sp,
+                                                 do_fuse_next ? (state_ + (ni & 1) * kDsRank) : nullptr,
+                                                 do_fuse_next ? (state_ + ((ni + 1) & 1) * kDsRank) : nullptr,
+                                                 latent_,
+                                                 do_fuse_next ? (static_cast<char*>(lat_q_) + (size_t) ni * lq_stride) : nullptr,
+                                                 do_fuse_next ? (lat_act_base + ni) : nullptr,
+                                                 (do_fuse_next && use_peer) ? (peer_lat_act_base + ni) : nullptr,
+                                                 use_peer ? ticket_0to1_ : nullptr,
+                                                 use_peer ? seq_0_sig_ : nullptr,
+                                                 use_peer ? flag_0to1_ : nullptr,
+                                                 pick_bar_, stream);
+                }
+            }
+        } else if (use_peer) {
+            for (int i = 0; i < n; ++i) {
+                void* lq = static_cast<char*>(lat_q_) + (size_t) i * lq_stride;
+                void* lq_p = static_cast<char*>(lat_q_peer_) + (size_t) i * lq_stride;
+                dspark_markov_step_quant(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_,
+                                         state_ + (i & 1) * kDsRank, state_ + ((i + 1) & 1) * kDsRank, latent_,
+                                         lq, lq_p, ticket_0to1_, seq_0_sig_, flag_0to1_, &meta_d_->stop_flag, stream);
+                dspark_head_step_shard_es(w.fold_sc, w.n_vocab, w.fold_bp, lq, approx_ + (size_t) i * local_tiles * 32,
+                                          head.cap, head.n_vocab, 0, local_tiles, head_scr_, &meta_d_->stop_flag, stream);
+                dspark_head_final_peer_fused(head, hq_, lq, i, n, local_tiles, head_scr_, peer_top64_ + i, seq_0_wait_,
+                                             flag_1to0_, prev_, ids_d_, conf_d_, w.w1, w1_row_, &meta_d_->stop_flag,
+                                             &meta_d_->made, meta_d_->cutoff, stream);
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                void* lq = static_cast<char*>(lat_q_) + (size_t) i * lq_stride;
+                dspark_markov_step_quant(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_,
+                                         state_ + (i & 1) * kDsRank, state_ + ((i + 1) & 1) * kDsRank, latent_,
+                                         lq, nullptr, nullptr, nullptr, nullptr, &meta_d_->stop_flag, stream);
+                dspark_head_pick_es(head, hq_, lq, approx_, i, n, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_,
+                                    &meta_d_->stop_flag, &meta_d_->made, meta_d_->cutoff, stream);
+            }
+        }
+        cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        cudaMemcpyAsync(made_h_, &meta_d_->made, sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        return;
+    }
+#endif
+    bk::rms_norm_rows(x_, w.norm, kDsBlock, kE, d.rms_eps, h_, stream);
     bk::native_quantize_q8_1(hd, hq_, kE, n, stream);
     dspark_head_base(head, hq_, n, approx_, stream);
     bk::bf16_gemv_fp32_mmvf_multi(hd, kE, w.w_h, ctx_h_, kDsRnn, kE, kDsRnn, n, stream);
     bk::bf16_gemv_fp32_mmvf_multi(frc_, kE, w.w_f, ctx_f_, kDsRnn, kE, kDsRnn, 1, stream);
     for (int i = 0; i < n; ++i) {
-        dspark_markov_step(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_, state_ + (i & 1) * kDsRank,
-                           state_ + ((i + 1) & 1) * kDsRank, latent_, stream);
-        void* lq = static_cast<char*>(lat_q_) + (size_t) i * bk::native_q8_1_bytes(kDsRank, 1);
-        bk::native_quantize_q8_1(latent_, lq, kDsRank, 1, stream);
-        if (dump_ && dumped_ < kDumpBlocks) dspark_head_exact(head, hq_, lq, i, dump_logits_ + (size_t) i * w.n_vocab, stream);
-        dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream);
+        void* lq = static_cast<char*>(lat_q_) + (size_t) i * lq_stride;
+        if (dump_ && dumped_ < kDumpBlocks) {
+            dspark_markov_step(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_, state_ + (i & 1) * kDsRank,
+                               state_ + ((i + 1) & 1) * kDsRank, latent_, stream);
+            bk::native_quantize_q8_1(latent_, lq, kDsRank, 1, stream);
+            dspark_head_exact(head, hq_, lq, i, dump_logits_ + (size_t) i * w.n_vocab, stream);
+            dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream);
+        } else {
+            dspark_markov_step_quant(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_,
+                                     state_ + (i & 1) * kDsRank, state_ + ((i + 1) & 1) * kDsRank, latent_,
+                                     lq, nullptr, nullptr, nullptr, nullptr, &meta_d_->stop_flag, stream);
+            dspark_head_pick_es(head, hq_, lq, approx_, i, n, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_,
+                                &meta_d_->stop_flag, &meta_d_->made, meta_d_->cutoff, stream);
+        }
     }
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
     cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    if (!dump_) cudaMemcpyAsync(made_h_, &meta_d_->made, sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) stream);
 }
 
-// Stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the stage then ran
-// directly, and every later block runs its stages directly).
-bool DsparkHook::stage_graph(int k, int n, void* stream) {
-    cudaGraphExec_t& g = k < w_->geo.n_layers ? g_stage_[k] : g_head_[n];
-    const cudaStream_t st = (cudaStream_t) stream;
-    if (!g) {
-        cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
+#if defined(BASALT_HIP)
+void DsparkHook::stage_head_peer(int n, void* peer_stream) {
+    const DsparkWeights& w = *w_;
+    const int tiles0 = w.tiles0(), tiles1 = w.tiles1();
+    const int64_t layout_rows = (int64_t) tiles1 * 32;
+    const size_t lq_stride = bk::native_q8_1_bytes(kDsRank, 1);
+    const int g0 = std::min(64, cu0_);
+    const int g1 = std::min(64, cu1_);
+    const bool use_persist = dspark_persist_enabled() && g0 >= 8 && g1 >= 8 &&
+                             ((tiles0 + g0 - 1) / g0) <= 128 && ((tiles1 + g1 - 1) / g1) <= 128;
+    dspark_p2p_wait_copy(seq_1_wait_, flag_0to1_, hq_peer_, hq_peer_cached_, (size_t) n * sizeof(DsHeadActRow), peer_stream);
+    dspark_head_base_prepacked(w.head_sc_peer(), layout_rows, hq_peer_cached_, n, tiles1, approx_peer_, peer_stream);
+    if (use_persist) {
+        dspark_draft_loop_peer_fused(w.fold_sc_peer(), layout_rows, w.fold_bp_peer(), lat_q_peer_, lat_q_peer_cached_,
+                                     approx_peer_, w.logit_softcap, w.n_vocab, n, tiles0, tiles1,
+                                     cta_summary_peer_, persist_bar_peer_, peer_top64_,
+                                     seq_1_wait_, flag_0to1_, seq_1_sig_, flag_1to0_, g1, peer_stream);
+    } else if (tiles0 <= 16384 && tiles1 <= 16384) {
+        auto* peer_la_base = static_cast<DsFoldAct*>(lat_q_peer_);
+        auto* cached_la_base = static_cast<DsFoldAct*>(lat_q_peer_cached_);
+        for (int i = 0; i < n; ++i) {
+            dspark_head_step_peer_reduce_hip(w.fold_sc_peer(), layout_rows, w.fold_bp_peer(), peer_la_base + i,
+                                             cached_la_base + i, lat_cached_seq_,
+                                             approx_peer_ + (size_t) i * tiles1 * 32, w.logit_softcap, w.n_vocab,
+                                             tiles0, tiles1, head_scr_peer_, peer_top64_ + i, ticket_1_, seq_1_wait_,
+                                             flag_0to1_, seq_1_sig_, flag_1to0_, peer_stream);
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            void* lq_p = static_cast<char*>(lat_q_peer_) + (size_t) i * lq_stride;
+            void* lq_pc = static_cast<char*>(lat_q_peer_cached_) + (size_t) i * lq_stride;
+            dspark_head_step_peer_fused(w.fold_sc_peer(), layout_rows, w.fold_bp_peer(), lq_p, lq_pc, lat_cached_seq_,
+                                        approx_peer_ + (size_t) i * tiles1 * 32, w.logit_softcap, w.n_vocab, tiles0, tiles1,
+                                        head_scr_peer_, peer_top64_ + i, ticket_1_, seq_1_wait_, flag_0to1_, seq_1_sig_,
+                                        flag_1to0_, peer_stream);
+        }
+    }
+}
+#endif
+
+// Run the entire block (all 4 stages + all 3 device-pos GQA layers) in one stream so it captures into 1 graph.
+void DsparkHook::run_full(int n, int bucket, void* stream) {
+    const DsparkGeometry& d = w_->geo;
+    const int full_gx = 1 << bucket;
+    const int64_t swa_chunks = (ring_cells(d) + 31) / 32 + 1;
+    const int swa_max_gx = 1 << att_splits_bucket(swa_chunks);
+    for (int k = 0; k <= d.n_layers; ++k) {
+        if (k > 0) {
+            const Cache& c = cache_[(size_t) k - 1];
+            const int64_t window = c.ring ? (int64_t) d.window + 1 : 0;
+            const int64_t scr_cells = c.ring ? ring_cells(d) : att_cells_;
+            const int gx = c.ring ? std::min(full_gx, swa_max_gx) : full_gx;
+            bk::gqa_window_attn_dev(qr_, c.k, c.v, kHeads, kKvHeads, kHeadDim, &meta_d_->pos, kDsBlock, window, c.cap,
+                                    att_scr_, scr_cells, gx, nullptr, attn_, stream, true);
         }
         stage(k, n, stream);
+    }
+}
+
+bool DsparkHook::run_full_graph(int n, int bucket, void* stream) {
+    // First call of each (n, bucket) runs direct outside capture so wgemm kernel_table() (cudaFuncSetAttribute /
+    // occupancy query) and HIP code objects initialize cleanly before stream capture, matching session.cpp.
+    if (!g_seen_[n][bucket]) {
+        g_seen_[n][bucket] = true;
+#if defined(BASALT_HIP)
+        if (use_peer_for(n)) {
+            cudaSetDevice(peer_dev_);
+            stage_head_peer(n, peer_stream_);
+            cudaSetDevice(dev0_);
+        }
+#endif
+        run_full(n, bucket, stream);
+        return true;
+    }
+
+    cudaGraphExec_t& g = g_full_[n][bucket];
+    const cudaStream_t st = (cudaStream_t) stream;
+    auto abort_if_capturing = [](cudaStream_t s) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+            cudaGraph_t dummy = nullptr;
+            (void) cudaStreamEndCapture(s, &dummy);
+            if (dummy) cudaGraphDestroy(dummy);
+        }
+        (void) cudaGetLastError();
+    };
+    if (!g) {
+        cudaGraph_t graph = nullptr;
+        const cudaError_t be = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+        if (be != cudaSuccess) {
+            abort_if_capturing(st);
+            basalt::log::warn("basalt inkling2", "drafter: full-block graph begin failed (%s); running without graphs",
+                              cudaGetErrorString(be));
+            return false;
+        }
+        try {
+            run_full(n, bucket, stream);
+        } catch (...) {
+            abort_if_capturing(st);
+            throw;
+        }
         const cudaError_t ce = cudaStreamEndCapture(st, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
         if (graph) cudaGraphDestroy(graph);
         if (ci != cudaSuccess) {
-            (void) cudaGetLastError();
+            abort_if_capturing(st);
             g = nullptr;
-            basalt::log::warn("basalt inkling2", "drafter: a graph of its block failed (%s); it runs without graphs", cudaGetErrorString(ci));
+            basalt::log::warn("basalt inkling2", "drafter: full-block graph capture failed (%s); running without graphs",
+                              cudaGetErrorString(ci));
             return false;
         }
     }
-    return cudaGraphLaunch(g, st) == cudaSuccess;
+#if defined(BASALT_HIP)
+    const bool use_peer = use_peer_for(n);
+    if (use_peer && !g_head_peer_[n]) {
+        cudaSetDevice(peer_dev_);
+        cudaGraph_t pg = nullptr;
+        const cudaStream_t pst = (cudaStream_t) peer_stream_;
+        cudaError_t pci = cudaStreamBeginCapture(pst, cudaStreamCaptureModeThreadLocal);
+        if (pci == cudaSuccess) {
+            try {
+                stage_head_peer(n, peer_stream_);
+            } catch (...) {
+                abort_if_capturing(pst);
+                cudaSetDevice(dev0_);
+                throw;
+            }
+            const cudaError_t pce = cudaStreamEndCapture(pst, &pg);
+            pci = pce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g_head_peer_[n], pg, 0) : pce;
+            if (pg) cudaGraphDestroy(pg);
+        }
+        if (pci != cudaSuccess) abort_if_capturing(pst);
+        cudaSetDevice(dev0_);
+        if (pci != cudaSuccess) {
+            (void) cudaGetLastError();
+            g_head_peer_[n] = nullptr;
+            basalt::log::warn("basalt inkling2", "drafter: peer graph failed (%s); running without graphs",
+                              cudaGetErrorString(pci));
+            return false;
+        }
+    }
+#endif
+    const cudaError_t le0 = cudaGraphLaunch(g, st);
+    if (le0 != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt inkling2", "drafter: full-block graph launch failed (%s); running without graphs",
+                          cudaGetErrorString(le0));
+        return false;
+    }
+#if defined(BASALT_HIP)
+    if (use_peer) {
+        cudaSetDevice(peer_dev_);
+        const cudaError_t le1 = cudaGraphLaunch(g_head_peer_[n], (cudaStream_t) peer_stream_);
+        cudaSetDevice(dev0_);
+        if (le1 != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt inkling2", "drafter: peer graph launch failed (%s); running without graphs",
+                              cudaGetErrorString(le1));
+            return false;
+        }
+    }
+#endif
+    return true;
 }
 
 model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream) {
@@ -616,29 +1415,27 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
     // the Markov head's context is the row before the anchor's: kept for the last kFrRing positions run
     if (n < 1 || pos < 1 || pos - 1 >= hi_ || pos - 1 < std::max(lo_, hi_ - kFrRing) || pos + kDsBlock > full_cells(context_))
         return {};
-    const DsparkGeometry& d = w_->geo;
-    meta_h_[0] = anchor;
-    meta_h_[1] = (int32_t) pos;
-    cudaMemcpyAsync(meta_d_, meta_h_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    // the stages captured as graphs (not with --diag-dump, whose head writes more); the attention between them runs
-    // directly: its window follows the position
-    if (dump_ || !stream) graphs_ = false;
+    meta_h_->anchor = anchor;
+    meta_h_->pos = (int32_t) pos;
+    meta_h_->stop_flag = 0;
+    meta_h_->made = 0;
+    const bool es_on = has_need_ && !dump_ && early_stop_enabled();
+    for (int i = 0; i < kDsDrafts; ++i) meta_h_->cutoff[i] = es_on ? cutoff_h_[i] : 0.0f;
+    cudaMemcpyAsync(meta_d_, meta_h_, sizeof(DsMeta), cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    if (dump_ || !stream || !dspark_graphs_enabled()) graphs_ = false;
+    const int64_t full_chunks = (pos + kDsBlock + 31) / 32;
+    const int bucket = att_splits_bucket(full_chunks);
     try {
-        for (int k = 0; k <= d.n_layers; ++k) {
-            if (k > 0) {
-                const Cache& c = cache_[(size_t) k - 1];
-                // a sliding-window layer sees its window before the block, the full one every position, and both the block
-                const int64_t window = c.ring ? (int64_t) d.window + 1 : pos + kDsBlock;
-                // the splits from the cells the block reads, not from the scratch's capacity (this call is not captured): a
-                // short context runs few splits; the drafts only shape the speed
-                const int64_t cells = pos + kDsBlock - std::max<int64_t>(0, pos - window + 1) + 64;
-                bk::gqa_window_attn(qr_, c.k, c.v, kHeads, kKvHeads, kHeadDim, pos, kDsBlock, pos + kDsBlock, window, c.cap, att_scr_,
-                                    std::min(att_cells_, cells), attn_, stream, true);
+        if (!graphs_ || !run_full_graph(n, bucket, stream)) {
+            graphs_ = false;
+#if defined(BASALT_HIP)
+            if (use_peer_for(n)) {
+                cudaSetDevice(peer_dev_);
+                stage_head_peer(n, peer_stream_);
+                cudaSetDevice(dev0_);
             }
-            if (!graphs_ || !stage_graph(k, n, stream)) {
-                graphs_ = false;
-                stage(k, n, stream);
-            }
+#endif
+            run_full(n, bucket, stream);
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
@@ -649,17 +1446,51 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
     return {};
 }
 
-model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, const model::ModelSession::DraftNeed&,
+model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, const model::ModelSession::DraftNeed& need,
                                     void* stream) {
     n = 0;
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     if (pending_ == 0) return {};
+    // No redundant cudaStreamSynchronize(peer_stream_): GPU 0's final head_final_peer_fused already waited on GPU 1's flag_1to0_.
     if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: the drafter: ") + cudaGetErrorString(cudaGetLastError())};
-    n = std::min(pending_, max_n);
+    const int got = (!dump_ && made_h_ && *made_h_ > 0) ? std::min(*made_h_, pending_) : pending_;
+    n = std::min(got, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
+    }
+    // Probe live DraftNeed policy to calibrate next block's GPU early-stop thresholds (never active on --diag-dump or empty need).
+    if (!dump_ && need && early_stop_enabled()) {
+        has_need_ = true;
+        const int probe_max = std::min(std::max(max_n, 1), kDsDrafts);
+        float c_probe[kDsDrafts];
+        for (int i = 0; i < kDsDrafts; ++i) cutoff_h_[i] = 0.0f;
+        for (int i = 0; i + 1 < probe_max; ++i) {
+            for (int k = 0; k < probe_max; ++k) c_probe[k] = 1.0f;
+            c_probe[i] = 0.0f;
+            if (need(c_probe, i + 1, probe_max)) {
+                cutoff_h_[i] = 0.0f;
+                continue;
+            }
+            c_probe[i] = 1.0f;
+            if (!need(c_probe, i + 1, probe_max)) {
+                cutoff_h_[i] = 1.01f;   // even p=1.0 cannot make verifying draft i+1 worthwhile
+                continue;
+            }
+            float lo = 0.0f, hi = 1.0f;
+            for (int it = 0; it < 8; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                c_probe[i] = mid;
+                if (need(c_probe, i + 1, probe_max)) hi = mid;
+                else lo = mid;
+            }
+            // Strictly conservative 2% margin below the policy flip threshold so early-stop never drops a verifiable draft.
+            cutoff_h_[i] = std::max(0.0f, lo - 0.02f);
+        }
+    } else if (!need) {
+        has_need_ = false;
+        for (int i = 0; i < kDsDrafts; ++i) cutoff_h_[i] = 0.0f;
     }
     if (dump_ && dumped_ < kDumpBlocks) {   // 'B', pos, anchor, drafts, the block's final rows, each draft's logits, the drafts and chances
         const size_t V = (size_t) w_->n_vocab;

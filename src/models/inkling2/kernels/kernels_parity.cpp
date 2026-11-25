@@ -9,6 +9,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/models/inkling2/nvfp4_decode_hip.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -1007,6 +1009,170 @@ void test_moe_finish() {
     std::printf("  %.1f us a call (1 row)\n", time_us([&] { moe_finish(one, 1, nullptr); }));
 }
 
+#if defined(BASALT_HIP)
+void test_nvfp4_soa_moe_multirow() {
+    constexpr int NE = 5;
+    constexpr int R = 8;
+    constexpr int H = kNvfp4Width;
+    constexpr int FF = kNvfp4FF;
+    constexpr int kPairs = 15;
+    constexpr float kGateCap = 4.0f;
+    constexpr float kUpCap = 25.0f;
+
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    std::vector<uint8_t> aos_blobs((size_t) NE * kNvfp4BlobBytes, 0);
+    const size_t gu_row_bytes = (size_t) (H / 64) * 36u;
+    const size_t dn_row_bytes = (size_t) (FF / 64) * 36u;
+
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = aos_blobs.data() + (size_t) e * kNvfp4BlobBytes;
+        auto pack_mat = [&](int rows, int cols, size_t row_bytes, uint8_t* dst) {
+            const std::vector<float> w = randn((size_t) rows * cols, 0.05f);
+            for (int r = 0; r < rows; ++r) {
+                tr->from_float_ref(&w[(size_t) r * cols], dst + (size_t) r * row_bytes, cols);
+            }
+        };
+        pack_mat(FF, H, gu_row_bytes, b);
+        pack_mat(FF, H, gu_row_bytes, b + kNvfp4UpOff);
+        pack_mat(H, FF, dn_row_bytes, b + kNvfp4DownOff);
+        const float tail[4] = {1.15f + 0.1f * e, 0.85f + 0.1f * e, 0.95f + 0.05f * e, 0.0f};
+        std::memcpy(b + kNvfp4TailOff, tail, sizeof(tail));
+    }
+
+    uint8_t* dblobs = dev(aos_blobs);
+    uint8_t* dtmp = zeros<uint8_t>(kNvfp4BlobBytes);
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    nvfp4_repack_layer_soa_hip(dblobs, kNvfp4BlobBytes, NE, dtmp, kNvfp4BlobBytes, st);
+    cudaStreamSynchronize(st);
+    const std::vector<uint8_t> soa_blobs = host(dblobs, (size_t) NE * kNvfp4BlobBytes);
+
+    // Grouped token counts cnt = 1, 2, 3, 4, 5 (pairs = 15) across 8 Q8_1 rows with scrambled ent_dst in [0, 15).
+    std::vector<unsigned long long> grp_ptr(NE);
+    for (int e = 0; e < NE; ++e) grp_ptr[(size_t) e] = (unsigned long long) (dblobs + (size_t) e * kNvfp4BlobBytes);
+    const std::vector<int32_t> grp_start = {0, 1, 3, 6, 10, 15};
+    const std::vector<int32_t> h_ng = {NE};
+    const std::vector<int32_t> ent_tok = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 7};
+    const std::vector<int32_t> ent_dst = {11, 4, 14, 0, 9, 2, 13, 6, 1, 10, 5, 12, 3, 8, 7};
+
+    const std::vector<float> x = randn((size_t) R * H, 1.0f);
+    unsigned long long* d_grp_ptr = dev(grp_ptr);
+    int32_t* d_grp_start = dev(grp_start);
+    int32_t* d_ng = dev(h_ng);
+    int32_t* d_ent_dst = dev(ent_dst);
+    int32_t* d_ent_tok = dev(ent_tok);
+    float* dx = dev(x);
+    void* xq = zeros<uint8_t>(bk::native_q8_1_bytes(H, R));
+    const size_t scr_bytes = nvfp4_soa_moe_decode_scratch_bytes(kPairs);
+    void* scr = zeros<uint8_t>(scr_bytes);
+    const std::vector<float> out_sentinel((size_t) kPairs * H, std::numeric_limits<float>::quiet_NaN());
+    float* d_out = dev(out_sentinel);
+
+    bk::native_quantize_q8_1(dx, xq, H, R, st);
+    nvfp4_soa_moe_decode_hip(d_grp_ptr, d_grp_start, d_ng, d_ent_dst, d_ent_tok, NE, kPairs, xq, scr, d_out,
+                             kGateCap, kUpCap, st);
+    cudaStreamSynchronize(st);
+    const std::vector<float> got = host(d_out, (size_t) kPairs * H);
+
+    auto ue4m3_half = [](uint8_t s) -> double {
+        s &= 0x7Fu;
+        if (s == 0u || s == 0x7Fu) return 0.0;
+        const int e = (s >> 3) & 0xF, m = s & 0x7;
+        const double raw = (e == 0) ? std::ldexp((double) m, -9) : std::ldexp(1.0 + (double) m / 8.0, e - 7);
+        return raw * 0.5;
+    };
+    auto dequant_soa_mat = [&](const uint8_t* mat_base, int rows, int cols, float tail_scale) -> std::vector<double> {
+        static constexpr int8_t kFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const uint8_t* qs = mat_base;
+        const uint8_t* ds = mat_base + kNvfp4QsBytes;
+        const int nb_row = cols / 64;
+        std::vector<double> w((size_t) rows * cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb_row; ++b) {
+                const size_t blk = (size_t) r * nb_row + b;
+                const uint8_t* qb = qs + blk * 32u;
+                const uint8_t* db = ds + blk * 4u;
+                for (int s = 0; s < 4; ++s) {
+                    const double sc = ue4m3_half(db[s]) * (double) tail_scale;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = qb[s * 8 + j];
+                        w[(size_t) r * cols + b * 64 + s * 16 + j] = (double) kFp4[q & 0x0Fu] * sc;
+                        w[(size_t) r * cols + b * 64 + s * 16 + j + 8] = (double) kFp4[q >> 4] * sc;
+                    }
+                }
+            }
+        }
+        return w;
+    };
+
+    std::vector<double> ref((size_t) kPairs * H, 0.0);
+    for (int g = 0; g < NE; ++g) {
+        const uint8_t* blob = soa_blobs.data() + (size_t) g * kNvfp4BlobBytes;
+        float tail[4] = {};
+        std::memcpy(tail, blob + kNvfp4TailOff, sizeof(tail));
+        const std::vector<double> wg = dequant_soa_mat(blob, FF, H, tail[0]);
+        const std::vector<double> wu = dequant_soa_mat(blob + kNvfp4UpOff, FF, H, tail[1]);
+        const std::vector<double> wd = dequant_soa_mat(blob + kNvfp4DownOff, H, FF, tail[2]);
+        for (int ei = grp_start[g]; ei < grp_start[g + 1]; ++ei) {
+            const int tok = ent_tok[(size_t) ei];
+            const int dst = ent_dst[(size_t) ei];
+            std::vector<double> h(FF);
+            for (int f = 0; f < FF; ++f) {
+                double gv = 0.0, uv = 0.0;
+                for (int c = 0; c < H; ++c) {
+                    const double xv = (double) x[(size_t) tok * H + c];
+                    gv += wg[(size_t) f * H + c] * xv;
+                    uv += wu[(size_t) f * H + c] * xv;
+                }
+                h[(size_t) f] = (double) kGateCap * tanhd(gv / kGateCap) * sig(gv) *
+                                (double) kUpCap * tanhd(uv / kUpCap);
+            }
+            for (int c = 0; c < H; ++c) {
+                double o = 0.0;
+                for (int f = 0; f < FF; ++f) o += wd[(size_t) c * FF + f] * h[(size_t) f];
+                ref[(size_t) dst * H + c] = o;
+            }
+        }
+    }
+
+    double worst_abs = 0.0, worst_rel = 0.0;
+    bool all_ok = true;
+    for (int dst = 0; dst < kPairs; ++dst) {
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int c = 0; c < H; ++c) {
+            const size_t idx = (size_t) dst * H + c;
+            max_abs = std::max(max_abs, std::fabs((double) got[idx] - ref[idx]));
+            max_ref = std::max(max_ref, std::fabs(ref[idx]));
+        }
+        const double rel = max_abs / std::max(max_ref, 1e-30);
+        const bool row_ok = std::isfinite(max_abs) && max_ref > 0.1 && rel <= 2.5e-2;
+        worst_abs = std::max(worst_abs, max_abs);
+        worst_rel = std::max(worst_rel, rel);
+        if (!row_ok) {
+            std::printf("  nvfp4_soa_moe row %2d FAIL (max_abs=%.3e max_ref=%.3e rel=%.3e)\n",
+                        dst, max_abs, max_ref, rel);
+            all_ok = false;
+            ++failures;
+        }
+    }
+    std::printf("%-34s max abs %.3e  max rel %.3e  %s\n",
+                "nvfp4_soa_moe_multirow (1..5)", worst_abs, worst_rel, all_ok ? "ok" : "FAIL");
+
+    cudaFree(d_out);
+    cudaFree(scr);
+    cudaFree(xq);
+    cudaFree(dx);
+    cudaFree(d_ent_tok);
+    cudaFree(d_ent_dst);
+    cudaFree(d_ng);
+    cudaFree(d_grp_start);
+    cudaFree(d_grp_ptr);
+    cudaFree(dtmp);
+    cudaFree(dblobs);
+    cudaStreamDestroy(st);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1021,6 +1187,9 @@ int main() {
     test_attention();
     test_post_conv();
     test_experts();
+#if defined(BASALT_HIP)
+    test_nvfp4_soa_moe_multirow();
+#endif
     test_softcap();
     test_mix_norm();
     test_controllers();

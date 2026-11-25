@@ -293,12 +293,18 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/attn_prompt.cu
   src/models/inkling2/kernels/prompt_ops.cu)
 if(BASALT_BACKEND STREQUAL "HIP")
-  target_sources(inkling2_kernels PRIVATE src/models/inkling2/kernels/tp2_comm.cu)
+  target_sources(inkling2_kernels PRIVATE src/models/inkling2/kernels/tp2_comm.cu
+    src/models/inkling2/kernels/inkling2_nvfp4_hip.cu
+    src/models/inkling2/kernels/inkling2_fp8_decode_hip.cu
+    src/models/inkling2/kernels/inkling2_q8_soa_decode_hip.cu)
   set_source_files_properties(
     src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
     src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu
     src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu
     src/models/inkling2/kernels/tp2_comm.cu
+    src/models/inkling2/kernels/inkling2_nvfp4_hip.cu
+    src/models/inkling2/kernels/inkling2_fp8_decode_hip.cu
+    src/models/inkling2/kernels/inkling2_q8_soa_decode_hip.cu
     PROPERTIES LANGUAGE HIP)
 endif()
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -322,6 +328,11 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_prompt_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels mmq prefill_fp4 ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_prompt_parity COMMAND inkling2_prompt_parity)
+  add_executable(inkling2_tp2_comm_test src/models/inkling2/kernels/tp2_comm_test.cpp)
+  target_include_directories(inkling2_tp2_comm_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(inkling2_tp2_comm_test PRIVATE inkling2_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME inkling2_tp2_comm_test COMMAND inkling2_tp2_comm_test)
+  set_tests_properties(inkling2_tp2_comm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(inkling2_pretok_test src/models/inkling2/pretok_test.cpp src/models/inkling2/pretok_inkling2.cpp)
   target_include_directories(inkling2_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
   target_link_libraries(inkling2_pretok_test PRIVATE tokenizer)

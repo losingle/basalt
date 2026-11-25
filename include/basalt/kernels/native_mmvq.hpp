@@ -107,6 +107,10 @@ void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
+void native_q8_0_mmvq_softcap_scatter(const void* weights, const void* x_q8_1, float* dst,
+                                      int n_in, int n_out, int ncols, float softcap,
+                                      int dst_stride, int dst_off, void* stream);
+
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 

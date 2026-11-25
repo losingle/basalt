@@ -24,6 +24,26 @@ constexpr int kStreams = 4;
 struct LayerWeights {
     uint8_t* proj = nullptr;                 ///< Q8_0 [kProj][n_embd]: q, r, gate, sink, k, k taps, v, v taps
     uint8_t* out = nullptr;                  ///< Q8_0 [n_embd][3072]
+#if defined(BASALT_HIP)
+    uint8_t* proj_fp8 = nullptr;             ///< Pre-quantized E4M3 [kProj or kProj/2][n_embd]
+    float* proj_fp8_scale = nullptr;         ///< Per-row FP32 scales [kProj or kProj/2]
+    uint8_t* out_fp8 = nullptr;              ///< Pre-quantized E4M3 [n_embd][out_dim]
+    float* out_fp8_scale = nullptr;          ///< Per-row FP32 scales [n_embd]
+    void* proj_q8_soa = nullptr;             ///< Lossless SoA Q8_0 [kProj or kProj/2][n_embd] for decode
+    void* out_q8_soa = nullptr;              ///< Lossless SoA Q8_0 [n_embd][out_dim] for decode
+    uint8_t* proj_fp8_full = nullptr;        ///< Full-width E4M3 [kProj][n_embd] for PP2 prefill
+    float* proj_fp8_scale_full = nullptr;    ///< Per-row FP32 scales [kProj]
+    uint8_t* out_fp8_full = nullptr;         ///< Full-width E4M3 [n_embd][3072] for PP2 prefill
+    float* out_fp8_scale_full = nullptr;     ///< Per-row FP32 scales [n_embd]
+    const float* q_clip_full = nullptr;      ///< Full [kHeads * kHeadDim] clips for PP2 prefill
+    const float* r_clip_full = nullptr;      ///< Full [kHeads * kRel] clips for PP2 prefill
+    const float* k_conv_full = nullptr;      ///< Full [1024 * kConv] conv taps for PP2 prefill
+    const float* v_conv_full = nullptr;      ///< Full [1024 * kConv] conv taps for PP2 prefill
+    uint8_t* experts_fp8 = nullptr;          ///< Pre-quantized E4M3 MoE experts (gate, up, down) for Q8_0 layers
+    size_t expert_fp8_stride = 0;            ///< 3 * F * E bytes per expert
+    unsigned long long* blob_table_fp8 = nullptr;   ///< device [n_expert]: each expert's address in `experts_fp8`
+    bool nvfp4_soa_ = false;                 ///< true when NVFP4 experts were repacked in-place to gfx1201 SoA layout
+#endif
     const float* attn_norm = nullptr;        ///< sliding-window layers
     const float* q_norm = nullptr, *k_norm = nullptr, *v_norm = nullptr;   ///< full layers
     const float* q_clip = nullptr, *r_clip = nullptr, *rel_table = nullptr;
@@ -72,9 +92,24 @@ public:
     bool cache_fp8() const { return fp8_; }
 #if defined(BASALT_HIP)
     bool tp2() const { return tp2_; }
+    bool tp2_replicated_experts() const { return tp2_rep_experts_; }
+    int tp2_n0_experts() const { return tp2_n0_experts_; }
+    int tp2_n1_experts() const { return tp2_n1_experts_; }
+    bool tp2_asym_experts() const { return tp2_ && !tp2_rep_experts_ && tp2_n0_experts_ != pack_.geo.n_expert / 2; }
+    int tp2_expert_owner(int e) const {
+        if (!tp2_ || tp2_rep_experts_) return -1;
+        return tp2_asym_experts() ? (e < tp2_n0_experts_ ? 0 : 1) : (e & 1);
+    }
+    int tp2_expert_local_slot(int e) const {
+        if (!tp2_ || tp2_rep_experts_) return e;
+        return tp2_asym_experts() ? (e < tp2_n0_experts_ ? e : e - tp2_n0_experts_) : (e >> 1);
+    }
+    bool pp2_prefill_ready() const { return pp2_prefill_ready_; }
     int peer_device() const { return peer_device_; }
     const LayerWeights& peer_layer(int l) const { return peer_layers_[(size_t) l]; }
     const uint8_t* head_peer() const { return head_peer_; }
+    const void* head_q8_soa() const { return head_q8_soa_; }
+    const void* head_peer_q8_soa() const { return head_peer_q8_soa_; }
     int64_t head_v0() const { return head_v0_; }
     int64_t head_v1() const { return head_v1_; }
     const uint16_t* embedding_peer() const { return embd_dev_peer_; }
@@ -122,11 +157,18 @@ private:
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
 #if defined(BASALT_HIP)
     bool tp2_ = false;
+    bool tp2_rep_experts_ = false;
+    int tp2_n0_experts_ = 0;
+    int tp2_n1_experts_ = 0;
+    bool pp2_prefill_ready_ = false;
+    uint64_t vision_room_ = 0;
     int peer_device_ = -1;
     std::vector<LayerWeights> peer_layers_;
     std::vector<void*> peer_dev_;
     std::vector<uint8_t*> full_out_tmp_;
     uint8_t* head_peer_ = nullptr;
+    void* head_q8_soa_ = nullptr;
+    void* head_peer_q8_soa_ = nullptr;
     int64_t head_v0_ = 0, head_v1_ = 0;
     uint16_t* embd_dev_peer_ = nullptr;
     const float* embed_norm_peer_ = nullptr;

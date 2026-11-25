@@ -1464,104 +1464,243 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-__global__ void __launch_bounds__(256)
-hip_radix_hist_kernel(const unsigned* __restrict__ keys, unsigned* __restrict__ block_hist, int n, int n_blocks,
-                      int shift) {
-    __shared__ unsigned h[16];
-    if (threadIdx.x < 16) h[threadIdx.x] = 0u;
-    __syncthreads();
-    const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
-    if (i < n) {
-        const unsigned d = (keys[i] >> shift) & 15u;
-        atomicAdd(&h[d], 1u);
+constexpr int kHipRadixBits = 8;
+constexpr int kHipRadixBins = 1 << kHipRadixBits;
+constexpr int kHipRadixThreads = 256;
+constexpr int kHipRadixItems = 4;
+constexpr int kHipRadixBlockSpan = kHipRadixThreads * kHipRadixItems;
+
+__global__ void __launch_bounds__(kHipRadixThreads)
+hip_radix_hist_batched_kernel(const unsigned* __restrict__ keys, unsigned* __restrict__ block_hist,
+                              int n, int blocks_per_row, int shift) {
+    __shared__ unsigned s_wave_hist[8][kHipRadixBins];
+    const int tid = (int) threadIdx.x;
+    const int row = (int) blockIdx.y;
+    const int blk = (int) blockIdx.x;
+    const int ws = (int) warpSize;
+    const int lane = (int) __lane_id();
+    const int wave = (ws == 32) ? (tid >> 5) : (tid >> 6);
+    const int n_waves = (ws == 32) ? 8 : 4;
+
+    for (int w = 0; w < n_waves; ++w) s_wave_hist[w][tid] = 0u;
+
+    const unsigned* row_keys = keys + (size_t) row * n;
+    const int blk_base = blk * kHipRadixBlockSpan;
+    unsigned kk[kHipRadixItems];
+#pragma unroll
+    for (int item = 0; item < kHipRadixItems; ++item) {
+        const int idx = blk_base + item * kHipRadixThreads + tid;
+        kk[item] = (idx < n) ? row_keys[idx] : 0u;
     }
     __syncthreads();
-    if (threadIdx.x < 16) block_hist[(size_t) threadIdx.x * n_blocks + blockIdx.x] = h[threadIdx.x];
+
+    const unsigned long long below_mask = (1ULL << lane) - 1ULL;
+#pragma unroll
+    for (int item = 0; item < kHipRadixItems; ++item) {
+        const int item_base = blk_base + item * kHipRadixThreads;
+        if (item_base < n) {
+            const int idx = item_base + tid;
+            const bool valid = idx < n;
+            const unsigned d = valid ? ((kk[item] >> shift) & 255u) : 0u;
+            unsigned long long peer = __ballot(valid);
+#pragma unroll
+            for (int bit = 0; bit < kHipRadixBits; ++bit) {
+                const bool b = (d >> bit) & 1u;
+                const unsigned long long bm = __ballot(b);
+                peer &= (b ? bm : ~bm);
+            }
+            if (valid && (peer & below_mask) == 0ULL) {
+                s_wave_hist[wave][d] += (unsigned) __popcll(peer);
+            }
+        }
+    }
+    __syncthreads();
+
+    unsigned sum = 0u;
+    for (int w = 0; w < n_waves; ++w) sum += s_wave_hist[w][tid];
+    block_hist[((size_t) row * blocks_per_row + blk) * kHipRadixBins + tid] = sum;
 }
 
-__global__ void __launch_bounds__(16)
-hip_radix_scan_kernel(unsigned* __restrict__ block_hist, int n_blocks) {
-    __shared__ unsigned totals[16];
-    const int d = (int) threadIdx.x;
+__global__ void __launch_bounds__(kHipRadixThreads)
+hip_radix_scan_batched_kernel(unsigned* __restrict__ block_hist, int n_rows, int blocks_per_row) {
+    __shared__ unsigned s_wave_totals[8];
+    const int tid = (int) threadIdx.x;
+    const int row = (int) blockIdx.x;
+    if (row >= n_rows) return;
+    const int ws = (int) warpSize;
+    const int lane = (int) __lane_id();
+    const int wave = (ws == 32) ? (tid >> 5) : (tid >> 6);
+    const int n_waves = (ws == 32) ? 8 : 4;
+
+    const size_t base = (size_t) row * blocks_per_row * kHipRadixBins + tid;
     unsigned run = 0u;
-    for (int b = 0; b < n_blocks; ++b) {
-        const size_t idx = (size_t) d * n_blocks + b;
+    int b = 0;
+    for (; b + 3 < blocks_per_row; b += 4) {
+        const size_t i0 = base + (size_t) b * kHipRadixBins;
+        const unsigned c0 = block_hist[i0];
+        const unsigned c1 = block_hist[i0 + kHipRadixBins];
+        const unsigned c2 = block_hist[i0 + 2 * kHipRadixBins];
+        const unsigned c3 = block_hist[i0 + 3 * kHipRadixBins];
+        block_hist[i0] = run;
+        block_hist[i0 + kHipRadixBins] = run + c0;
+        block_hist[i0 + 2 * kHipRadixBins] = run + c0 + c1;
+        block_hist[i0 + 3 * kHipRadixBins] = run + c0 + c1 + c2;
+        run += c0 + c1 + c2 + c3;
+    }
+    for (; b < blocks_per_row; ++b) {
+        const size_t idx = base + (size_t) b * kHipRadixBins;
         const unsigned c = block_hist[idx];
         block_hist[idx] = run;
         run += c;
     }
-    totals[d] = run;
+
+    unsigned incl = run;
+    for (int off = 1; off < ws; off <<= 1) {
+        const unsigned o = __shfl_up(incl, (unsigned) off, ws);
+        if (lane >= off) incl += o;
+    }
+    if (lane == ws - 1) s_wave_totals[wave] = incl;
     __syncthreads();
-    if (d == 0) {
-        unsigned base = 0u;
-        for (int j = 0; j < 16; ++j) {
-            const unsigned t = totals[j];
-            totals[j] = base;
-            base += t;
+    if (wave == 0) {
+        unsigned wt = (lane < n_waves) ? s_wave_totals[lane] : 0u;
+        for (int off = 1; off < 8; off <<= 1) {
+            const unsigned o = __shfl_up(wt, (unsigned) off, ws);
+            if (lane >= off) wt += o;
         }
+        if (lane < n_waves) s_wave_totals[lane] = wt;
     }
     __syncthreads();
-    const unsigned add = totals[d];
-    for (int b = 0; b < n_blocks; ++b) block_hist[(size_t) d * n_blocks + b] += add;
+    const unsigned wave_excl = (wave > 0) ? s_wave_totals[wave - 1] : 0u;
+    const unsigned bin_offset = wave_excl + (incl - run);
+
+    if (bin_offset != 0u) {
+        b = 0;
+        for (; b + 3 < blocks_per_row; b += 4) {
+            const size_t i0 = base + (size_t) b * kHipRadixBins;
+            block_hist[i0] += bin_offset;
+            block_hist[i0 + kHipRadixBins] += bin_offset;
+            block_hist[i0 + 2 * kHipRadixBins] += bin_offset;
+            block_hist[i0 + 3 * kHipRadixBins] += bin_offset;
+        }
+        for (; b < blocks_per_row; ++b) {
+            block_hist[base + (size_t) b * kHipRadixBins] += bin_offset;
+        }
+    }
 }
 
-__global__ void __launch_bounds__(256)
-hip_radix_scatter_kernel(const unsigned* __restrict__ keys_in, const int* __restrict__ vals_in,
-                         unsigned* __restrict__ keys_out, int* __restrict__ vals_out,
-                         const unsigned* __restrict__ block_hist, int n, int n_blocks, int shift) {
-    __shared__ unsigned s_cnt[8][16];
+__global__ void __launch_bounds__(kHipRadixThreads)
+hip_radix_scatter_batched_kernel(const unsigned* __restrict__ keys_in, const int* __restrict__ vals_in,
+                                 unsigned* __restrict__ keys_out, int* __restrict__ vals_out,
+                                 const unsigned* __restrict__ block_offsets, int n, int blocks_per_row, int shift) {
+    __shared__ unsigned s_wave_hist[8][kHipRadixBins];
+    __shared__ unsigned s_wave_base[8][kHipRadixBins];
     const int tid = (int) threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int i = (int) blockIdx.x * 256 + tid;
-    const bool valid = i < n;
-    const unsigned k = valid ? keys_in[i] : 0u;
-    const int v = valid ? vals_in[i] : 0;
-    const unsigned d = valid ? ((k >> shift) & 15u) : 16u;
-    unsigned my_lane_rank = 0u;
+    const int row = (int) blockIdx.y;
+    const int blk = (int) blockIdx.x;
+    const int ws = (int) warpSize;
+    const int lane = (int) __lane_id();
+    const int wave = (ws == 32) ? (tid >> 5) : (tid >> 6);
+    const int n_waves = (ws == 32) ? 8 : 4;
+
+    for (int w = 0; w < n_waves; ++w) s_wave_hist[w][tid] = 0u;
+    unsigned my_bin_base = block_offsets[((size_t) row * blocks_per_row + blk) * kHipRadixBins + tid];
+
+    const size_t row_off = (size_t) row * n;
+    const unsigned* rk_in = keys_in + row_off;
+    const int* rv_in = vals_in + row_off;
+    unsigned* rk_out = keys_out + row_off;
+    int* rv_out = vals_out + row_off;
+
+    const int blk_base = blk * kHipRadixBlockSpan;
+    unsigned kk[kHipRadixItems];
+    int vv[kHipRadixItems];
 #pragma unroll
-    for (int b = 0; b < 16; ++b) {
-        const unsigned long long mask = __ballot_sync(0xffffffffu, valid && d == (unsigned) b);
-        if (lane == 0) s_cnt[warp][b] = (unsigned) __popcll(mask);
-        if (valid && d == (unsigned) b) my_lane_rank = (unsigned) __popcll(mask & ((1ULL << lane) - 1ULL));
+    for (int item = 0; item < kHipRadixItems; ++item) {
+        const int idx = blk_base + item * kHipRadixThreads + tid;
+        if (idx < n) {
+            kk[item] = rk_in[idx];
+            vv[item] = rv_in[idx];
+        } else {
+            kk[item] = 0u;
+            vv[item] = 0;
+        }
     }
     __syncthreads();
-    if (valid) {
-        unsigned dst = block_hist[(size_t) d * n_blocks + blockIdx.x] + my_lane_rank;
+
+    const unsigned long long below_mask = (1ULL << lane) - 1ULL;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            if (w < warp) dst += s_cnt[w][d];
+    for (int item = 0; item < kHipRadixItems; ++item) {
+        const int item_base = blk_base + item * kHipRadixThreads;
+        if (item_base < n) {
+            const int idx = item_base + tid;
+            const bool valid = idx < n;
+            const unsigned k = kk[item];
+            const int v = vv[item];
+            const unsigned d = valid ? ((k >> shift) & 255u) : 0u;
+
+            unsigned long long peer = __ballot(valid);
+#pragma unroll
+            for (int bit = 0; bit < kHipRadixBits; ++bit) {
+                const bool b = (d >> bit) & 1u;
+                const unsigned long long bm = __ballot(b);
+                peer &= (b ? bm : ~bm);
+            }
+            unsigned wave_rank = 0u;
+            if (valid) {
+                wave_rank = (unsigned) __popcll(peer & below_mask);
+                if (wave_rank == 0u) {
+                    s_wave_hist[wave][d] = (unsigned) __popcll(peer);
+                }
+            }
+            __syncthreads();
+
+            unsigned run = my_bin_base;
+            for (int w = 0; w < n_waves; ++w) {
+                const unsigned c = s_wave_hist[w][tid];
+                s_wave_hist[w][tid] = 0u;
+                s_wave_base[w][tid] = run;
+                run += c;
+            }
+            my_bin_base = run;
+            __syncthreads();
+
+            if (valid) {
+                const unsigned dst = s_wave_base[wave][d] + wave_rank;
+                rk_out[dst] = k;
+                rv_out[dst] = v;
+            }
         }
-        keys_out[dst] = k;
-        vals_out[dst] = v;
     }
 }
 
-cudaError_t hip_radix_sort_pairs(void* temp, size_t& temp_bytes, const unsigned* keys_in, unsigned* keys_out,
-                                 const int* vals_in, int* vals_out, int n, cudaStream_t s) {
-    const int n_blocks = n > 0 ? (n + 255) / 256 : 1;
-    const size_t k_bytes = ((size_t) n * sizeof(unsigned) + 255) & ~size_t(255);
-    const size_t v_bytes = ((size_t) n * sizeof(int) + 255) & ~size_t(255);
-    const size_t h_bytes = ((size_t) 16 * n_blocks * sizeof(unsigned) + 255) & ~size_t(255);
+cudaError_t hip_radix_sort_pairs_batched(void* temp, size_t& temp_bytes, const unsigned* keys_in, unsigned* keys_out,
+                                         const int* vals_in, int* vals_out, int n, int n_rows, cudaStream_t s) {
+    const int blocks_per_row = n > 0 ? (n + kHipRadixBlockSpan - 1) / kHipRadixBlockSpan : 1;
+    const int rows = n_rows > 0 ? n_rows : 1;
+    const size_t total_elems = (size_t) rows * (n > 0 ? n : 0);
+    const size_t k_bytes = (total_elems * sizeof(unsigned) + 255) & ~size_t(255);
+    const size_t v_bytes = (total_elems * sizeof(int) + 255) & ~size_t(255);
+    const size_t h_bytes = ((size_t) rows * blocks_per_row * kHipRadixBins * sizeof(unsigned) + 255) & ~size_t(255);
     if (temp == nullptr) {
         temp_bytes = k_bytes + v_bytes + h_bytes;
         return cudaSuccess;
     }
-    if (n <= 0) return cudaSuccess;
+    if (n <= 0 || n_rows <= 0) return cudaSuccess;
     char* p = static_cast<char*>(temp);
     auto* tmp_k = reinterpret_cast<unsigned*>(p);
     auto* tmp_v = reinterpret_cast<int*>(p + k_bytes);
     auto* hist = reinterpret_cast<unsigned*>(p + k_bytes + v_bytes);
-    for (int pass = 0; pass < 8; ++pass) {
-        const int shift = pass * 4;
+    const dim3 grid((unsigned) blocks_per_row, (unsigned) n_rows);
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = pass * kHipRadixBits;
         const unsigned* src_k = (pass == 0) ? keys_in : ((pass & 1) ? tmp_k : keys_out);
         const int* src_v = (pass == 0) ? vals_in : ((pass & 1) ? tmp_v : vals_out);
         unsigned* dst_k = (pass & 1) ? keys_out : tmp_k;
         int* dst_v = (pass & 1) ? vals_out : tmp_v;
-        hip_radix_hist_kernel<<<(unsigned) n_blocks, 256, 0, s>>>(src_k, hist, n, n_blocks, shift);
-        hip_radix_scan_kernel<<<1, 16, 0, s>>>(hist, n_blocks);
-        hip_radix_scatter_kernel<<<(unsigned) n_blocks, 256, 0, s>>>(src_k, src_v, dst_k, dst_v, hist, n, n_blocks,
-                                                                     shift);
+        hip_radix_hist_batched_kernel<<<grid, kHipRadixThreads, 0, s>>>(src_k, hist, n, blocks_per_row, shift);
+        hip_radix_scan_batched_kernel<<<(unsigned) n_rows, kHipRadixThreads, 0, s>>>(hist, n_rows, blocks_per_row);
+        hip_radix_scatter_batched_kernel<<<grid, kHipRadixThreads, 0, s>>>(
+            src_k, src_v, dst_k, dst_v, hist, n, blocks_per_row, shift);
     }
     return cudaGetLastError();
 }
@@ -1583,9 +1722,11 @@ struct WideBuffers {
     WideRow* rows;
     char* temp;             // kWideRows sorts' storage, `temp_stride` bytes apart
     size_t temp_bytes, temp_stride;
+#if !defined(__HIP_PLATFORM_AMD__)
     cudaStream_t side[kWideRows - 1];   // rows 1.. sort there, row 0 on the caller's stream
     cudaEvent_t fork;
     cudaEvent_t join[kWideRows - 1];
+#endif
 };
 
 bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
@@ -1595,9 +1736,11 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         int n_vocab;
         void* base;
         size_t temp_bytes;
+#if !defined(__HIP_PLATFORM_AMD__)
         cudaStream_t side[kWideRows - 1];
         cudaEvent_t fork;
         cudaEvent_t join[kWideRows - 1];
+#endif
     };
     static std::mutex mu;
     static std::vector<Slot> slots;
@@ -1613,6 +1756,9 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         if (s.device == device && s.stream == stream) slot = &s;
     if (slot == nullptr) {
         if (stream_capturing(stream)) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+        Slot ns{device, stream, 0, nullptr, 0};
+#else
         Slot ns{device, stream, 0, nullptr, 0, {}, nullptr, {}};
         bool ok = cudaEventCreateWithFlags(&ns.fork, cudaEventDisableTiming) == cudaSuccess;
         for (int i = 0; ok && i < kWideRows - 1; ++i)
@@ -1622,6 +1768,7 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
             (void) cudaGetLastError();
             return false;
         }
+#endif
         slots.push_back(ns);
         slot = &slots.back();
     }
@@ -1630,14 +1777,23 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
     if (slot->n_vocab < n_vocab) {
         size_t temp = 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        if (hip_radix_sort_pairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr,
-                                 (const int*) nullptr, (int*) nullptr, n_vocab,
-                                 (cudaStream_t) stream) != cudaSuccess) {
+        if (hip_radix_sort_pairs_batched(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr,
+                                         (const int*) nullptr, (int*) nullptr, n_vocab, kWideRows,
+                                         (cudaStream_t) stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const size_t row = (size_t) kWideRows * n_vocab * 4;
+        temp = (temp + 255) / 256 * 256;
+        void* base = nullptr;
+        if (stream_capturing(stream) || cudaMalloc(&base, 4 * row + 2 * chunks + state + temp) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
 #else
         if (cub::DeviceRadixSort::SortPairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr,
                                             (const int*) nullptr, (int*) nullptr, n_vocab, 0, 32,
                                             (cudaStream_t) stream) != cudaSuccess) {
-#endif
             (void) cudaGetLastError();
             return false;
         }
@@ -1648,6 +1804,7 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
             (void) cudaGetLastError();
             return false;
         }
+#endif
         if (slot->base != nullptr) retired.push_back(slot->base);
         slot->base = base;
         slot->n_vocab = n_vocab;
@@ -1666,11 +1823,13 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
     out.temp = b + 4 * have + 2 * chunks + state;
     out.temp_bytes = slot->temp_bytes;
     out.temp_stride = slot->temp_bytes;
+#if !defined(__HIP_PLATFORM_AMD__)
     for (int i = 0; i < kWideRows - 1; ++i) {
         out.side[i] = slot->side[i];
         out.join[i] = slot->join[i];
     }
     out.fork = slot->fork;
+#endif
     return true;
 }
 
@@ -1691,6 +1850,15 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
             pr, k, w.keys_in, w.ids_in, w.rows);
+#if defined(__HIP_PLATFORM_AMD__)
+        size_t temp = w.temp_bytes;
+        const cudaError_t se = hip_radix_sort_pairs_batched(
+            w.temp, temp, w.keys_in, w.keys, w.ids_in, w.ids, n_vocab, R, cs);
+        if (se != cudaSuccess) {
+            basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));
+            std::exit(1);
+        }
+#else
         // each row's sort on a stream of its own, joined before the terms
         if (R > 1 && cudaEventRecord(w.fork, cs) != cudaSuccess) {
             basalt::log::error("basalt", "sample_tokens sort: cannot fork the rows' sorts");
@@ -1702,13 +1870,8 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
             const cudaStream_t ss = t == 0 ? cs : w.side[t - 1];
             cudaError_t se = t == 0 ? cudaSuccess : cudaStreamWaitEvent(ss, w.fork, 0);
             if (se == cudaSuccess)
-#if defined(__HIP_PLATFORM_AMD__)
-                se = hip_radix_sort_pairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
-                                          w.ids_in + o, w.ids + o, n_vocab, ss);
-#else
                 se = cub::DeviceRadixSort::SortPairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
                                                      w.ids_in + o, w.ids + o, n_vocab, 0, 32, ss);
-#endif
             if (se == cudaSuccess && t > 0) se = cudaEventRecord(w.join[t - 1], ss);
             if (se != cudaSuccess) {
                 basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));
@@ -1720,6 +1883,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
                 basalt::log::error("basalt", "sample_tokens sort: cannot join the rows' sorts");
                 std::exit(1);
             }
+#endif
         const dim3 grid(kWideChunks / 32, (unsigned) R), tgrid(kWideChunks / kWideTermChunks, (unsigned) R);
         if (p.top_p < 1.0f) {
             sampler_wide_terms_kernel<<<tgrid, kWideTermThreads, 0, cs>>>(w.keys, n_vocab, k, pr, 1, w.terms, w.part, w.rows);
