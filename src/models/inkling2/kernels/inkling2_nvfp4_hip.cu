@@ -897,7 +897,7 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_gu_swiglu_hip_kernel(
 
 // ---- 6. Block=256 SoA NVFP4 DN Decode Kernel (32 rows/CTA + coalesced float4 store via 512 B LDS) --------------
 
-template <int NC>
+template <int NC, bool WAVE_STORE>
 __device__ __forceinline__ void dn_b256_step_nc(
         gptr_u8 s_qs_base,
         u32x2_a8 d64, uint32_t d_last, float sc,
@@ -932,7 +932,16 @@ __device__ __forceinline__ void dn_b256_step_nc(
         }
     }
     lds_barrier();
-    {
+    if constexpr (WAVE_STORE) {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int wave = tid >> 5;                        // 0..7 (wave-uniform on gfx1201)
+        const int lane = tid & 31;                        // 0..31
+        if (wave < n_valid && lane < 8) {
+            const f32x4_t v = *reinterpret_cast<const f32x4_t*>(&s_out[wave][lane * 4]);
+            store_f32x4_saddr(uniform_gptr_mut(out + (size_t) ent_dst[base + wave] * kE + cta_row0),
+                              static_cast<uint32_t>(lane * 16), v);
+        }
+    } else {
         const int tid = static_cast<int>(threadIdx.x);
         if (tid < 8) {
             const uint32_t off = static_cast<uint32_t>(tid * 16);
@@ -949,6 +958,7 @@ __device__ __forceinline__ void dn_b256_step_nc(
 }
 
 // Grid = (72, cap_groups, 1), Block = (256, 1, 1) -> 32 rows/CTA, 8 lanes/row, 512 B LDS coalesced float4 store.
+template <bool WAVE_STORE>
 __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
         const unsigned long long* __restrict__ grp_ptr,
         const int32_t* __restrict__ grp_start,
@@ -996,9 +1006,9 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
         if (cnt == 1) {
             const gptr_u8 hqp[1] = {uniform_gptr(hq + (size_t) e0 * kF)};
             const gptr_u8 hdp[1] = {uniform_gptr(hd + (size_t) e0 * kFBlk32)};
-            dn_b256_step_nc<1>(s_qs_base, d64, d_last, sc,
-                               hqp, hdp, ent_dst, e0, 1, cta_row0,
-                               s_out, s_out_dirty, out);
+            dn_b256_step_nc<1, WAVE_STORE>(s_qs_base, d64, d_last, sc,
+                                           hqp, hdp, ent_dst, e0, 1, cta_row0,
+                                           s_out, s_out_dirty, out);
         } else if (cnt == 2) {
             const gptr_u8 hqp[2] = {
                 uniform_gptr(hq + (size_t) (e0 + 0) * kF),
@@ -1008,9 +1018,9 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
                 uniform_gptr(hd + (size_t) (e0 + 0) * kFBlk32),
                 uniform_gptr(hd + (size_t) (e0 + 1) * kFBlk32)
             };
-            dn_b256_step_nc<2>(s_qs_base, d64, d_last, sc,
-                               hqp, hdp, ent_dst, e0, 2, cta_row0,
-                               s_out, s_out_dirty, out);
+            dn_b256_step_nc<2, WAVE_STORE>(s_qs_base, d64, d_last, sc,
+                                           hqp, hdp, ent_dst, e0, 2, cta_row0,
+                                           s_out, s_out_dirty, out);
         } else if (cnt == 3) {
             const gptr_u8 hqp[3] = {
                 uniform_gptr(hq + (size_t) (e0 + 0) * kF),
@@ -1022,9 +1032,9 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
                 uniform_gptr(hd + (size_t) (e0 + 1) * kFBlk32),
                 uniform_gptr(hd + (size_t) (e0 + 2) * kFBlk32)
             };
-            dn_b256_step_nc<3>(s_qs_base, d64, d_last, sc,
-                               hqp, hdp, ent_dst, e0, 3, cta_row0,
-                               s_out, s_out_dirty, out);
+            dn_b256_step_nc<3, WAVE_STORE>(s_qs_base, d64, d_last, sc,
+                                           hqp, hdp, ent_dst, e0, 3, cta_row0,
+                                           s_out, s_out_dirty, out);
         } else {
             for (int base = e0; base < e1; base += 4) {
                 const int n = min(4, e1 - base);
@@ -1043,9 +1053,9 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
                     uniform_gptr(hd + (size_t) i2 * kFBlk32),
                     uniform_gptr(hd + (size_t) i3 * kFBlk32)
                 };
-                dn_b256_step_nc<4>(s_qs_base, d64, d_last, sc,
-                                   hqp, hdp, ent_dst, base, n, cta_row0,
-                                   s_out, s_out_dirty, out);
+                dn_b256_step_nc<4, WAVE_STORE>(s_qs_base, d64, d_last, sc,
+                                               hqp, hdp, ent_dst, base, n, cta_row0,
+                                               s_out, s_out_dirty, out);
             }
         }
     }
@@ -1105,6 +1115,7 @@ void nvfp4_soa_moe_decode_hip(const unsigned long long* grp_ptr, const int32_t* 
     if (cap_groups <= 0 || cap_entries <= 0) return;
     static const int fuse_swiglu_mode = env_fuse_swiglu_mode();
     static const bool dn_b256 = env_flag_default_on("BASALT_NVFP4_DN_B256");
+    static const bool dn_b256_wave_store = env_flag_default_on("BASALT_NVFP4_DN_B256_WAVE_STORE");
     static const bool swiglu_b128 = env_flag_default_off("BASALT_NVFP4_SWIGLU_B128");
     const bool use_fused = (fuse_swiglu_mode == 0) ? false
                          : (fuse_swiglu_mode == 2) ? ((cap_entries <= 64) || (cap_groups > 32))
@@ -1147,9 +1158,15 @@ void nvfp4_soa_moe_decode_hip(const unsigned long long* grp_ptr, const int32_t* 
 
     if (dn_b256) {
         const dim3 g_dn(72u, static_cast<unsigned>(cap_groups), 1u);
-        nvfp4_soa_dn_b256_hip_kernel<<<g_dn, 256, 0, s>>>(
-            grp_ptr, grp_start, n_groups, ent_dst, hq, hd, out);
-        ck(cudaGetLastError(), "nvfp4_soa_dn_b256_hip_kernel");
+        if (dn_b256_wave_store) {
+            nvfp4_soa_dn_b256_hip_kernel<true><<<g_dn, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, hd, out);
+            ck(cudaGetLastError(), "nvfp4_soa_dn_b256_hip_kernel<wave_store>");
+        } else {
+            nvfp4_soa_dn_b256_hip_kernel<false><<<g_dn, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, hd, out);
+            ck(cudaGetLastError(), "nvfp4_soa_dn_b256_hip_kernel<serial_store>");
+        }
     } else {
         const dim3 g_dn(144u, static_cast<unsigned>(cap_groups), 1u);
         nvfp4_soa_dn_hip_kernel<<<g_dn, 128, 0, s>>>(
