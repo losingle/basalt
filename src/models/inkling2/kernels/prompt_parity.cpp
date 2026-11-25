@@ -424,6 +424,45 @@ void test_sort() {
     failures += !ok;
     const double us = time_us([&] { moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
     std::printf("  moe_sort 2,048 rows x 8: %.1f us\n", us);
+
+    // Asymmetric EP2 sort parity (e.g. 128 experts split 42 + 86)
+    {
+        constexpr int n0 = 42;
+        int total_covered = 0;
+        for (int rank = 0; rank < 2; ++rank) {
+            const int n_local = (rank == 0) ? n0 : (NE - n0);
+            std::vector<int32_t> eb(n_local + 1, 0), et, ed, ee;
+            for (int le = 0; le < n_local; ++le) {
+                eb[le] = (int32_t) et.size();
+                const int ge = (rank == 0) ? le : (n0 + le);
+                for (int i = 0; i < P; ++i) {
+                    if (ids[(size_t) i] == ge) {
+                        et.push_back(i / K);
+                        ed.push_back(i);
+                        ee.push_back(le);
+                    }
+                }
+            }
+            const int cnt = (int) et.size();
+            eb[n_local] = cnt;
+            total_covered += cnt;
+            cudaMemset(bounds, 0, (size_t) (NE + 1) * sizeof(int32_t));
+            cudaMemset(tok, 0, (size_t) P * sizeof(int32_t));
+            cudaMemset(dst, 0, (size_t) P * sizeof(int32_t));
+            cudaMemset(ex, 0, (size_t) P * sizeof(int32_t));
+            moe_sort_ep2_asym(dids, R, K, NE, n0, rank, scr, bounds, tok, dst, ex, S);
+            const bool aok = host(bounds, n_local + 1) == eb && host(tok, cnt) == et && host(dst, cnt) == ed &&
+                             host(ex, cnt) == ee;
+            char label[64];
+            std::snprintf(label, sizeof label, "moe_sort_ep2_asym rank %d (n0=%d)", rank, n0);
+            std::printf("%-44s %s\n", label, aok ? "exact" : "FAIL");
+            failures += !aok;
+        }
+        const bool cov_ok = (total_covered == P);
+        std::printf("%-44s %s\n", "moe_sort_ep2_asym total pair coverage", cov_ok ? "exact" : "FAIL");
+        failures += !cov_ok;
+    }
+
     cudaFree(dids);
     cudaFree(bounds);
     cudaFree(tok);

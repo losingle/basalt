@@ -54,6 +54,11 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
 /// writing bounds[0..n_expert_total/2] with bounds[n_expert_total/2] = local pair count.
 void moe_sort_ep2(const int32_t* ids, int rows, int k, int n_expert_total, int rank, void* scratch, int32_t* bounds,
                   int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
+/// Asymmetric EP2 sort for `rank` (0 or 1): rank 0 keeps experts [0, n0_experts) under local indices [0, n0_experts);
+/// rank 1 keeps experts [n0_experts, n_expert_total) mapped to [0, n_expert_total - n0_experts), writing
+/// bounds[0..n_local] with bounds[n_local] = local pair count.
+void moe_sort_ep2_asym(const int32_t* ids, int rows, int k, int n_expert_total, int n0_experts, int rank, void* scratch,
+                       int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
 #if defined(BASALT_HIP)
 /// Replicated dynamic-balanced EP2 prompt sort for `rank`: greedily partitions experts across ranks 0/1 using LPT on
 /// block cost, writes 512-bit `owner_mask` (16 uint32s), and scatters owned pairs under their global expert IDs.

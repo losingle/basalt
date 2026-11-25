@@ -456,11 +456,7 @@ public:
         if (r.pos == 0) restart_positions(r.n_tokens);
         if (std::string e; !ensure_positions(r.pos + r.n_tokens, e)) return {model::Status::Refused, "inkling2: " + e};
         hist_.resize((size_t) r.pos);
-#if defined(BASALT_HIP)
-        if (prompt_ && r.n_tokens > 16 && !m_.tp2_asym_experts()) return prompt_->read(r, hist_);   // PROMPT HOOK
-#else
         if (prompt_ && r.n_tokens > 16) return prompt_->read(r, hist_);   // PROMPT HOOK
-#endif
         std::string err;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxRows) {
             if (r.stop && r.stop()) break;
@@ -508,11 +504,7 @@ public:
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
         if (std::string e; !ensure_positions(pos + n_rows, e)) return {model::Status::Refused, "inkling2: " + e};
         hist_.resize((size_t) pos);
-#if defined(BASALT_HIP)
-        if (prompt_ && n_rows > 16 && !m_.tp2_asym_experts()) return prompt_->read_rows(rows, n_rows, pos, g_.image_token, hist_);
-#else
         if (prompt_ && n_rows > 16) return prompt_->read_rows(rows, n_rows, pos, g_.image_token, hist_);
-#endif
         std::string err;
         for (int at = 0; at < n_rows; at += kMaxRows) {
             const int n = std::min(kMaxRows, n_rows - at);

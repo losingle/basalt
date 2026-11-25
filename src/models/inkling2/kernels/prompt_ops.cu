@@ -196,6 +196,56 @@ __global__ void __launch_bounds__(32) sort_scatter_ep2_kernel(const int32_t* __r
     }
 }
 
+__global__ void __launch_bounds__(256) sort_count_ep2_asym_kernel(const int32_t* __restrict__ ids, int pairs,
+                                                                  int n0_experts, int n_local, int rank,
+                                                                  int32_t* __restrict__ counts) {
+    __shared__ int32_t hist[kMaxExpert];
+    for (int e = threadIdx.x; e < n_local; e += blockDim.x) hist[e] = 0;
+    lds_barrier();
+    const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+        const int ge = ids[i];
+        if (rank == 0) {
+            if (ge >= 0 && ge < n0_experts) atomicAdd(&hist[ge], 1);
+        } else {
+            if (ge >= n0_experts && ge - n0_experts < n_local) atomicAdd(&hist[ge - n0_experts], 1);
+        }
+    }
+    lds_barrier();
+    for (int e = threadIdx.x; e < n_local; e += blockDim.x) counts[(size_t) blockIdx.x * n_local + e] = hist[e];
+}
+
+__global__ void __launch_bounds__(32) sort_scatter_ep2_asym_kernel(const int32_t* __restrict__ ids, int pairs, int k,
+                                                                   int n0_experts, int n_local, int rank,
+                                                                   const int32_t* __restrict__ counts,
+                                                                   int32_t* __restrict__ tok, int32_t* __restrict__ dst,
+                                                                   int32_t* __restrict__ exp) {
+    __shared__ int32_t next[kMaxExpert];
+    const int lane = threadIdx.x;
+    for (int e = lane; e < n_local; e += 32) next[e] = counts[(size_t) blockIdx.x * n_local + e];
+    __syncwarp();
+    const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
+    for (int i0 = lo; i0 < hi; i0 += 32) {
+        const int i = i0 + lane;
+        const int ge = i < hi ? ids[i] : -1;
+        const int le = (rank == 0) ? ge : (ge - n0_experts);
+        const int e = (ge >= 0 && ((rank == 0 && ge < n0_experts) || (rank == 1 && ge >= n0_experts)) && le < n_local)
+                          ? le
+                          : -1;
+        const unsigned same = __match_any_sync(0xffffffffu, e);
+        const int rank_in_warp = __popc(same & ((1u << lane) - 1u));
+        if (e >= 0) {
+            const int at = next[e] + rank_in_warp;
+            tok[at] = i / k;
+            dst[at] = i;
+            exp[at] = e;
+        }
+        __syncwarp();
+        if (e >= 0 && rank_in_warp == 0) next[e] += __popc(same);
+        __syncwarp();
+    }
+}
+
 #if defined(BASALT_HIP)
 __global__ void __launch_bounds__(kMaxExpert) sort_scan_ep2_balanced_kernel(int32_t* __restrict__ counts, int n_blocks,
                                                                             int n_expert_total, int rank,
@@ -364,6 +414,26 @@ void moe_sort_ep2(const int32_t* ids, int rows, int k, int n_expert_total, int r
     check("moe_sort_ep2/scan");
     sort_scatter_ep2_kernel<<<nb, 32, 0, s>>>(ids, pairs, k, n_local, rank, counts, tok, dst, exp);
     check("moe_sort_ep2/scatter");
+}
+
+void moe_sort_ep2_asym(const int32_t* ids, int rows, int k, int n_expert_total, int n0_experts, int rank,
+                       void* scratch, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream) {
+    const int pairs = rows * k;
+    if (pairs <= 0) return;
+    if (n0_experts <= 0 || n0_experts >= n_expert_total)
+        throw std::runtime_error("inkling2 moe_sort_ep2_asym: invalid n0_experts");
+    if (rank != 0 && rank != 1) throw std::runtime_error("inkling2 moe_sort_ep2_asym: invalid rank");
+    const int n_local = (rank == 0) ? n0_experts : (n_expert_total - n0_experts);
+    if (n_local > kMaxExpert) throw std::runtime_error("inkling2 moe_sort_ep2_asym: more than 512 local experts");
+    cudaStream_t s = (cudaStream_t) stream;
+    int32_t* counts = static_cast<int32_t*>(scratch);
+    const int nb = sort_blocks(pairs);
+    sort_count_ep2_asym_kernel<<<nb, 256, 0, s>>>(ids, pairs, n0_experts, n_local, rank, counts);
+    check("moe_sort_ep2_asym/count");
+    sort_scan_ep2_kernel<<<1, kMaxExpert, 0, s>>>(counts, nb, n_local, bounds);
+    check("moe_sort_ep2_asym/scan");
+    sort_scatter_ep2_asym_kernel<<<nb, 32, 0, s>>>(ids, pairs, k, n0_experts, n_local, rank, counts, tok, dst, exp);
+    check("moe_sort_ep2_asym/scatter");
 }
 
 #if defined(BASALT_HIP)

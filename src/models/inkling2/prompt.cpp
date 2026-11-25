@@ -408,6 +408,29 @@ public:
             }
             cudaSetDevice(dev0_);
         }
+        if (tp2_ && m_.tp2_asym_experts()) {
+            uint32_t asym_owner[16] = {};
+            const int n0 = m_.tp2_n0_experts();
+            for (int e = std::max(0, n0); e < g_.n_expert && e < 512; ++e) {
+                asym_owner[e >> 5] |= (1u << (e & 31));
+            }
+            cudaSetDevice(dev0_);
+            if (cudaMemcpyAsync(b_.ex_owner, asym_owner, sizeof(asym_owner), cudaMemcpyHostToDevice, stream_) !=
+                    cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "cannot initialize asymmetric EP2 owner mask";
+                return false;
+            }
+            cudaSetDevice(dev1_);
+            if (cudaMemcpyAsync(b1_.ex_owner, asym_owner, sizeof(asym_owner), cudaMemcpyHostToDevice, peer_stream_) !=
+                    cudaSuccess ||
+                cudaStreamSynchronize(peer_stream_) != cudaSuccess) {
+                cudaSetDevice(dev0_);
+                err = "cannot initialize peer asymmetric EP2 owner mask";
+                return false;
+            }
+            cudaSetDevice(dev0_);
+        }
         if (prof_on_) {
             cudaSetDevice(dev0_);
             cudaEventCreate(&prof_bkt_ev0_);
@@ -650,8 +673,9 @@ private:
                 layer_phase_b(b_, mmq_, w0, c0, s, l, rows, 0, stream_, true, true);
                 cudaSetDevice(dev1_);
                 layer_phase_b(b1_, *mmq1_, w1, c1, s, l, rows, 1, peer_stream_, true, true);
-                const uint32_t* owner0 = m_.tp2_replicated_experts() ? b_.ex_owner : nullptr;
-                const uint32_t* owner1 = m_.tp2_replicated_experts() ? b1_.ex_owner : nullptr;
+                const bool use_owner = m_.tp2_replicated_experts() || m_.tp2_asym_experts();
+                const uint32_t* owner0 = use_owner ? b_.ex_owner : nullptr;
+                const uint32_t* owner1 = use_owner ? b1_.ex_owner : nullptr;
                 comm_->allreduce_prefill_moe_postconv(
                     b_.gu, b1_.gu, b_.rw, b1_.rw, b_.ids, b1_.ids, owner0, owner1, rows, g_.n_used,
                     b_.pos, b1_.pos, w0.ffn_post_conv, w1.ffn_post_conv, c0.m_ring, c1.m_ring,
@@ -2080,7 +2104,8 @@ private:
 #if defined(BASALT_HIP)
         if (E == kWidth && (E % 64) == 0) {
             const bool rep_ep2 = ep_rank >= 0 && m_.tp2_replicated_experts();
-            const int n_local = (ep_rank >= 0 && !rep_ep2) ? g_.n_expert / 2 : g_.n_expert;
+            const int n_local =
+                (ep_rank < 0 || rep_ep2) ? g_.n_expert : (ep_rank == 0 ? m_.tp2_n0_experts() : m_.tp2_n1_experts());
             const bool use_q8_i8 =
                 (w.gu_type == 8 && w.d_type == 8 && n_local <= 1024 && (g_.n_ff_exp % 64) == 0 && q8_prefill_i8_);
             const bool use_moe_fp8 = is_fp4_fp8_layer(w) || is_q8_fp8_layer(w);
@@ -2159,10 +2184,13 @@ private:
         const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
 #if defined(BASALT_HIP)
         const bool rep_ep2 = ep_rank >= 0 && m_.tp2_replicated_experts();
+        const bool asym_ep2 = ep_rank >= 0 && m_.tp2_asym_experts();
+        const int n_local =
+            (ep_rank < 0 || rep_ep2) ? g_.n_expert : (ep_rank == 0 ? m_.tp2_n0_experts() : m_.tp2_n1_experts());
 #else
         const bool rep_ep2 = false;
-#endif
         const int n_local = (ep_rank >= 0 && !rep_ep2) ? g_.n_expert / 2 : g_.n_expert;
+#endif
 #if defined(BASALT_HIP)
         if (router_fp8_ready) {
             const uint8_t* x_fp8 = reinterpret_cast<const uint8_t*>(b.xh_qkv);
@@ -2186,6 +2214,9 @@ private:
         if (rep_ep2) {
             moe_sort_ep2_balanced(b.ids, rows, k, g_.n_expert, ep_rank, b.sort_scr, b.bounds, b.tok, b.dst, b.exp,
                                   b.ex_owner, stream);
+        } else if (asym_ep2) {
+            moe_sort_ep2_asym(b.ids, rows, k, g_.n_expert, m_.tp2_n0_experts(), ep_rank, b.sort_scr, b.bounds, b.tok,
+                              b.dst, b.exp, stream);
         } else
 #endif
         if (ep_rank >= 0) {
@@ -2203,11 +2234,12 @@ private:
         auto finish_combine = [&](bool out_fp16 = false) {
             if (ep_rank >= 0) {
 #if defined(BASALT_HIP)
+                const uint32_t* owner = (rep_ep2 || asym_ep2) ? b.ex_owner : nullptr;
                 if (out_fp16) {
                     moe_combine_ep2_fp16(reinterpret_cast<const uint16_t*>(b.gu), b.rw, b.ids, rows, k, ep_rank, b.moe,
-                                         stream, rep_ep2 ? b.ex_owner : nullptr);
+                                         stream, owner);
                 } else {
-                    moe_combine_ep2(b.gu, b.rw, b.ids, rows, k, ep_rank, b.moe, stream, rep_ep2 ? b.ex_owner : nullptr);
+                    moe_combine_ep2(b.gu, b.rw, b.ids, rows, k, ep_rank, b.moe, stream, owner);
                 }
 #else
                 (void) out_fp16;
@@ -2365,14 +2397,15 @@ private:
 #if defined(BASALT_HIP)
         const bool use_fp8 = is_fp4_fp8_layer(w);
         const bool rep_ep2 = ep_rank >= 0 && m_.tp2_replicated_experts();
+        const bool asym_ep2 = ep_rank >= 0 && m_.tp2_asym_experts();
+        const uint32_t* owner = (rep_ep2 || asym_ep2) ? b.ex_owner : nullptr;
         auto finish_combine = [&]() {
             if (ep_rank >= 0) {
                 if (use_fp8) {
                     moe_combine_ep2_fp16(reinterpret_cast<const uint16_t*>(b.gu), b.rw, b.ids, rows, g_.n_used, ep_rank,
-                                         b.moe, stream, rep_ep2 ? b.ex_owner : nullptr);
+                                         b.moe, stream, owner);
                 } else {
-                    moe_combine_ep2(b.gu, b.rw, b.ids, rows, g_.n_used, ep_rank, b.moe, stream,
-                                    rep_ep2 ? b.ex_owner : nullptr);
+                    moe_combine_ep2(b.gu, b.rw, b.ids, rows, g_.n_used, ep_rank, b.moe, stream, owner);
                 }
             } else if (use_fp8) {
                 moe_combine_fp16(reinterpret_cast<const uint16_t*>(b.gu), b.rw, rows, g_.n_used, b.moe, stream);
