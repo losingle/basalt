@@ -111,23 +111,29 @@ cmake --build build-hip -j16
 
 ## 4. `basalt-bench` Throughput (Single & Dual R9700 vs `docs/models/inkling2.md` Reference)
 
-Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, uncontended idle GPUs):
+Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, `Inkling-2-Mini-NVFP4-DQ8`, uncontended idle GPUs):
 `bin/basalt-bench --model Inkling-2-Mini-NVFP4-q8.basalt -t conv,struct,prose -p 16384 --seed 42`
-(and `-t conv --seed 42 --spec 1` for plain decode; `--gpu 0,1` for Phase 5A).
+(Phase 2C–5A used default KV; Wave B14–B18 dual-card benchmarks used `-c 8320 --gpu 0,1 --kv fp8 --spec 8` across `-r 3` / `-r 5`).
 
-| Test | Phase 2C (1× R9700) | Phase 4A (1× R9700) | Phase 4B (1× R9700) | Phase 5A (2× R9700 TP2+EP2) | Speedup (5A vs 4B) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
+| Test | Phase 2C (1× R9700) | Phase 4B (1× R9700) | Phase 5A (2× R9700) | Wave B18 `pro` (`-r 5`) | Wave B18 `flash` (`-r 3` / `-r 5`) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp16384` (FP32 / FP16 AR) | `550 tok/s` | `4555 tok/s` | `5057 tok/s` | **6330 / 6943 tok/s** (`6286 / 6869` wall) | **1.25x / 1.37x** | 12,310 tok/s (16K) | 3,093 (`pp512`) |
-| `tg conv` (`--spec 8` DSpark) | `70.3 tok/s` | `118.3 tok/s` | `133.3 tok/s` (`55.5%` / `2.53`) | **159.8 tok/s** (`46.9%` / `2.66`) | **1.20x** | 347 tok/s | 94.5 tok/s |
-| `tg conv` (`--spec 1` plain) | `38.7 tok/s` | `90.0 tok/s` | `89.6 tok/s` (`1200` tok) | **108.4 tok/s** (`9.21 ms`/step) | **1.21x** | - | - |
-| `tg struct` (`--spec 8` DSpark) | `126.1 tok/s` | `242.8 tok/s` | `256.2 tok/s` (`95.4%` / `5.81`) | **326.7 tok/s** (`90.4%` / `5.20`) | **1.27x** | 628 tok/s | 92.5 tok/s |
-| `tg prose` (`--spec 8` DSpark) | `57.6 tok/s` | `97.8 tok/s` | `100.2 tok/s` (`41.4%` / `1.51`) | **127.5 tok/s** (`33.5%` / `1.98`) | **1.27x** | 296 tok/s | 94.5 tok/s |
+| `pp16384` | `550 tok/s` | `5,057 tok/s` | `6,330 / 6,943 tok/s` | **`16,153.5 tok/s`** | **`16,098.3–16,113.4 tok/s`** | `12,310 tok/s` (16K) | `3,093` (`pp512`) |
+| `tg conv` (`--spec 8`) | `70.3 tok/s` | `133.3 tok/s` | `159.8 tok/s` | **`219.94 tok/s`** | **`249.18–251.22 tok/s`** | `347 tok/s` | `94.5 tok/s` |
+| `tg conv` (`--spec 1`) | `38.7 tok/s` | `89.6 tok/s` | `108.4 tok/s` | — | — | - | - |
+| `tg struct` (`--spec 8`) | `126.1 tok/s` | `256.2 tok/s` | `326.7 tok/s` | **`471.88`** (peak `486.98`) | **`499.60`** (`-r 3`, peak **`522.12`**) / `482.85` (`-r 5`) | `628 tok/s` | `92.5 tok/s` |
+| `tg prose` (`--spec 8`) | `57.6 tok/s` | `100.2 tok/s` | `127.5 tok/s` | **`181.39 tok/s`** | **`196.17–199.82 tok/s`** | `296 tok/s` | `94.5 tok/s` |
 
-## 5. Known HIP Limitations & Phase 5 Optimization Roadmap
+### Wave B14–B18 Highlights (Dual R9700 `TP2+EP2`, 1M Context & Audit)
+- **Physical Roofline & 512K Odd-`units` Fix (`--spec 1`)**: Measured `mclk = 1258 MHz` gives `1,288.2 GB/s` dual-card pin bandwidth. Fixing `attn_wmma` `units = 64` channel camping (exact `2.000 MiB` CTA stride) via odd-`units` alignment flattened `64K → 256K → 512K → 960K` FP8 KV slopes to **`1,214.1 / 1,217.9 / 1,229.1 GB/s`** (`1,284.6 GB/s` FP16 @ 256K). Zero-cache high-entropy `pp16384` scales from `9,792.6 tok/s` (`1.687s`, `1× R9700`) to **`16,432.3 tok/s`** (`1.015s`, `2× R9700`).
+- **1M Context & Precision Verification**: Non-repetitive **`975,140`-token** corpus achieved **3/3 verbatim needle recall** (`367.17s`); `1M fp8 --spec 8` sustains `124.2 tok/s` @ `512K` and `81.0 tok/s` @ `960K`; `fp16` vs `fp8` KV KLD is `4.531e-06` (`@34K`) and `1.190e-05` (`@256K`, both `64/64` Top-1).
+- **RDNA4 Decode Kernels & `T=8` Verify KL / 30-Task Eval**: Single-pass `NC=8` NVFP4 MoE, 4-expert single-pass router (`router_ep_stage_128_4exp_hip`), `attn_helper_combine` (with helper CTA arrival-count fix `db1ec1fe`), and redundant `SCOPE_SYS` L3 flush removal reduce `1×T=8` outer verify from `14.223 ms` (`WB16 pro`) → `14.126 ms` (`WB18 pro`) → `13.074 ms` (`WB18 flash`). Teacher-forced `--spec 8 --diag-teacher --spec-oracle` (`1b07914a`, `64` rows vs `g0_all_off`) measures `Verify Mean KL = 0.001890` (`P95 = 0.003500`, `63/64` Top-1; `b18_pro` `P95 = 0.001453`, `64/64`), isolated `singleton=0.35 + rank=6` adds `0.002790` (`64/64`), and 30-task automated eval (`temp=0.6`, Math/Code/JSON/Logic) scores **`30/30` vs `30/30`** (`+12.6%` faster).
+- **Continuous Batching & Stability**: Fused multi-slot P2P AllReduce and batched attention cut `6×T=1` nodes from `1,687` (`25.17 ms`) → `631` (`15.49 ms`, `-38.5%`); `fp8_192k_par6` reaches `356.40 t/s` (`B16`) / `333.86 t/s` (`B18`) at `c=6` and **`324.71 t/s`** (`think_c6`) with `0` errors. Full audit: `0` register spills across core `.cu.o` binaries, `128/128` CTest PASS (+ explicit `inkling2_batch_decode_test`), `0` kernel GPU faults.
+
+## 5. Known HIP Limitations & Interconnect Probe
 
 ### Remaining Limitations
 - `MMVQ_MMA` remains disabled on HIP (`mmvq_mma_sms() == 0`).
-- `src/core/vmm.cpp` returns `supported() = false` on HIP (32 GiB R9700 holds `Inkling-2-Mini-NVFP4-q8.basalt` with `13.4 GiB` headroom without expert spill, though extreme multi-hundred-K contexts that require VMM expert spilling remain gated until HIP virtual memory management is wired).
+- `src/core/vmm.cpp` returns `supported() = false` on HIP (dual 32 GiB R9700 cards hold `Inkling-2-Mini-NVFP4-q8.basalt` + 1M FP8 KV in VRAM without expert spill; configs requiring VMM expert spilling remain gated until HIP virtual memory management is wired).
 - `vision::current_context()` returns `nullptr` on HIP (`nvdec`/hardware video interop omitted; video decoding falls back to CPU).
 - `gqa_attn_parity` skips CUDA frozen decode hashes on HIP and verifies HIP sweep determinism instead.
 
@@ -138,11 +144,3 @@ Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, uncontended idle 
   - `64 KiB`: `8.27 us (7.92 GB/s)` uni / `10.26 us (12.78 GB/s agg)` bidir
   - `1 MiB`: `51.08 us (20.53 GB/s)` uni / `54.16 us (38.72 GB/s agg)` bidir
   - `16 MiB`: `600.31 us (27.95 GB/s)` uni / `607.65 us (55.22 GB/s agg)` bidir
-
-### Optimization Roadmap Toward Surpassing RTX 5090
-1. **Phase 4B — Single-R9700 FP16 WMMA `Q8_0` Dense/MoE, Batched DSpark Commit & 0-Spill `window_gemm_nvfp4` (Complete)**:
-   - Ported `Q8_0` dense prefill (`proj`/`out`) & `Q8_0` MoE to native `gfx1201` Magic-FP16 WMMA (`0` spill), batched `DsparkHook::commit`, and eliminated scratch spills across all 6 `window_gemm_nvfp4` instantiations.
-2. **Phase 5A — Dual-R9700 (`2× R9700`) TP2+EP2 Parallelism (Complete)**:
-   - Implemented coherent uncached P2P decode AllReduce (`6.0–11.0 us`), ping-pong prefill AllReduce (FP32 & `BASALT_TP2_PREFILL_FP16=1`), KV/proj/out/head TP2 and expert EP2 sharding (`+25–37%` prefill, `+20–27%` decode).
-3. **Phase 5B — TP2+EP2 Kernel, Overlap & Microarchitecture Optimization (Next)**:
-   - Profile per-stage decode & prefill bottlenecks and decode kernel ELF spills/occupancy to close the gap from 1.25–1.37x toward full dual-R9700 bandwidth/compute scaling (`2× 640 GB/s = 1.28 TB/s`, `2× 375 TOP/s iu8 / 184 TFLOP/s f16`).
