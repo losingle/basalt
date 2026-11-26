@@ -972,6 +972,16 @@ public:
             const float v = std::strtof(e, &end);
             if (end != e && v >= 0.0f && v <= 1.0f) opt_flash_moe_tail_tau_ = v;
         }
+        if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_RANK")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 1 && v <= 8) opt_flash_moe_tail_rank_ = (int) v;
+        }
+        if (const char* e = std::getenv("BASALT_FLASH_MOE_SINGLETON_TAU")) {
+            char* end = nullptr;
+            const float v = std::strtof(e, &end);
+            if (end != e && v >= 0.0f && v <= 1.0f) opt_flash_moe_singleton_tau_ = v;
+        }
 #endif
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&ra_st_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -2381,6 +2391,8 @@ private:
             rf.rec_n = nullptr;
             rf.bias_pct = 100;
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
+            rf.moe_tail_rank = opt_flash_moe_tail_rank_;
+            rf.moe_singleton_tau = opt_flash_moe_singleton_tau_;
         }
         if (fuse_pa_router) {
             post_attn_router_hip(pa, rf, rows, stream_);
@@ -2445,7 +2457,8 @@ private:
                                              g_.expert_scale, btab, /*rank=*/-1, rlog_, ids_, rw_, ex_ptr_, ex_start_,
                                              ex_ng_, ex_dst_, ex_tok_, /*owner_mask=*/nullptr, ex_done_, stream_,
                                              ex_tally_ + (size_t) l * g_.n_expert, nullptr, nullptr,
-                                             opt_flash_moe_tail_tau_);
+                                             opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
+                                             opt_flash_moe_singleton_tau_);
             } else {
                 bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
                 moe_plan(ids_, rows, g_.n_used, g_.n_expert, btab, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_,
@@ -2885,6 +2898,8 @@ private:
             rf.rec_n = nullptr;
             rf.bias_pct = is_tp2 ? 0 : 100;
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
+            rf.moe_tail_rank = opt_flash_moe_tail_rank_;
+            rf.moe_singleton_tau = opt_flash_moe_singleton_tau_;
         }
         if (is_tp2 && total <= kDecodeRows) {
             BatchRingDesc br;
@@ -2967,7 +2982,8 @@ private:
                                              g_.expert_scale, btab, is_tp2 ? bc.rank : -1, bc.rlog, bc.ids, bc.rw,
                                              bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok,
                                              is_tp2 ? bc.ex_owner : nullptr, bc.ex_done, bc.stream, tally_ptr, nullptr,
-                                             nullptr, opt_flash_moe_tail_tau_);
+                                             nullptr, opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
+                                             opt_flash_moe_singleton_tau_);
             } else {
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert;
@@ -3874,6 +3890,8 @@ private:
             rf.rec_n = nullptr;
             rf.bias_pct = 0;
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
+            rf.moe_tail_rank = opt_flash_moe_tail_rank_;
+            rf.moe_singleton_tau = opt_flash_moe_singleton_tau_;
         }
 
         PostAttn pa;
@@ -3919,7 +3937,8 @@ private:
                 router_moe_plan_ep2_balanced(rc.nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
                                              g_.expert_scale, btab, rc.rank, rc.rlog, rc.ids, rc.rw, rc.ex_ptr,
                                              rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok, rc.ex_owner, rc.ex_done,
-                                             rc.stream, tally_ptr, nullptr, nullptr, opt_flash_moe_tail_tau_);
+                                             rc.stream, tally_ptr, nullptr, nullptr, opt_flash_moe_tail_tau_,
+                                             opt_flash_moe_tail_rank_, opt_flash_moe_singleton_tau_);
             } else {
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert;
@@ -4591,6 +4610,8 @@ private:
     bool opt_flash_screen_head_ = false;
     float opt_flash_screen_margin_ = 4.0f;
     float opt_flash_moe_tail_tau_ = 0.0f;
+    int opt_flash_moe_tail_rank_ = 5;
+    float opt_flash_moe_singleton_tau_ = 0.0f;
     void* head_scr_ = nullptr;
     void* head_xq_ = nullptr;
     ParPeerLaunch par_launch_;

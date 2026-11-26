@@ -779,6 +779,91 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_ep2_balanced_kernel(
     }
 }
 
+template <int RMAX, int EBIT_WORDS>
+__device__ __forceinline__ void router_ep_token_store_scatter(
+    int t, int k, float weight_scale, float moe_tail_tau, int tail_rank, bool defer_norm,
+    int lane, int my_id, float my_sel, int32_t* __restrict__ ids, float* __restrict__ rw,
+    uint32_t (&sh_ebits)[128][EBIT_WORDS]) {
+    int32_t* out_ids = ids + (size_t) t * k;
+    float* out_w = rw + (size_t) t * k;
+    const float w0 = __shfl_sync(0xffffffffu, my_sel, 0);
+    if (moe_tail_tau > 0.f && lane >= tail_rank && lane < k && my_sel < moe_tail_tau * w0) {
+        my_id = -1;
+        my_sel = 0.f;
+    }
+    if (defer_norm) {
+        if (lane < k) {
+            out_ids[lane] = my_id;
+            out_w[lane] = (my_id >= 0) ? my_sel : 0.f;
+            if (my_id >= 0) {
+                const int idx = t * k + lane;
+                atomicOr(&sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
+            }
+        }
+    } else {
+        float sum = 0.f;
+        for (int pick = 0; pick < k; ++pick) sum += __shfl_sync(0xffffffffu, my_sel, pick);
+        if (lane < k) {
+            out_ids[lane] = my_id;
+            out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * weight_scale) : 0.f;
+            if (my_id >= 0) {
+                const int idx = t * k + lane;
+                if constexpr (RMAX == 1) {
+                    atomicOr(&sh_ebits[my_id][0], 1u << (idx & 31));
+                } else {
+                    atomicOr(&sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
+                }
+            }
+        }
+    }
+}
+
+template <int RMAX, int KWARPS, int EBIT_WORDS>
+__device__ __forceinline__ void router_ep_prune_singletons(
+    int rows, int k, int n, float weight_scale, int tail_rank, float moe_singleton_tau,
+    int warp, int lane, int32_t* __restrict__ ids, float* __restrict__ rw,
+    uint32_t (&sh_ebits)[128][EBIT_WORDS]) {
+    if constexpr (RMAX > 1) {
+        if (moe_singleton_tau <= 0.f || rows < 2) return;
+        for (int t = warp; t < rows; t += KWARPS) {
+            int32_t* out_ids = ids + (size_t) t * k;
+            float* out_w = rw + (size_t) t * k;
+            int my_id = (lane < k) ? out_ids[lane] : -1;
+            float my_sel = (lane < k && my_id >= 0) ? out_w[lane] : 0.f;
+            const float w0 = __shfl_sync(0xffffffffu, my_sel, 0);
+            if (lane >= tail_rank && lane < k && my_id >= 0 && my_sel < moe_singleton_tau * w0) {
+                int total_cnt = __popc(sh_ebits[my_id][0]);
+                if (n > 32) total_cnt += __popc(sh_ebits[my_id][1]);
+                if (n > 64) {
+                    total_cnt += __popc(sh_ebits[my_id][2]);
+                    total_cnt += __popc(sh_ebits[my_id][3]);
+                }
+                if constexpr (RMAX > 8) {
+                    if (n > 128) {
+                        total_cnt += __popc(sh_ebits[my_id][4]);
+                        total_cnt += __popc(sh_ebits[my_id][5]);
+                        total_cnt += __popc(sh_ebits[my_id][6]);
+                        total_cnt += __popc(sh_ebits[my_id][7]);
+                    }
+                }
+                if (total_cnt == 1) {
+                    const int idx = t * k + lane;
+                    atomicAnd(&sh_ebits[my_id][idx >> 5], ~(1u << (idx & 31)));
+                    my_id = -1;
+                    my_sel = 0.f;
+                    out_ids[lane] = -1;
+                }
+            }
+            float sum = 0.f;
+            for (int pick = 0; pick < k; ++pick) sum += __shfl_sync(0xffffffffu, my_sel, pick);
+            if (lane < k) {
+                out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * weight_scale) : 0.f;
+            }
+        }
+        lds_barrier();
+    }
+}
+
 template <int RMAX, bool EP2>
 __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
     const float* __restrict__ x, const float* __restrict__ gate, const float* __restrict__ bias,
@@ -787,7 +872,8 @@ __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
     unsigned long long* __restrict__ ptr, int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
     int32_t* __restrict__ dst, int32_t* __restrict__ tok, uint32_t* __restrict__ owner_mask,
     uint32_t* __restrict__ tally, unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau) {
+    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau,
+    int moe_tail_rank, float moe_singleton_tau) {
     constexpr int kRtrBlocks = 64;
     constexpr int kRtrThreads = 256;
     constexpr int kGemvThreads = 192;
@@ -924,6 +1010,9 @@ __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
     }
     lds_barrier();
 
+    const int tail_rank = (moe_tail_rank < 1) ? 1 : (moe_tail_rank > k ? k : moe_tail_rank);
+    const bool defer_norm = (RMAX > 1) && (moe_singleton_tau > 0.f) && (rows >= 2);
+
     // All 8 warps = 1 full 32-lane warp per token across T = 1..16 (4 experts/lane, GL2-coherent loads).
     for (int t = warp; t < rows; t += 8) {
         const float* lg = logits + (size_t) t * 128;
@@ -941,8 +1030,6 @@ __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
             s[j] = si;
             b[j] = si + sh_bias[ex];
         }
-        int32_t* out_ids = ids + (size_t) t * k;
-        float* out_w = rw + (size_t) t * k;
         int my_id = 0;
         float my_sel = 0.f;
         for (int pick = 0; pick < k; ++pick) {
@@ -977,27 +1064,12 @@ __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
                 my_sel = ls;
             }
         }
-        const float w0 = __shfl_sync(0xffffffffu, my_sel, 0);
-        if (moe_tail_tau > 0.f && lane >= 5 && lane < k && my_sel < moe_tail_tau * w0) {
-            my_id = -1;
-            my_sel = 0.f;
-        }
-        float sum = 0.f;
-        for (int pick = 0; pick < k; ++pick) sum += __shfl_sync(0xffffffffu, my_sel, pick);
-        if (lane < k) {
-            out_ids[lane] = my_id;
-            out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * weight_scale) : 0.f;
-            if (my_id >= 0) {
-                const int idx = t * k + lane;
-                if constexpr (RMAX == 1) {
-                    atomicOr(&sh_ebits[my_id][0], 1u << (idx & 31));
-                } else {
-                    atomicOr(&sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
-                }
-            }
-        }
+        router_ep_token_store_scatter<RMAX>(t, k, weight_scale, moe_tail_tau, tail_rank, defer_norm, lane, my_id,
+                                            my_sel, ids, rw, sh_ebits);
     }
     lds_barrier();
+    router_ep_prune_singletons<RMAX, 8>(rows, k, n, weight_scale, tail_rank, moe_singleton_tau, warp, lane, ids, rw,
+                                        sh_ebits);
 
     uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     uint32_t m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
@@ -1152,7 +1224,8 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_128cta_kerne
     unsigned long long* __restrict__ ptr, int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
     int32_t* __restrict__ dst, int32_t* __restrict__ tok, uint32_t* __restrict__ owner_mask,
     uint32_t* __restrict__ tally, unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau) {
+    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau,
+    int moe_tail_rank, float moe_singleton_tau) {
     constexpr int kRtrBlocks = 128;
     constexpr int kGemvThreads = 192;
     constexpr int kGemvWarps = 6;
@@ -1264,6 +1337,9 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_128cta_kerne
     }
     lds_barrier();
 
+    const int tail_rank = (moe_tail_rank < 1) ? 1 : (moe_tail_rank > k ? k : moe_tail_rank);
+    const bool defer_norm = (RMAX > 1) && (moe_singleton_tau > 0.f) && (rows >= 2);
+
     for (int t = warp; t < rows; t += kGemvWarps) {
         const float* lg = logits + (size_t) t * 128;
         float s[4], b[4];
@@ -1281,8 +1357,6 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_128cta_kerne
             s[j] = si;
             b[j] = si + sh_bias[ex];
         }
-        int32_t* out_ids = ids + (size_t) t * k;
-        float* out_w = rw + (size_t) t * k;
         int my_id = 0;
         float my_sel = 0.f;
         for (int pick = 0; pick < k; ++pick) {
@@ -1317,27 +1391,12 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_128cta_kerne
                 my_sel = ls;
             }
         }
-        const float w0 = __shfl_sync(0xffffffffu, my_sel, 0);
-        if (moe_tail_tau > 0.f && lane >= 5 && lane < k && my_sel < moe_tail_tau * w0) {
-            my_id = -1;
-            my_sel = 0.f;
-        }
-        float sum = 0.f;
-        for (int pick = 0; pick < k; ++pick) sum += __shfl_sync(0xffffffffu, my_sel, pick);
-        if (lane < k) {
-            out_ids[lane] = my_id;
-            out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * weight_scale) : 0.f;
-            if (my_id >= 0) {
-                const int idx = t * k + lane;
-                if constexpr (RMAX == 1) {
-                    atomicOr(&sh_ebits[my_id][0], 1u << (idx & 31));
-                } else {
-                    atomicOr(&sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
-                }
-            }
-        }
+        router_ep_token_store_scatter<RMAX>(t, k, weight_scale, moe_tail_tau, tail_rank, defer_norm, lane, my_id,
+                                            my_sel, ids, rw, sh_ebits);
     }
     lds_barrier();
+    router_ep_prune_singletons<RMAX, kGemvWarps>(rows, k, n, weight_scale, tail_rank, moe_singleton_tau, warp, lane,
+                                                ids, rw, sh_ebits);
 
     uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     uint32_t m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
@@ -1492,7 +1551,8 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_32cta_kernel
     unsigned long long* __restrict__ ptr, int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
     int32_t* __restrict__ dst, int32_t* __restrict__ tok, uint32_t* __restrict__ owner_mask,
     uint32_t* __restrict__ tally, unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau) {
+    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau,
+    int moe_tail_rank, float moe_singleton_tau) {
     constexpr int kRtrBlocks = 32;
     constexpr int kGemvThreads = 192;
     constexpr int kGemvWarps = 6;
@@ -1627,6 +1687,9 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_32cta_kernel
     }
     lds_barrier();
 
+    const int tail_rank = (moe_tail_rank < 1) ? 1 : (moe_tail_rank > k ? k : moe_tail_rank);
+    const bool defer_norm = (RMAX > 1) && (moe_singleton_tau > 0.f) && (rows >= 2);
+
     for (int t = warp; t < rows; t += kGemvWarps) {
         const float* lg = logits + (size_t) t * 128;
         float s[4], b[4];
@@ -1643,8 +1706,6 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_32cta_kernel
             s[j] = si;
             b[j] = si + sh.last.sh_bias[ex];
         }
-        int32_t* out_ids = ids + (size_t) t * k;
-        float* out_w = rw + (size_t) t * k;
         int my_id = 0;
         float my_sel = 0.f;
         for (int pick = 0; pick < k; ++pick) {
@@ -1679,27 +1740,12 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_32cta_kernel
                 my_sel = ls;
             }
         }
-        const float w0 = __shfl_sync(0xffffffffu, my_sel, 0);
-        if (moe_tail_tau > 0.f && lane >= 5 && lane < k && my_sel < moe_tail_tau * w0) {
-            my_id = -1;
-            my_sel = 0.f;
-        }
-        float sum = 0.f;
-        for (int pick = 0; pick < k; ++pick) sum += __shfl_sync(0xffffffffu, my_sel, pick);
-        if (lane < k) {
-            out_ids[lane] = my_id;
-            out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * weight_scale) : 0.f;
-            if (my_id >= 0) {
-                const int idx = t * k + lane;
-                if constexpr (RMAX == 1) {
-                    atomicOr(&sh.last.sh_ebits[my_id][0], 1u << (idx & 31));
-                } else {
-                    atomicOr(&sh.last.sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
-                }
-            }
-        }
+        router_ep_token_store_scatter<RMAX>(t, k, weight_scale, moe_tail_tau, tail_rank, defer_norm, lane, my_id,
+                                            my_sel, ids, rw, sh.last.sh_ebits);
     }
     lds_barrier();
+    router_ep_prune_singletons<RMAX, kGemvWarps>(rows, k, n, weight_scale, tail_rank, moe_singleton_tau, warp, lane,
+                                                ids, rw, sh.last.sh_ebits);
 
     uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     uint32_t m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
@@ -4985,24 +5031,53 @@ inline float effective_moe_tail_tau(float arg_tau) {
         if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_TAU")) {
             char* end = nullptr;
             const float v = std::strtof(e, &end);
-            if (end != e && v > 0.f && v < 1.f) return v;
+            if (end != e && v > 0.f && v <= 1.f) return v;
         }
         return 0.f;
     }();
     return env_tau;
 }
 
+inline int effective_moe_tail_rank(int arg_rank, int k) {
+    if (arg_rank != 5) return std::max(1, std::min(k, arg_rank));
+    static const int env_rank = []() {
+        if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_RANK")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 1 && v <= 8) return (int) v;
+        }
+        return 5;
+    }();
+    return std::max(1, std::min(k, env_rank));
+}
+
+inline float effective_moe_singleton_tau(float arg_stau) {
+    if (arg_stau > 0.f) return arg_stau;
+    static const float env_stau = []() {
+        if (const char* e = std::getenv("BASALT_FLASH_MOE_SINGLETON_TAU")) {
+            char* end = nullptr;
+            const float v = std::strtof(e, &end);
+            if (end != e && v > 0.f && v <= 1.f) return v;
+        }
+        return 0.f;
+    }();
+    return env_stau;
+}
+
 void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float* bias, int rows, int k, int n_expert,
                                   float weight_scale, const unsigned long long* blobs, int rank, float* logits,
                                   int32_t* ids, float* rw, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
                                   int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt, void* stream,
-                                  uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float moe_tail_tau) {
+                                  uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float moe_tail_tau,
+                                  int moe_tail_rank, float moe_singleton_tau) {
     if (rows <= 0 || k <= 0) return;
     if (rows > kDecodeRows || k > 16 || n_expert != 128)
         throw std::runtime_error("inkling2 router_moe_plan_ep2_balanced: unsupported geometry");
     const bool ep2 = (rank >= 0);
     const int bpct = ep2 ? ep2_bias_pct() : 100;
     const float tail_tau = effective_moe_tail_tau(moe_tail_tau);
+    const int tail_rank = effective_moe_tail_rank(moe_tail_rank, k);
+    const float singleton_tau = effective_moe_singleton_tau(moe_singleton_tau);
     const bool use_128 = router_128cta_enabled();
     const bool use_64 = !use_128 && router_64cta_enabled();
     auto launch = [&](auto ep2_tag) {
@@ -5012,66 +5087,66 @@ void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float
                 bk::launch_pdl(router_moe_plan_ep2_balanced_128cta_kernel<1, kEp2>, dim3(128), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else if (rows <= 4) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_128cta_kernel<4, kEp2>, dim3(128), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else if (rows <= 8) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_128cta_kernel<8, kEp2>, dim3(128), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_128cta_kernel<16, kEp2>, dim3(128), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             }
         } else if (use_64) {
             if (rows == 1) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<1, kEp2>, dim3(64), dim3(256), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else if (rows <= 4) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<4, kEp2>, dim3(64), dim3(256), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else if (rows <= 8) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<8, kEp2>, dim3(64), dim3(256), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<16, kEp2>, dim3(64), dim3(256), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             }
         } else {
             if (rows == 1) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_32cta_kernel<1, kEp2>, dim3(32), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else if (rows <= 4) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_32cta_kernel<4, kEp2>, dim3(32), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else if (rows <= 8) {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_32cta_kernel<8, kEp2>, dim3(32), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             } else {
                 bk::launch_pdl(router_moe_plan_ep2_balanced_32cta_kernel<16, kEp2>, dim3(32), dim3(192), 0,
                                (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
                                rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau);
+                               bpct, tail_tau, tail_rank, singleton_tau);
             }
         }
     };

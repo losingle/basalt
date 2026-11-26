@@ -2095,19 +2095,6 @@ __global__ void __launch_bounds__(256) moe_post_conv_decode_kernel(
     }
 }
 
-inline float effective_moe_tail_tau_glue(float arg_tau) {
-    if (arg_tau > 0.f) return arg_tau;
-    static const float env_tau = []() {
-        if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_TAU")) {
-            char* end = nullptr;
-            const float v = std::strtof(e, &end);
-            if (end != e && v > 0.f && v < 1.f) return v;
-        }
-        return 0.f;
-    }();
-    return env_tau;
-}
-
 void check_rows(int rows, const char* what) {
     if (rows > kDecodeRows) throw std::runtime_error(std::string("inkling2 ") + what + ": more rows than a decode window");
 }
@@ -2161,7 +2148,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
     const bool want_router = ca.fuse_router && streams == 1 && ca.router.gate && ca.router.done_cnt &&
                              ca.router.k > 0 && ca.router.k <= 16 && (ca.norm_out_arr[0] || ca.norm_out);
     if (want_router) {
-        ca.router.moe_tail_tau = effective_moe_tail_tau_glue(ca.router.moe_tail_tau);
+        resolve_router_moe_params(ca.router);
         const bool ep2 = (ca.router.rank >= 0);
         const int bpct = ep2 ? ((ca.router.bias_pct >= 50 && ca.router.bias_pct <= 200) ? ca.router.bias_pct
                                                                                          : ep2_bias_pct())
@@ -2214,7 +2201,8 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
                                          ca.router.ids, ca.router.rw, ca.router.ptr, ca.router.start,
                                          ca.router.n_groups, ca.router.dst, ca.router.tok, ca.router.owner_mask,
                                          ca.router.done_cnt, stream, ca.router.tally, ca.router.rec_blobs,
-                                         ca.router.rec_n, ca.router.moe_tail_tau);
+                                         ca.router.rec_n, ca.router.moe_tail_tau, ca.router.moe_tail_rank,
+                                         ca.router.moe_singleton_tau);
         }
         return;
     }
@@ -2250,7 +2238,8 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
                                      ca.router.weight_scale, ca.router.blobs, ca.router.rank, ca.router.logits,
                                      ca.router.ids, ca.router.rw, ca.router.ptr, ca.router.start, ca.router.n_groups,
                                      ca.router.dst, ca.router.tok, ca.router.owner_mask, ca.router.done_cnt, stream,
-                                     ca.router.tally, ca.router.rec_blobs, ca.router.rec_n, ca.router.moe_tail_tau);
+                                     ca.router.tally, ca.router.rec_blobs, ca.router.rec_n, ca.router.moe_tail_tau,
+                                     ca.router.moe_tail_rank, ca.router.moe_singleton_tau);
     }
 #else
     // 3-4 rows read their inputs once for 4 outputs (they are 8 rows x 18 KB), 5-8 rows once for 2 (twice the blocks, half
@@ -2313,7 +2302,7 @@ void post_attn_router_hip(const PostAttn& a, const RouterFuseArgs& r, int rows, 
     if (a.n_blocks + (a.boundary ? 1 : 0) + 1 > kMaxMix)
         throw std::runtime_error("inkling2 post_attn_router_hip: blocks");
     RouterFuseArgs rf = r;
-    rf.moe_tail_tau = effective_moe_tail_tau_glue(rf.moe_tail_tau);
+    resolve_router_moe_params(rf);
     const int64_t resident = (rows == 1)  ? hip_post_attn_router_resident_cached<1>()
                            : (rows <= 4) ? hip_post_attn_router_resident_cached<4>()
                            : (rows <= 8) ? hip_post_attn_router_resident_cached<8>()
@@ -2332,7 +2321,7 @@ void post_attn_router_hip(const PostAttn& a, const RouterFuseArgs& r, int rows, 
         router_moe_plan_ep2_balanced(a.norm_out, rf.gate, rf.bias, rows, rf.k, 128, rf.weight_scale, rf.blobs, rf.rank,
                                      rf.logits, rf.ids, rf.rw, rf.ptr, rf.start, rf.n_groups, rf.dst, rf.tok,
                                      rf.owner_mask, rf.done_cnt, stream, rf.tally, rf.rec_blobs, rf.rec_n,
-                                     rf.moe_tail_tau);
+                                     rf.moe_tail_tau, rf.moe_tail_rank, rf.moe_singleton_tau);
     }
 }
 #endif

@@ -207,6 +207,32 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                                   (double) tau);
                     o.lossy.push_back({"--flash-moe-tail-tau", effect});
                 }
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-moe-tail-rank") {
+                const char* val = next("--flash-moe-tail-rank");
+                const std::string_view sv(val);
+                int rank = 0;
+                const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), rank);
+                if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || rank < 1 || rank > 8) {
+                    basalt::log::error("basalt", "--flash-moe-tail-rank: R must be in 1..8");
+                    return 2;
+                }
+                const std::string rank_str = std::to_string(rank);
+                basalt::platform::set_env("BASALT_FLASH_MOE_TAIL_RANK", rank_str.c_str());
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-moe-singleton-tau") {
+                const char* val = next("--flash-moe-singleton-tau");
+                char* e = nullptr;
+                const float tau = std::strtof(val, &e);
+                if (e == val || *e != '\0' || !(tau >= 0.0f && tau <= 1.0f)) {
+                    basalt::log::error("basalt", "--flash-moe-singleton-tau: TAU must be in [0, 1]");
+                    return 2;
+                }
+                basalt::platform::set_env("BASALT_FLASH_MOE_SINGLETON_TAU", val);
+                if (tau > 0.0f) {
+                    char effect[128];
+                    std::snprintf(effect, sizeof effect,
+                                  "--flash-moe-singleton-tau %g drops singleton MoE routing tails", (double) tau);
+                    o.lossy.push_back({"--flash-moe-singleton-tau", effect});
+                }
             } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--dspark-chain-conf") {
                 const char* val = next("--dspark-chain-conf");
                 char* e = nullptr;

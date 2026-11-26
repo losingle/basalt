@@ -944,14 +944,14 @@ __global__ void __launch_bounds__(128, 8) nvfp4_soa_dn_hip_kernel(
     }
 }
 
-// ---- 5. Fused 0-LDS-X SoA NVFP4 GU + SwiGLU + q8_1 Kernel (Block=256, 32 rows/CTA, 512 B s_gate LDS) ------
+// ---- 5. Fused 0-LDS-X SoA NVFP4 GU + SwiGLU + q8_1 Kernel (Block=256, 32 rows/CTA, 1024 B s_gate LDS) -----
 
 template <int NC>
 __device__ __forceinline__ void gu_swiglu_step_nc(
         uint64_t blob,
         const gptr_u8 (&xp)[NC], int base, int n_valid,
         int blk_f, float cg, float cu,
-        float (&s_gate)[4][32], bool& s_gate_dirty,
+        float (&s_gate)[8][32], bool& s_gate_dirty,
         int8_t* __restrict__ hq, float* __restrict__ hd) {
     const uint32_t cta_row0 = static_cast<uint32_t>(blk_f) * 32u;
     const int tid_in = static_cast<int>(threadIdx.x);
@@ -1043,7 +1043,7 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_gu_swiglu_hip_kernel(
         float cu,
         int8_t* __restrict__ hq,
         float* __restrict__ hd) {
-    __shared__ __align__(16) float s_gate[4][32];         // 512 B total LDS
+    __shared__ __align__(16) float s_gate[8][32];         // 1024 B total LDS
 
     const int ng = *n_groups;
     const int blk_f = (int) blockIdx.x;                   // 0..35
@@ -1076,22 +1076,34 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_gu_swiglu_hip_kernel(
                 uniform_gptr(x_q8_1 + (size_t) ent_tok[e0 + 2] * kEBlk32)
             };
             gu_swiglu_step_nc<3>(blob, xp, e0, 3, blk_f, cg, cu, s_gate, s_gate_dirty, hq, hd);
+        } else if (cnt == 4) {
+            const gptr_u8 xp[4] = {
+                uniform_gptr(x_q8_1 + (size_t) ent_tok[e0 + 0] * kEBlk32),
+                uniform_gptr(x_q8_1 + (size_t) ent_tok[e0 + 1] * kEBlk32),
+                uniform_gptr(x_q8_1 + (size_t) ent_tok[e0 + 2] * kEBlk32),
+                uniform_gptr(x_q8_1 + (size_t) ent_tok[e0 + 3] * kEBlk32)
+            };
+            gu_swiglu_step_nc<4>(blob, xp, e0, 4, blk_f, cg, cu, s_gate, s_gate_dirty, hq, hd);
         } else {
-            for (int base = e0; base < e1; base += 4) {
-                const int n = min(4, e1 - base);
-                const gptr_u8 xp[4] = {
+            for (int base = e0; base < e1; base += 8) {
+                const int n = min(8, e1 - base);
+                const gptr_u8 xp[8] = {
                     uniform_gptr(x_q8_1 + (size_t) ent_tok[base + 0] * kEBlk32),
                     uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(1, n - 1)] * kEBlk32),
                     uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(2, n - 1)] * kEBlk32),
-                    uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(3, n - 1)] * kEBlk32)
+                    uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(3, n - 1)] * kEBlk32),
+                    uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(4, n - 1)] * kEBlk32),
+                    uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(5, n - 1)] * kEBlk32),
+                    uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(6, n - 1)] * kEBlk32),
+                    uniform_gptr(x_q8_1 + (size_t) ent_tok[base + min(7, n - 1)] * kEBlk32)
                 };
-                gu_swiglu_step_nc<4>(blob, xp, base, n, blk_f, cg, cu, s_gate, s_gate_dirty, hq, hd);
+                gu_swiglu_step_nc<8>(blob, xp, base, n, blk_f, cg, cu, s_gate, s_gate_dirty, hq, hd);
             }
         }
     }
 }
 
-// ---- 6. Block=256 SoA NVFP4 DN Decode Kernel (32 rows/CTA + coalesced float4 store via 512 B LDS) --------------
+// ---- 6. Block=256 SoA NVFP4 DN Decode Kernel (32 rows/CTA + coalesced float4 store via 1024 B LDS) -------------
 
 template <int NC, bool WAVE_STORE>
 __device__ __forceinline__ void dn_b256_step_nc(
@@ -1100,7 +1112,7 @@ __device__ __forceinline__ void dn_b256_step_nc(
         const gptr_u8 (&hqp)[NC], const gptr_u8 (&hdp)[NC],
         const int32_t* __restrict__ ent_dst, int base, int n_valid,
         int cta_row0,
-        float (&s_out)[4][32], bool& s_out_dirty, float* __restrict__ out) {
+        float (&s_out)[8][32], bool& s_out_dirty, float* __restrict__ out) {
     float acc[NC];
     {
         const int tid_in = static_cast<int>(threadIdx.x);
@@ -1153,7 +1165,7 @@ __device__ __forceinline__ void dn_b256_step_nc(
     s_out_dirty = true;
 }
 
-// Grid = (72, cap_groups, 1), Block = (256, 1, 1) -> 32 rows/CTA, 8 lanes/row, 512 B LDS coalesced float4 store.
+// Grid = (72, cap_groups, 1), Block = (256, 1, 1) -> 32 rows/CTA, 8 lanes/row, 1024 B LDS coalesced float4 store.
 template <bool WAVE_STORE>
 __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
         const unsigned long long* __restrict__ grp_ptr,
@@ -1163,7 +1175,7 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
         const int8_t* __restrict__ hq,
         const float* __restrict__ hd,
         float* __restrict__ out) {
-    __shared__ __align__(16) float s_out[4][32];          // 512 B
+    __shared__ __align__(16) float s_out[8][32];          // 1024 B
 
     const int ng = *n_groups;
     const int cta_row0 = (int) blockIdx.x * 32;
@@ -1231,25 +1243,53 @@ __global__ void __launch_bounds__(256, 4) nvfp4_soa_dn_b256_hip_kernel(
             dn_b256_step_nc<3, WAVE_STORE>(s_qs_base, d64, d_last, sc,
                                            hqp, hdp, ent_dst, e0, 3, cta_row0,
                                            s_out, s_out_dirty, out);
+        } else if (cnt == 4) {
+            const gptr_u8 hqp[4] = {
+                uniform_gptr(hq + (size_t) (e0 + 0) * kF),
+                uniform_gptr(hq + (size_t) (e0 + 1) * kF),
+                uniform_gptr(hq + (size_t) (e0 + 2) * kF),
+                uniform_gptr(hq + (size_t) (e0 + 3) * kF)
+            };
+            const gptr_u8 hdp[4] = {
+                uniform_gptr(hd + (size_t) (e0 + 0) * kFBlk32),
+                uniform_gptr(hd + (size_t) (e0 + 1) * kFBlk32),
+                uniform_gptr(hd + (size_t) (e0 + 2) * kFBlk32),
+                uniform_gptr(hd + (size_t) (e0 + 3) * kFBlk32)
+            };
+            dn_b256_step_nc<4, WAVE_STORE>(s_qs_base, d64, d_last, sc,
+                                           hqp, hdp, ent_dst, e0, 4, cta_row0,
+                                           s_out, s_out_dirty, out);
         } else {
-            for (int base = e0; base < e1; base += 4) {
-                const int n = min(4, e1 - base);
+            for (int base = e0; base < e1; base += 8) {
+                const int n = min(8, e1 - base);
                 const int i1 = base + min(1, n - 1);
                 const int i2 = base + min(2, n - 1);
                 const int i3 = base + min(3, n - 1);
-                const gptr_u8 hqp[4] = {
+                const int i4 = base + min(4, n - 1);
+                const int i5 = base + min(5, n - 1);
+                const int i6 = base + min(6, n - 1);
+                const int i7 = base + min(7, n - 1);
+                const gptr_u8 hqp[8] = {
                     uniform_gptr(hq + (size_t) base * kF),
                     uniform_gptr(hq + (size_t) i1 * kF),
                     uniform_gptr(hq + (size_t) i2 * kF),
-                    uniform_gptr(hq + (size_t) i3 * kF)
+                    uniform_gptr(hq + (size_t) i3 * kF),
+                    uniform_gptr(hq + (size_t) i4 * kF),
+                    uniform_gptr(hq + (size_t) i5 * kF),
+                    uniform_gptr(hq + (size_t) i6 * kF),
+                    uniform_gptr(hq + (size_t) i7 * kF)
                 };
-                const gptr_u8 hdp[4] = {
+                const gptr_u8 hdp[8] = {
                     uniform_gptr(hd + (size_t) base * kFBlk32),
                     uniform_gptr(hd + (size_t) i1 * kFBlk32),
                     uniform_gptr(hd + (size_t) i2 * kFBlk32),
-                    uniform_gptr(hd + (size_t) i3 * kFBlk32)
+                    uniform_gptr(hd + (size_t) i3 * kFBlk32),
+                    uniform_gptr(hd + (size_t) i4 * kFBlk32),
+                    uniform_gptr(hd + (size_t) i5 * kFBlk32),
+                    uniform_gptr(hd + (size_t) i6 * kFBlk32),
+                    uniform_gptr(hd + (size_t) i7 * kFBlk32)
                 };
-                dn_b256_step_nc<4, WAVE_STORE>(s_qs_base, d64, d_last, sc,
+                dn_b256_step_nc<8, WAVE_STORE>(s_qs_base, d64, d_last, sc,
                                                hqp, hdp, ent_dst, base, n, cta_row0,
                                                s_out, s_out_dirty, out);
             }

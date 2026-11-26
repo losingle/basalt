@@ -14,6 +14,7 @@
 #endif
 
 #include <cmath>
+#include <cstdlib>
 
 namespace basalt::models::inkling2::glue_common {
 
@@ -311,6 +312,43 @@ __device__ __forceinline__ void router_load_weights_256(const float* __restrict_
     }
 }
 
+inline void resolve_router_moe_params(RouterFuseArgs& rf) {
+    if (rf.moe_tail_tau <= 0.f) {
+        static const float env_tau = []() {
+            if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_TAU")) {
+                char* end = nullptr;
+                const float v = std::strtof(e, &end);
+                if (end != e && v > 0.f && v <= 1.f) return v;
+            }
+            return 0.f;
+        }();
+        rf.moe_tail_tau = env_tau;
+    }
+    if (rf.moe_tail_rank == 5) {
+        static const int env_rank = []() {
+            if (const char* e = std::getenv("BASALT_FLASH_MOE_TAIL_RANK")) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && v >= 1 && v <= 8) return (int) v;
+            }
+            return 5;
+        }();
+        rf.moe_tail_rank = env_rank;
+    }
+    rf.moe_tail_rank = (rf.moe_tail_rank < 1) ? 1 : (rf.moe_tail_rank > rf.k ? rf.k : rf.moe_tail_rank);
+    if (rf.moe_singleton_tau <= 0.f) {
+        static const float env_stau = []() {
+            if (const char* e = std::getenv("BASALT_FLASH_MOE_SINGLETON_TAU")) {
+                char* end = nullptr;
+                const float v = std::strtof(e, &end);
+                if (end != e && v > 0.f && v <= 1.f) return v;
+            }
+            return 0.f;
+        }();
+        rf.moe_singleton_tau = env_stau;
+    }
+}
+
 // Exact last-CTA Top-K (expf sigmoid + bias, tie-break ex < li) + EP2 LPT (cost = 1024 + cv) / EP1 planner.
 // Supports NTHREADS == 128 (4 warps) and NTHREADS == 256 (8 warps); zero global_inv (GL2-coherent logits loads).
 template <int RMAX, int NTHREADS, bool EP2>
@@ -322,6 +360,8 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
     const int warp = tid >> 5;
     const int k = rf.k;
     const int n = rows * k;
+    const int tail_rank = (rf.moe_tail_rank < 1) ? 1 : (rf.moe_tail_rank > k ? k : rf.moe_tail_rank);
+    const bool defer_norm = (RMAX > 1) && (rf.moe_singleton_tau > 0.f) && (rows >= 2);
 
     if (tid < 128) {
         sh.last.blob[tid] = rf.blobs[tid];
@@ -394,26 +434,77 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
             }
         }
         const float w0 = shfl_full(my_sel, 0);
-        if (rf.moe_tail_tau > 0.f && lane >= 5 && lane < k && my_sel < rf.moe_tail_tau * w0) {
+        if (rf.moe_tail_tau > 0.f && lane >= tail_rank && lane < k && my_sel < rf.moe_tail_tau * w0) {
             my_id = -1;
             my_sel = 0.f;
         }
-        float sum = 0.f;
-        for (int pick = 0; pick < k; ++pick) sum += shfl_full(my_sel, pick);
-        if (lane < k) {
-            out_ids[lane] = my_id;
-            out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * rf.weight_scale) : 0.f;
-            if (my_id >= 0) {
-                const int idx = t * k + lane;
-                if constexpr (RMAX == 1) {
-                    atomicOr(&sh.last.sh_ebits[my_id][0], 1u << (idx & 31));
-                } else {
+        if (defer_norm) {
+            if (lane < k) {
+                out_ids[lane] = my_id;
+                out_w[lane] = (my_id >= 0) ? my_sel : 0.f;
+                if (my_id >= 0) {
+                    const int idx = t * k + lane;
                     atomicOr(&sh.last.sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
+                }
+            }
+        } else {
+            float sum = 0.f;
+            for (int pick = 0; pick < k; ++pick) sum += shfl_full(my_sel, pick);
+            if (lane < k) {
+                out_ids[lane] = my_id;
+                out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * rf.weight_scale) : 0.f;
+                if (my_id >= 0) {
+                    const int idx = t * k + lane;
+                    if constexpr (RMAX == 1) {
+                        atomicOr(&sh.last.sh_ebits[my_id][0], 1u << (idx & 31));
+                    } else {
+                        atomicOr(&sh.last.sh_ebits[my_id][idx >> 5], 1u << (idx & 31));
+                    }
                 }
             }
         }
     }
     lds_barrier();
+    if constexpr (RMAX > 1) {
+        if (defer_norm) {
+            for (int t = warp; t < rows; t += kWarps) {
+                int32_t* out_ids = rf.ids + (size_t) t * k;
+                float* out_w = rf.rw + (size_t) t * k;
+                int my_id = (lane < k) ? out_ids[lane] : -1;
+                float my_sel = (lane < k && my_id >= 0) ? out_w[lane] : 0.f;
+                const float w0 = shfl_full(my_sel, 0);
+                if (lane >= tail_rank && lane < k && my_id >= 0 && my_sel < rf.moe_singleton_tau * w0) {
+                    int total_cnt = __popc(sh.last.sh_ebits[my_id][0]);
+                    if (n > 32) total_cnt += __popc(sh.last.sh_ebits[my_id][1]);
+                    if (n > 64) {
+                        total_cnt += __popc(sh.last.sh_ebits[my_id][2]);
+                        total_cnt += __popc(sh.last.sh_ebits[my_id][3]);
+                    }
+                    if constexpr (RMAX > 8) {
+                        if (n > 128) {
+                            total_cnt += __popc(sh.last.sh_ebits[my_id][4]);
+                            total_cnt += __popc(sh.last.sh_ebits[my_id][5]);
+                            total_cnt += __popc(sh.last.sh_ebits[my_id][6]);
+                            total_cnt += __popc(sh.last.sh_ebits[my_id][7]);
+                        }
+                    }
+                    if (total_cnt == 1) {
+                        const int idx = t * k + lane;
+                        atomicAnd(&sh.last.sh_ebits[my_id][idx >> 5], ~(1u << (idx & 31)));
+                        my_id = -1;
+                        my_sel = 0.f;
+                        out_ids[lane] = -1;
+                    }
+                }
+                float sum = 0.f;
+                for (int pick = 0; pick < k; ++pick) sum += shfl_full(my_sel, pick);
+                if (lane < k) {
+                    out_w[lane] = (my_id >= 0) ? (my_sel / (sum + 1e-20f) * rf.weight_scale) : 0.f;
+                }
+            }
+            lds_barrier();
+        }
+    }
 
     uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     uint32_t m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;

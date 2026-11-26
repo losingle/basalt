@@ -2705,8 +2705,11 @@ void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, 
     const bool sys_wb = tp2_sys_wb_enabled();
     const bool want_router = (router != nullptr) && !pa.mix_out && pa.norm_out && router->gate && router->done_cnt &&
                              router->k > 0 && router->k <= 16;
+    RouterFuseArgs rf{};
     if (want_router) {
-        const int bpct = (router->bias_pct >= 50 && router->bias_pct <= 200) ? router->bias_pct : ep2_bias_pct();
+        rf = *router;
+        resolve_router_moe_params(rf);
+        const int bpct = (rf.bias_pct >= 50 && rf.bias_pct <= 200) ? rf.bias_pct : ep2_bias_pct();
         auto try_launch = [&](auto rmax_tag, auto fp16_tag, auto ap_tag) -> bool {
             constexpr int kR = decltype(rmax_tag)::value;
             constexpr bool kF16 = decltype(fp16_tag)::value;
@@ -2714,7 +2717,7 @@ void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, 
             constexpr int kTag = (kR << 3) | ((int) kF16 << 2) | ((int) kAP << 1) | (int) BATCH_RING;
             auto fn = tp2_allreduce_post_attn_mrow_router_kernel<kR, kF16, kAP, BATCH_RING>;
             if (hip_tp2_pa_router_resident_cached<kTag>(fn) < 64) return false;
-            hipLaunchKernelGGL(fn, dim3(64), dim3(256), 0, st, pa, *router, rows, bpct, ps, ms, seq_d, done_d,
+            hipLaunchKernelGGL(fn, dim3(64), dim3(256), 0, st, pa, rf, rows, bpct, ps, ms, seq_d, done_d,
                                peer_flag_base, my_flag_base, sys_wb, br);
             ck(hipGetLastError(), BATCH_RING ? "tp2_allreduce_post_attn_batch_router"
                                              : "tp2_allreduce_post_attn_mrow_router");
@@ -2751,11 +2754,12 @@ void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, 
     }
     ck(hipGetLastError(), BATCH_RING ? "tp2_allreduce_post_attn_batch" : "tp2_allreduce_post_attn_mrow");
     if (want_router) {
-        router_moe_plan_ep2_balanced(pa.norm_out, router->gate, router->bias, rows, router->k, 128,
-                                     router->weight_scale, router->blobs, router->rank, router->logits, router->ids,
-                                     router->rw, router->ptr, router->start, router->n_groups, router->dst,
-                                     router->tok, router->owner_mask, router->done_cnt, stream, router->tally,
-                                     router->rec_blobs, router->rec_n, router->moe_tail_tau);
+        router_moe_plan_ep2_balanced(pa.norm_out, rf.gate, rf.bias, rows, rf.k, 128,
+                                     rf.weight_scale, rf.blobs, rf.rank, rf.logits, rf.ids,
+                                     rf.rw, rf.ptr, rf.start, rf.n_groups, rf.dst,
+                                     rf.tok, rf.owner_mask, rf.done_cnt, stream, rf.tally,
+                                     rf.rec_blobs, rf.rec_n, rf.moe_tail_tau,
+                                     rf.moe_tail_rank, rf.moe_singleton_tau);
     }
 }
 
@@ -3047,19 +3051,22 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
     const bool sys_wb = tp2_sys_wb_enabled();
     const bool want_router = (router != nullptr) && !pa.mix_out && pa.norm_out && router->gate && router->done_cnt &&
                              router->k > 0 && router->k <= 16;
+    RouterFuseArgs rf{};
     if (want_router) {
+        rf = *router;
+        resolve_router_moe_params(rf);
         const int64_t resident =
             already_pushed ? hip_tp2_pa_router_resident_cached<1001>(tp2_allreduce_post_attn_1row_router_kernel<true>)
                            : hip_tp2_pa_router_resident_cached<1000>(tp2_allreduce_post_attn_1row_router_kernel<false>);
         if (resident >= 64) {
             const int bpct =
-                (router->bias_pct >= 50 && router->bias_pct <= 200) ? router->bias_pct : ep2_bias_pct();
+                (rf.bias_pct >= 50 && rf.bias_pct <= 200) ? rf.bias_pct : ep2_bias_pct();
             if (already_pushed) {
                 hipLaunchKernelGGL((tp2_allreduce_post_attn_1row_router_kernel<true>), dim3(64), dim3(256), 0, st, pa,
-                                   *router, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
+                                   rf, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
             } else {
                 hipLaunchKernelGGL((tp2_allreduce_post_attn_1row_router_kernel<false>), dim3(64), dim3(256), 0, st, pa,
-                                   *router, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
+                                   rf, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
             }
             ck(hipGetLastError(), "tp2_allreduce_post_attn_1row_router");
             return;
@@ -3074,11 +3081,11 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
     }
     ck(hipGetLastError(), "tp2_allreduce_post_attn_1row");
     if (want_router) {
-        router_moe_plan_ep2_balanced(pa.norm_out, router->gate, router->bias, 1, router->k, 128, router->weight_scale,
-                                     router->blobs, router->rank, router->logits, router->ids, router->rw, router->ptr,
-                                     router->start, router->n_groups, router->dst, router->tok, router->owner_mask,
-                                     router->done_cnt, stream, router->tally, router->rec_blobs, router->rec_n,
-                                     router->moe_tail_tau);
+        router_moe_plan_ep2_balanced(pa.norm_out, rf.gate, rf.bias, 1, rf.k, 128, rf.weight_scale,
+                                     rf.blobs, rf.rank, rf.logits, rf.ids, rf.rw, rf.ptr,
+                                     rf.start, rf.n_groups, rf.dst, rf.tok, rf.owner_mask,
+                                     rf.done_cnt, stream, rf.tally, rf.rec_blobs, rf.rec_n,
+                                     rf.moe_tail_tau, rf.moe_tail_rank, rf.moe_singleton_tau);
     }
 }
 

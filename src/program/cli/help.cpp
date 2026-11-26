@@ -124,6 +124,8 @@ void usage() {
                  "  --flash-coda-layers MASK  NVFP4 coda shortcuts bitmask in 1..15 over layers 20..23 (lossy; opt-in)\n"
                  "  --flash-fp8-dense N  FP8 dense decode mode in {0, 1, 2, 3} (lossy when > 0; default 0)\n"
                  "  --flash-moe-tail-tau TAU  drop tiny MoE routing tail weights below TAU (lossy when > 0; default 0)\n"
+                 "  --flash-moe-tail-rank R   minimum 0-based MoE rank eligible for tail pruning in 1..8 (default 5)\n"
+                 "  --flash-moe-singleton-tau TAU  drop singleton MoE routing tails (count==1 across batch) below TAU (lossy when > 0; default 0)\n"
                  "  --dspark-chain-conf CONF  DSpark chained speculative confidence gate in [0, 1] (lossless; default 0)\n"
                  "  --route-tail-skip [R]  MoE models: a decode window drops a routed expert no GPU holds when every\n"
                  "                       entry naming it ranks R or lower by router weight (0-based of the model's k):\n"

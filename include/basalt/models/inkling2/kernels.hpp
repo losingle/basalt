@@ -233,7 +233,8 @@ void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float
                                   int32_t* ids, float* rw, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
                                   int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt, void* stream,
                                   uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr,
-                                  int32_t* rec_n = nullptr, float moe_tail_tau = 0.0f);
+                                  int32_t* rec_n = nullptr, float moe_tail_tau = 0.0f,
+                                  int moe_tail_rank = 5, float moe_singleton_tau = 0.0f);
 #endif
 constexpr int kAheadExperts = 8;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
 /// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
@@ -316,7 +317,9 @@ struct RouterFuseArgs {
     unsigned long long* rec_blobs = nullptr;     ///< optional read-ahead blobs
     int32_t* rec_n = nullptr;                    ///< optional read-ahead count
     int bias_pct = 0;                            ///< EP2 LPT bias % (<= 0 -> read BASALT_EP2_BIAS_PCT)
-    float moe_tail_tau = 0.0f;                   ///< Opt-in MoE tail skip threshold (rank >= 5, w[r] < tau * w[0]; 0=off)
+    float moe_tail_tau = 0.0f;                   ///< Opt-in MoE tail skip threshold (rank >= moe_tail_rank, w[r] < tau * w[0]; 0=off)
+    int moe_tail_rank = 5;                       ///< Minimum 0-based rank eligible for tail/singleton pruning (1..k, default 5)
+    float moe_singleton_tau = 0.0f;              ///< Opt-in singleton-only MoE pruning threshold (rows >= 2, cnt==1, rank >= moe_tail_rank; 0=off)
 };
 
 /// Up to kMaxStreams loop controllers over the same rows: stream s blends dest[s] with msg[s] (rows at r * kWidth),
