@@ -754,7 +754,7 @@ __device__ __forceinline__ void attn_wmma_hip_impl(
     const int kvh = a.kv_heads, nh = kvh * kGroup;
     const int d0 = warp * 32;
 
-    // Sample sync_gen at kernel entry before any active CTA can complete QK^T+PV and advance g_attn_sync[sync_idx][1].
+    // Sample sync_gen at kernel entry before any participating CTA can complete QK^T+PV and advance g_attn_sync[sync_idx][1].
     uint32_t sync_gen = 0u;
     if constexpr (FUSE_COMBINE) {
         sync_gen = __builtin_amdgcn_readfirstlane(__hip_atomic_load(
@@ -1627,14 +1627,12 @@ __device__ __forceinline__ void attn_wmma_hip_impl(
 
         if constexpr (FUSE_COMBINE) {
             if (!single_split) {
-                const bool is_active = (z_idx < z_act_cur);
-                if (is_active) {
+                if (z_idx < z_act_cur) {
                     asm volatile("s_wait_storecnt 0x0" ::: "memory");
                     lds_barrier();
                 }
-                const int arr_cnt = fast_ok ? z_act_cur : z_grid;
                 const int comb_cnt = fast_ok ? z_comb_fast : z_grid;
-                attn_head_barrier_hip(sync_idx, arr_cnt, sync_gen, tid, !fast_ok || is_active);
+                attn_head_barrier_hip(sync_idx, comb_cnt, sync_gen, tid, true);
 #pragma clang loop unroll(disable)
                 for (int m = z_idx; m < M_cur; m += comb_cnt) {
                     const int r = r_base + m / kGroup;
