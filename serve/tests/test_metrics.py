@@ -364,6 +364,54 @@ class PerGpu(unittest.TestCase):
         self.assertIsNone(nv.cuda_version())
         self.assertIsNone(nv.driver_version())
 
+    def test_amd_sysfs_reads_kfd_drm_hwmon_and_rocm_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            kfd_root = os.path.join(d, "kfd", "nodes")
+            drm_root = os.path.join(d, "drm")
+            pci0 = os.path.join(d, "pci", "0000:03:00.0")
+            pci_igpu = os.path.join(d, "pci", "0000:7e:00.0")
+            hw0 = os.path.join(pci0, "hwmon", "hwmon1")
+            os.makedirs(hw0)
+            os.makedirs(pci_igpu)
+            for node, props in [("0", "simd_count 0\ndrm_render_minor 0\n"),
+                                ("1", "simd_count 128\ndrm_render_minor 128\n"),
+                                ("3", "simd_count 4\ndrm_render_minor 130\n")]:
+                os.makedirs(os.path.join(kfd_root, node))
+                open(os.path.join(kfd_root, node, "properties"), "w").write(props)
+            os.makedirs(os.path.join(drm_root, "renderD128"))
+            os.makedirs(os.path.join(drm_root, "renderD130"))
+            os.symlink(pci0, os.path.join(drm_root, "renderD128", "device"))
+            os.symlink(pci_igpu, os.path.join(drm_root, "renderD130", "device"))
+            for rel, val in [("vendor", "0x1002\n"), ("device", "0x7551\n"), ("revision", "0xc0\n"),
+                             ("gpu_busy_percent", "42\n"), ("mem_info_vram_used", str(16 << 30)),
+                             ("mem_info_vram_total", str(32 << 30)),
+                             ("current_link_speed", "32.0 GT/s PCIe\n"), ("max_link_speed", "32.0 GT/s PCIe\n"),
+                             ("current_link_width", "16\n")]:
+                open(os.path.join(pci0, rel), "w").write(val)
+            open(os.path.join(pci_igpu, "vendor"), "w").write("0x1002\n")
+            for rel, val in [("temp1_input", "55000\n"), ("power1_average", "176000000\n"),
+                             ("power1_cap", "330000000\n"), ("freq1_input", "3341000000\n"),
+                             ("freq2_input", "1258000000\n")]:
+                open(os.path.join(hw0, rel), "w").write(val)
+            ids_file = os.path.join(d, "amdgpu.ids")
+            open(ids_file, "w").write("7551,\tC0,\tAMD Radeon AI PRO R9700\n7551,\tC8,\tAMD Radeon AI PRO R9600D\n")
+            ver_file = os.path.join(d, "rocm_version")
+            open(ver_file, "w").write("7.2.4\n")
+
+            g = telemetry._AmdSysfs(0, kfd_root=kfd_root, drm_root=drm_root, amdgpu_ids=ids_file, rocm_version_file=ver_file)
+            self.assertTrue(g.ok())
+            self.assertEqual(g.bus_id(), "0000:03:00.0")
+            self.assertEqual(g.name(), "AMD Radeon AI PRO R9700")
+            self.assertTrue((g.driver_version() or "").startswith("amdgpu "))
+            self.assertEqual(g.cuda_version(), "ROCm 7.2.4")
+            r = g.read()
+            self.assertEqual(r["util"], 42)
+            self.assertEqual((r["mem_used"], r["mem_total"]), (16 << 30, 32 << 30))
+            self.assertEqual((r["temp"], r["power"], r["power_limit"]), (55, 176.0, 330.0))
+            self.assertEqual((r["pcie_gen"], r["pcie_gen_max"], r["pcie_width"]), (5, 5, 16))
+            self.assertEqual((r["sm_clock"], r["mem_clock"], r["throttle"]), (3341, 1258, ""))
+            self.assertFalse(telemetry._AmdSysfs(9, kfd_root=kfd_root, drm_root=drm_root).ok())
+
 
 class EngineStderr(unittest.TestCase):
     def test_without_a_log_file_the_engine_stderr_reaches_the_sink(self):

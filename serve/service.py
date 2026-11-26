@@ -215,16 +215,17 @@ class Service:
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
     def free_vram_mib(self) -> int | None:
-        """Free VRAM on the first GPU from NVML; None when unreadable (nothing is then refused)."""
+        """Free VRAM on the first GPU from telemetry; None when unreadable (nothing is then refused)."""
         try:
-            from serve.util.telemetry import _Nvml
-            nv = _Nvml(int(getattr(self, "gpu_index", 0) or 0))
-            if not nv.ok():
+            from serve.util.telemetry import gpu_reader
+            g = gpu_reader(int(getattr(self, "gpu_index", 0) or 0))
+            if not g.ok():
                 return None
-            m = nv.Mem()
-            if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
+            r = g.read()
+            used, total = r.get("mem_used"), r.get("mem_total")
+            if used is None or total is None:
                 return None
-            return int(m.free >> 20)
+            return max(0, int((total - used) >> 20))
         except Exception:
             return None
 
@@ -579,18 +580,18 @@ class Service:
         return None
 
     def used_vram_mib(self) -> int | None:
-        """VRAM in use on the engine's GPUs from NVML (every process on them); None when unreadable."""
+        """VRAM in use on the engine's GPUs from telemetry (every process on them); None when unreadable."""
         try:
-            from serve.util.telemetry import _Nvml
+            from serve.util.telemetry import gpu_reader
             total = 0
             for i in getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)]:
-                nv = _Nvml(int(i))
-                if not nv.ok():
+                g = gpu_reader(int(i))
+                if not g.ok():
                     return None
-                m = nv.Mem()
-                if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
+                used = g.read().get("mem_used")
+                if used is None:
                     return None
-                total += int(m.used >> 20)
+                total += int(used >> 20)
             return total
         except Exception:
             return None
