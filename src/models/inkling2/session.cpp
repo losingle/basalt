@@ -2104,10 +2104,28 @@ public:
         return {{m_.device(), expert_pairs() - m_.spill().spilled, bytes}};
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
-        tally_h_.resize((size_t) expert_pairs());
-        if (cudaMemcpyAsync(tally_h_.data(), ex_tally_, tally_h_.size() * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        if (!ex_tally_) return false;
+        const size_t n = (size_t) expert_pairs();
+        tally_h_.resize(n);
+#if defined(BASALT_HIP)
+        if (tp2_ && cudaSetDevice(dev0_) != cudaSuccess) return false;
+#endif
+        if (cudaMemcpyAsync(tally_h_.data(), ex_tally_, n * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return false;
+#if defined(BASALT_HIP)
+        if (tp2_ && peer_.ex_tally) {
+            peer_tally_h_.resize(n);
+            const bool peer_ok =
+                cudaSetDevice(dev1_) == cudaSuccess &&
+                cudaMemcpyAsync(peer_tally_h_.data(), peer_.ex_tally, n * 4, cudaMemcpyDeviceToHost, peer_.stream) ==
+                    cudaSuccess &&
+                cudaStreamSynchronize(peer_.stream) == cudaSuccess;
+            const bool restore_ok = (cudaSetDevice(dev0_) == cudaSuccess);
+            if (!peer_ok || !restore_ok) return false;
+            for (size_t i = 0; i < n; ++i) tally_h_[i] += peer_tally_h_[i];
+        }
+#endif
         map_.take(tally_h_, total, homes, routed);
         return true;
     }
@@ -3332,7 +3350,7 @@ private:
 #if defined(BASALT_HIP)
         if (tp2_) {
             b0.rank = 0;
-            b0.ex_tally = m_.spill().any() ? ex_tally_ : nullptr;
+            b0.ex_tally = ex_tally_;
             std::vector<VisitCache>* vc1[kMaxRows];
             for (int i = 0; i < n; ++i) vc1[i] = &ss[i]->peer_.vc;
             BatchCtx b1{1, dev1_, peer_.stream, vc1, peer_.role, peer_.mix, peer_.msg, peer_.ctrl_scr, peer_.nrm,
@@ -3340,7 +3358,7 @@ private:
                         peer_.xq, peer_.xo, peer_.xo_f32, peer_.nrm_qkv, peer_.prep_scr, peer_.rlog, peer_.rw,
                         peer_.ids, peer_.ex_ptr, peer_.ex_start, peer_.ex_ng, peer_.ex_dst, peer_.ex_tok,
                         peer_.ex_scr, peer_.ex_rows, peer_.ex_owner, peer_.ex_done, peer_.moe_part,
-                        m_.spill().any() ? peer_.ex_tally : nullptr, peer_.pos_d};
+                        peer_.ex_tally, peer_.pos_d};
 
             auto run_tp2_lockstep = [&]() {
                 bk::PdlScope pdl(true);
@@ -3861,7 +3879,7 @@ private:
 
         const bool rep_ep2 = m_.tp2_replicated_experts();
         const unsigned long long* btab = use_fp8_moe ? w.blob_table_fp8 : w.blob_table;
-        uint32_t* tally_ptr = m_.spill().any() ? (rc.ex_tally + (size_t) l * g_.n_expert) : nullptr;
+        uint32_t* tally_ptr = rc.ex_tally ? (rc.ex_tally + (size_t) l * g_.n_expert) : nullptr;
         const bool router_geom_ok = rep_ep2 && E == 2304 && g_.n_expert == 128 &&
                                     g_.n_used <= 16 && rows >= 1 && rows <= kDecodeRows && rc.ex_done != nullptr;
         const bool fuse_ctrl_router = opt_fuse_router_ && router_geom_ok && (msgs != nullptr);
@@ -4673,6 +4691,9 @@ private:
     cudaEvent_t pf_ev_ = nullptr, pf_join_ = nullptr;
     bool pf_on_ = false;
     std::vector<uint32_t> tally_h_;
+#if defined(BASALT_HIP)
+    std::vector<uint32_t> peer_tally_h_;
+#endif
     ResidentExpertMap map_;
     int64_t lookups_ = 0;                    // decode's routed lookups so far
     // the elastic KV (model.hpp elastic()): the full visits' caches back their first backed_ cells
