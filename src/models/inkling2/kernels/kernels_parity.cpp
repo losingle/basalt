@@ -1807,6 +1807,136 @@ void test_decode_16rows_and_tail_tau() {
         cudaFree(const_cast<float*>(pa_ref.o));
     }
 
+    // 6) T=9 and T=16 FP8 dense QKV & OUT parity (verifies Block=128 epilogue covers rows 8..RMAX-1 and partial CTA scale clamp).
+    for (int R : {9, 16}) {
+        constexpr int kKvh = kKvHeads / 2;   // 4 (TP2): proj_q = 3276 (3276 % 16 == 12 partial last CTA), proj_kv = 528
+        constexpr int kNh = kKvh * 3;
+        constexpr int kProjQ = kNh * (kHeadDim * 2 + kRel + 1);
+        constexpr int kProjKv = kKvh * (kHeadDim + kConv);
+        constexpr int kProjTot = kProjQ + 2 * kProjKv;   // 4332
+        constexpr int kOutCols = kNh * kHeadDim;         // 1536
+
+        auto quant_fp8_rows = [](const std::vector<float>& src, int n_rows, int n_cols,
+                                 std::vector<uint8_t>& w8, std::vector<float>& sc, std::vector<float>& dq) {
+            w8.resize((size_t) n_rows * n_cols);
+            sc.resize((size_t) n_rows);
+            dq.resize((size_t) n_rows * n_cols);
+            for (int r = 0; r < n_rows; ++r) {
+                float amax = 0.0f;
+                for (int c = 0; c < n_cols; ++c) {
+                    amax = std::max(amax, std::fabs(src[(size_t) r * n_cols + c]));
+                }
+                const float s = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+                const float inv_s = 1.0f / s;
+                sc[(size_t) r] = s;
+                for (int c = 0; c < n_cols; ++c) {
+                    const float clipped = std::max(-448.0f, std::min(448.0f, src[(size_t) r * n_cols + c] * inv_s));
+                    const __nv_fp8_e4m3 qv(clipped);
+                    w8[(size_t) r * n_cols + c] = qv.__x;
+                    dq[(size_t) r * n_cols + c] = static_cast<float>(qv) * s;
+                }
+            }
+        };
+
+        const std::vector<float> hx_qkv = randn((size_t) R * E, 0.8f);
+        const std::vector<float> hw_qkv = randn((size_t) kProjTot * E, 0.05f);
+        std::vector<uint8_t> hw_qkv_fp8;
+        std::vector<float> hsc_qkv, hw_qkv_dq;
+        quant_fp8_rows(hw_qkv, kProjTot, E, hw_qkv_fp8, hsc_qkv, hw_qkv_dq);
+
+        float* dx_qkv = dev(hx_qkv);
+        uint8_t* dw_qkv = dev(hw_qkv_fp8);
+        float* dsc_qkv = dev(hsc_qkv);
+        const std::vector<float> nan_y((size_t) R * kProjTot, std::numeric_limits<float>::quiet_NaN());
+        float* dy_qkv = dev(nan_y);
+        AttnPrep ap{};
+        ap.yq = dy_qkv;
+        ap.yk = dy_qkv + kProjQ;
+        ap.yv = dy_qkv + kProjQ + kProjKv;
+        ap.ldq = ap.ldk = ap.ldv = kProjTot;
+        ap.kv_heads = kKvh;
+        fp8_qkv_prep_decode_hip(dw_qkv, dsc_qkv, dx_qkv, dx_qkv, dx_qkv, false, ap, R, false, nullptr, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> got_qkv = host(dy_qkv, (size_t) R * kProjTot);
+
+        double max_qkv_err = 0.0, max_qkv_ref = 0.0;
+        bool qkv_ok = true;
+        for (int t = 0; t < R; ++t) {
+            for (int r = 0; r < kProjTot; ++r) {
+                const float g = got_qkv[(size_t) t * kProjTot + r];
+                if (!std::isfinite(g)) {
+                    qkv_ok = false;
+                    break;
+                }
+                const bool in_tail = (r >= kProjQ - 8 && r < kProjQ + 4) || (r >= kProjTot - 8);
+                if (in_tail || (r % 97) == 0) {
+                    double acc = 0.0;
+                    for (int c = 0; c < E; ++c) {
+                        acc += (double) hw_qkv_dq[(size_t) r * E + c] * (double) hx_qkv[(size_t) t * E + c];
+                    }
+                    max_qkv_ref = std::max(max_qkv_ref, std::fabs(acc));
+                    max_qkv_err = std::max(max_qkv_err, std::fabs(acc - (double) g));
+                }
+            }
+            if (!qkv_ok) break;
+        }
+        qkv_ok = qkv_ok && (max_qkv_err <= 6e-2 * std::max(max_qkv_ref, 1.0));
+        char label_qkv[64];
+        std::snprintf(label_qkv, sizeof label_qkv, "fp8_qkv_raw (T=%d)", R);
+        std::printf("%-34s max abs %.3e  %s\n", label_qkv, max_qkv_err, qkv_ok ? "ok" : "FAIL");
+        failures += !qkv_ok;
+
+        const std::vector<float> hx_out = randn((size_t) R * kOutCols, 0.7f);
+        const std::vector<float> hw_out = randn((size_t) E * kOutCols, 0.05f);
+        std::vector<uint8_t> hw_out_fp8;
+        std::vector<float> hsc_out, hw_out_dq;
+        quant_fp8_rows(hw_out, E, kOutCols, hw_out_fp8, hsc_out, hw_out_dq);
+
+        float* dx_out = dev(hx_out);
+        uint8_t* dw_out = dev(hw_out_fp8);
+        float* dsc_out = dev(hsc_out);
+        const std::vector<float> nan_o((size_t) R * E, std::numeric_limits<float>::quiet_NaN());
+        float* do_out = dev(nan_o);
+        fp8_out_decode_hip(dw_out, dsc_out, dx_out, do_out, kOutCols, R, Fp8OutDirectPush{}, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> got_out = host(do_out, (size_t) R * E);
+
+        double max_out_err = 0.0, max_out_ref = 0.0;
+        bool out_ok = true;
+        for (int t = 0; t < R; ++t) {
+            for (int r = 0; r < E; ++r) {
+                const float g = got_out[(size_t) t * E + r];
+                if (!std::isfinite(g)) {
+                    out_ok = false;
+                    break;
+                }
+                if ((r % 67) == 0 || r >= E - 4) {
+                    double acc = 0.0;
+                    for (int c = 0; c < kOutCols; ++c) {
+                        acc += (double) hw_out_dq[(size_t) r * kOutCols + c] * (double) hx_out[(size_t) t * kOutCols + c];
+                    }
+                    max_out_ref = std::max(max_out_ref, std::fabs(acc));
+                    max_out_err = std::max(max_out_err, std::fabs(acc - (double) g));
+                }
+            }
+            if (!out_ok) break;
+        }
+        out_ok = out_ok && (max_out_err <= 6e-2 * std::max(max_out_ref, 1.0));
+        char label_out[64];
+        std::snprintf(label_out, sizeof label_out, "fp8_out (T=%d)", R);
+        std::printf("%-34s max abs %.3e  %s\n", label_out, max_out_err, out_ok ? "ok" : "FAIL");
+        failures += !out_ok;
+
+        cudaFree(do_out);
+        cudaFree(dsc_out);
+        cudaFree(dw_out);
+        cudaFree(dx_out);
+        cudaFree(dy_qkv);
+        cudaFree(dsc_qkv);
+        cudaFree(dw_qkv);
+        cudaFree(dx_qkv);
+    }
+
     cudaFree(ddone);
     cudaFree(dmask);
     cudaFree(dtok);

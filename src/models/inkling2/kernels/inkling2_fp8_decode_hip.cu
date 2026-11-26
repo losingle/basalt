@@ -442,7 +442,7 @@ template <int RMAX>
 __device__ __forceinline__ void fp8_wmma_row16_k128(
         const uint8_t* __restrict__ w_fp8, const float* __restrict__ w_scale,
         const float* __restrict__ x_src, int n_in, int w_row0, int w_row_clamped,
-        int tid, Fp8Wmma16Smem<RMAX, 128>& sm) {
+        int w_row_max, int tid, Fp8Wmma16Smem<RMAX, 128>& sm) {
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int l16 = lane & 15;
@@ -538,10 +538,10 @@ __device__ __forceinline__ void fp8_wmma_row16_k128(
     }
     lds_barrier();
 
-    if (tid < RMAX * 16) {
-        const int r = tid >> 4;
-        const int row = tid & 15;
-        const float ws = w_scale[w_row0 + row];
+    for (int idx = tid; idx < RMAX * 16; idx += 128) {
+        const int r = idx >> 4;
+        const int row = idx & 15;
+        const float ws = w_scale[min(w_row0 + row, w_row_max)];
         const float v = (sm.e.s_part[r][row][0] + sm.e.s_part[r][row][1] +
                          sm.e.s_part[r][row][2] + sm.e.s_part[r][row][3]) * ws;
         sm.e.s_out[r][row] = v;
@@ -597,11 +597,12 @@ __global__ void __launch_bounds__(128, 4) fp8_qkv_raw_wmma_hip_kernel(
 
     const int w_row0 = mat_row0 + seg_row0;
     const int w_row_clamped = mat_row0 + min(seg_row0 + ld_r, seg_len - 1);
-    fp8_wmma_row16_k128<RMAX>(proj_fp8, proj_scale, x_src, kE, w_row0, w_row_clamped, tid, sm);
+    fp8_wmma_row16_k128<RMAX>(proj_fp8, proj_scale, x_src, kE, w_row0, w_row_clamped,
+                              mat_row0 + seg_len - 1, tid, sm);
 
-    if (tid < RMAX * 16) {
-        const int r = tid >> 4;
-        const int row = tid & 15;
+    for (int idx = tid; idx < RMAX * 16; idx += 128) {
+        const int r = idx >> 4;
+        const int row = idx & 15;
         if (seg_row0 + row < seg_len) {
             y_dst[(size_t) r * y_ld + seg_row0 + row] = sm.e.s_out[r][row];
         }
@@ -1666,7 +1667,7 @@ __global__ void __launch_bounds__(128, 4) fp8_out_decode_wmma_hip_kernel(
         }
     }
 
-    fp8_wmma_row16_k128<RMAX>(out_fp8, out_scale, xo_f32, out_cols, row0, row0 + ld_r, tid, sm);
+    fp8_wmma_row16_k128<RMAX>(out_fp8, out_scale, xo_f32, out_cols, row0, row0 + ld_r, kE - 1, tid, sm);
 
     constexpr int n_vec = RMAX * 4;
     if (tid < n_vec) {

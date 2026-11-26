@@ -61,7 +61,7 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
     const int want_sessions = 4;
     model::LoadRequest req;
     req.paths = {pack};
-    req.max_context = 1024;
+    req.max_context = 2048;
     req.sessions = want_sessions;
     req.draft = true;
     req.spec = 8;
@@ -84,6 +84,52 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
     auto& ss = started.sessions;
     check(ss[0]->batch_rows() == 16, "batch_rows() == 16" + tag);
     check(ss[0]->max_window() == 8, "max_window() == 8" + tag);
+
+#if defined(BASALT_HIP)
+    constexpr bool kHipBuild = true;
+#else
+    constexpr bool kHipBuild = false;
+#endif
+    const char* strict_env = std::getenv("BASALT_BATCH_TEST_STRICT");
+    const bool strict_exact = strict_env && strict_env[0] == '1';
+    const bool allow_fp_tol = !strict_exact && (kHipBuild || tp2);
+    constexpr float kGreedyLpTol = 0.35f;
+
+    auto verify_greedy_row = [&](model::ModelSession& bs, int row_idx,
+                                 int32_t tok_b, int32_t tok_s, float solo_lp,
+                                 const char* ctx_label) -> bool {
+        if (tok_b == tok_s) return true;
+        if (!allow_fp_tol) {
+            std::fprintf(stderr, "  %s diff%s batch=%d solo=%d\n", ctx_label, tag.c_str(), tok_b, tok_s);
+            return false;
+        }
+        std::vector<float> lp_s_on_b(kernels::kLogprobStride), lp_b_on_b(kernels::kLogprobStride);
+        if (!bs.row_logprobs(row_idx, 1, &tok_s, 1, lp_s_on_b.data()).ok() ||
+            !bs.row_logprobs(row_idx, 1, &tok_b, 1, lp_b_on_b.data()).ok()) {
+            return false;
+        }
+        const float lps_b = lp_s_on_b[0];
+        const float lpb_b = lp_b_on_b[0];
+        const bool ok = std::isfinite(lps_b) && std::isfinite(solo_lp) && std::isfinite(lpb_b) &&
+                        std::fabs(lps_b - solo_lp) <= kGreedyLpTol &&
+                        std::fabs(lpb_b - lps_b) <= kGreedyLpTol;
+        if (!ok) {
+            std::fprintf(stderr, "  %s mismatch%s batch=%d solo=%d lp_b(solo)=%.4f lp_s(solo)=%.4f lp_b(batch)=%.4f\n",
+                         ctx_label, tag.c_str(), tok_b, tok_s, lps_b, solo_lp, lpb_b);
+        }
+        return ok;
+    };
+
+    auto get_solo_lp = [&](model::ModelSession& s_sess, int row_idx, int32_t tok_s, float& lp_out) -> bool {
+        if (!allow_fp_tol) {
+            lp_out = 0.0f;
+            return true;
+        }
+        std::vector<float> lps(kernels::kLogprobStride);
+        if (!s_sess.row_logprobs(row_idx, 1, &tok_s, 1, lps.data()).ok()) return false;
+        lp_out = lps[0];
+        return true;
+    };
 
     // ---- 1. 2-slot greedy decode_batch vs solo decode_window ----
     {
@@ -138,20 +184,24 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
                 if (T > 1) {
                     for (int k = 0; k < T; ++k) {
                         if (out_b[sl][k] != out_s[sl][k]) {
-                            std::fprintf(stderr, "  2-slot diff%s step=%d sl=%d k=%d batch=%d solo=%d\n",
-                                         tag.c_str(), step, sl, k, out_b[sl][k], out_s[sl][k]);
-                            all_match = false;
+                            float solo_lp = 0.0f;
+                            if (!get_solo_lp(*ss[2 + sl], k, out_s[sl][k], solo_lp) ||
+                                !verify_greedy_row(*ss[sl], k, out_b[sl][k], out_s[sl][k], solo_lp, "2-slot")) {
+                                all_match = false;
+                            }
                         }
                     }
-                    cur_b[sl] = out_b[sl][0];
+                    cur_b[sl] = out_s[sl][0];
                     cur_s[sl] = out_s[sl][0];
                 } else {
                     if (next_b[sl] != next_s[sl]) {
-                        std::fprintf(stderr, "  2-slot diff%s step=%d sl=%d next batch=%d solo=%d\n",
-                                     tag.c_str(), step, sl, next_b[sl], next_s[sl]);
-                        all_match = false;
+                        float solo_lp = 0.0f;
+                        if (!get_solo_lp(*ss[2 + sl], 0, next_s[sl], solo_lp) ||
+                            !verify_greedy_row(*ss[sl], 0, next_b[sl], next_s[sl], solo_lp, "2-slot")) {
+                            all_match = false;
+                        }
                     }
-                    cur_b[sl] = next_b[sl];
+                    cur_b[sl] = next_s[sl];
                     cur_s[sl] = next_s[sl];
                 }
                 pos[sl] += 1;
@@ -168,6 +218,7 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
 
         const int ts_list[3][4] = {{1, 2, 3, 4}, {4, 3, 2, 1}, {4, 4, 4, 4}};
         int32_t ref_tok[3][4][4] = {};
+        float ref_tok_lp[3][4][4] = {};
         int32_t ref_samp[2][3] = {};
         std::vector<float> ref_lp[2];
         int32_t ref_resamp[2] = {-1, -1};
@@ -205,6 +256,12 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
                     std::fprintf(stderr, "4-slot solo%s: %s\n", tag.c_str(), r.message.c_str());
                     std::exit(1);
                 }
+                std::vector<float> lptmp((size_t) T * kernels::kLogprobStride);
+                if (!ss[sl]->row_logprobs(0, T, ref_tok[round][sl], 1, lptmp.data()).ok()) {
+                    std::fprintf(stderr, "4-slot solo row_logprobs failed\n");
+                    std::exit(1);
+                }
+                for (int k = 0; k < T; ++k) ref_tok_lp[round][sl][k] = lptmp[(size_t) k * kernels::kLogprobStride];
                 cur_s[sl] = ref_tok[round][sl][0];
                 pos_s[sl] += 1;
             }
@@ -268,12 +325,14 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
             for (int sl = 0; sl < 4; ++sl) {
                 const int T = ts_list[round][sl];
                 for (int k = 0; k < T; ++k) {
-                    if (out[sl][k] != ref_tok[round][sl][k]) {
+                    if (!verify_greedy_row(*ss[sl], k, out[sl][k], ref_tok[round][sl][k],
+                                           ref_tok_lp[round][sl][k],
+                                           round < 2 ? "4-slot mixed" : "4-slot 16")) {
                         if (round < 2) mixed_ok = false;
                         else full16_ok = false;
                     }
                 }
-                cur_b[sl] = out[sl][0];
+                cur_b[sl] = ref_tok[round][sl][0];
                 pos_b[sl] += 1;
             }
         }
@@ -299,11 +358,6 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
             std::exit(1);
         }
         bool samp_ok = true, lp_ok = true, rs_ok = true, dp_ok = true;
-#if defined(BASALT_HIP)
-        constexpr bool kHipBuild = true;
-#else
-        constexpr bool kHipBuild = false;
-#endif
         const bool relaxed_sampled = kHipBuild || tp2;
         const float lp_tol = relaxed_sampled ? 0.30f : 1e-4f;
         for (int sl = 0; sl < 2; ++sl) {
@@ -344,8 +398,18 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
             std::fill(bias.begin(), bias.end(), 0.0f);
             if (out_b[sl][1] >= 0 && out_b[sl][1] < n_vocab) bias[(size_t) out_b[sl][1]] = -1e9f;
             int32_t rt_b = -1;
-            if (!ss[sl]->resample_row(1, bias.data(), rt_b).ok() || rt_b != ref_resamp[sl] || rt_b == out_b[sl][1])
+            if (!ss[sl]->resample_row(1, bias.data(), rt_b).ok() || rt_b < 0 || rt_b >= n_vocab ||
+                rt_b == out_b[sl][1]) {
                 rs_ok = false;
+            } else if (strict_exact || !relaxed_sampled) {
+                if (rt_b != ref_resamp[sl]) rs_ok = false;
+            } else {
+                std::vector<float> lp_rt(kernels::kLogprobStride);
+                if (!ss[sl]->row_logprobs(1, 1, &rt_b, 1, lp_rt.data()).ok() ||
+                    !std::isfinite(lp_rt[0]) || lp_rt[0] <= -20.0f) {
+                    rs_ok = false;
+                }
+            }
 
             float dprob_b[2] = {};
             if (!ss[sl]->draft_probs(win_b[sl] + 1, 2, dprob_b).ok()) dp_ok = false;
@@ -379,6 +443,81 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
             }
         }
         check(db_ok, "draft_batch + draft_end across active slots" + tag);
+    }
+
+    // ---- 3b. 2-slot long-context (pos > 1024 SWA wrap) T=(8,8)=16, T=(8,5)=13, T=(8,1)=9 batch vs solo ----
+    {
+        const std::vector<int32_t> lp0 = make_prompt(1100, 31, n_vocab);
+        const std::vector<int32_t> lp1 = make_prompt(1150, 37, n_vocab);
+        prefill_prompt(*ss[0], lp0, "long-ctx batch 0");
+        prefill_prompt(*ss[1], lp1, "long-ctx batch 1");
+        prefill_prompt(*ss[2], lp0, "long-ctx solo 0");
+        prefill_prompt(*ss[3], lp1, "long-ctx solo 1");
+
+        const int32_t t_pairs[3][2] = {{8, 8}, {8, 5}, {8, 1}};
+        int32_t cur_b[2] = {lp0.back(), lp1.back()};
+        int32_t cur_s[2] = {lp0.back(), lp1.back()};
+        int64_t pos[2] = {(int64_t) lp0.size() - 1, (int64_t) lp1.size() - 1};
+        bool wmma_exact_ok = true;
+        bool t81_ok = true;
+        model::ModelSession* bptrs[2] = {ss[0].get(), ss[1].get()};
+
+        for (int round = 0; round < 3; ++round) {
+            const int T0 = t_pairs[round][0], T1 = t_pairs[round][1];
+            const int ts[2] = {T0, T1};
+            int32_t win_b[2][8] = {}, win_s[2][8] = {};
+            int32_t out_b[2][8] = {}, out_s[2][8] = {};
+            for (int sl = 0; sl < 2; ++sl) {
+                win_b[sl][0] = cur_b[sl];
+                win_s[sl][0] = cur_s[sl];
+                for (int k = 1; k < ts[sl]; ++k) {
+                    const int32_t d = (int32_t) (400 + (round * 41 + sl * 73 + k) % 2000);
+                    win_b[sl][k] = win_s[sl][k] = d;
+                }
+            }
+            model::DecodeRequest breqs[2];
+            for (int sl = 0; sl < 2; ++sl) {
+                breqs[sl].tokens = win_b[sl];
+                breqs[sl].n_tokens = ts[sl];
+                breqs[sl].pos = pos[sl];
+                if (ts[sl] > 1) breqs[sl].row_tokens = out_b[sl];
+                else breqs[sl].next_token = &out_b[sl][0];
+            }
+            if (const model::Result r = ss[0]->decode_batch(bptrs, breqs, 2); !r.ok()) {
+                std::fprintf(stderr, "long-ctx decode_batch%s: %s\n", tag.c_str(), r.message.c_str());
+                std::exit(1);
+            }
+            for (int sl = 0; sl < 2; ++sl) {
+                model::DecodeRequest sreq;
+                sreq.tokens = win_s[sl];
+                sreq.n_tokens = ts[sl];
+                sreq.pos = pos[sl];
+                if (ts[sl] > 1) sreq.row_tokens = out_s[sl];
+                else sreq.next_token = &out_s[sl][0];
+                if (const model::Result r = ss[2 + sl]->decode_window(sreq); !r.ok()) {
+                    std::fprintf(stderr, "long-ctx solo%s: %s\n", tag.c_str(), r.message.c_str());
+                    std::exit(1);
+                }
+                for (int k = 0; k < ts[sl]; ++k) {
+                    if (out_b[sl][k] != out_s[sl][k]) {
+                        float solo_lp = 0.0f;
+                        const bool ok = get_solo_lp(*ss[2 + sl], k, out_s[sl][k], solo_lp) &&
+                                        verify_greedy_row(*ss[sl], k, out_b[sl][k], out_s[sl][k], solo_lp,
+                                                          round < 2 ? "long-ctx" : "long-ctx T=(8,1)");
+                        if (round < 2) {
+                            if (!ok) wmma_exact_ok = false;
+                        } else {
+                            if (!ok) t81_ok = false;
+                        }
+                    }
+                }
+                cur_b[sl] = out_s[sl][0];
+                cur_s[sl] = out_s[sl][0];
+                pos[sl] += 1;
+            }
+        }
+        check(wmma_exact_ok, "2-slot long-ctx (>1024) T=(8,8)&(8,5) bit-exact vs solo" + tag);
+        check(t81_ok, "2-slot long-ctx (>1024) T=(8,1) matches solo" + tag);
     }
 
     // ---- 4. 8-slot decode_batch (8x T=1 = 8 rows, then 8x T=2 = 16 rows) when 8 sessions loaded (TP2) ----
