@@ -218,6 +218,14 @@ int main() {
         }
         check(same, "untimed: the picks do not depend on the round times");
     }
+    {   // lookup_beats_single: strong long matches beat 1-token decode; rejected matches stop beating it
+        DraftPolicy p(8);
+        check(p.lookup_beats_single(7, 8) && p.lookup_rate(8) >= 0.85,
+              "lookup_beats_single: prior long match beats 1-token decode");
+        for (int i = 0; i < 40; ++i) p.observe(true, 8, 0, 8, cost(8));
+        check(p.lookup_rate(8) < 0.85 && !p.lookup_beats_single(7, 8),
+              "lookup_beats_single: rejected matches drop below 0.85 and stop beating 1-token decode");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

@@ -60,7 +60,13 @@ public:
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently
         policy.emplace(session().max_window());
         bpolicy.emplace(session().max_window());
-        if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        if (lookup_on()) {
+            sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+            sfx_skip_dspark = resolve_sfx_skip_dspark();
+            if (sfx_skip_dspark > 0) {
+                basalt::log::info("basalt serve", "flash-sfx-skip-dspark=%d", sfx_skip_dspark);
+            }
+        }
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
             slot_sampling_.resize((size_t) o.batch);
@@ -453,7 +459,18 @@ public:
     std::optional<basalt::spec::DraftPolicy> policy, bpolicy;
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
+    int resolve_sfx_skip_dspark() const {
+        if (o.flash_sfx_skip_dspark_given) return std::max(0, o.flash_sfx_skip_dspark);
+        if (o.flash_sfx_skip_dspark > 0) return o.flash_sfx_skip_dspark;
+        if (const char* e = std::getenv("BASALT_SFX_SKIP_DSPARK")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && *end == '\0' && v >= 0) return (int) std::min<long>(v, INT32_MAX);
+        }
+        return 0;
+    }
     std::optional<basalt::spec::SuffixDrafter> sfx;
+    int sfx_skip_dspark = 0;
     /// --draft-log FILE, opened once.
     FILE* draft_log() {
         static FILE* const f = std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
@@ -643,13 +660,26 @@ public:
     bool draft_next(int T, int a, int, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         if (!will_draft || max_window() < 2) return true;
+        bool after_ran = false;
+        const int64_t p_next = p + a + 1;
+        const int most = (int) std::min<int64_t>(max_window(), runtime_.o.max_context - p_next);
+        if (rt_.sfx_skip_dspark > 0 && rt_.sfx && ppl == nullptr && most >= 2) {
+            after_launch();
+            after_ran = true;
+            const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+            const int m = rt_.sfx->last_match();
+            if (m >= rt_.sfx_skip_dspark && k >= most - 1 && rt_.policy->lookup_rate(m) >= 0.85 &&
+                rt_.policy->lookup_beats_single(k, m)) {
+                return true;
+            }
+        }
         const int n = drafts_ahead(T, max_window());
-        if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n); !r.ok()) {
+        if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p_next, n); !r.ok()) {
             if (r.status == basalt::model::Status::NotImplemented) return true;
             runtime_.err = r.message;
             return false;
         }
-        after_launch();
+        if (!after_ran) after_launch();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };

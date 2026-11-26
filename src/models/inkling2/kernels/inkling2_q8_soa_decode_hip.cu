@@ -86,12 +86,31 @@ __device__ __forceinline__ void wait_storecnt() {
 #endif
 }
 
+inline bool q8_soa_sys_wb_enabled() {
+    static const bool v = []() {
+        if (const char* e = std::getenv("BASALT_TP2_SYS_WB")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        return false;
+#else
+        return true;
+#endif
+    }();
+    return v;
+}
+
 // System-scope writeback fence without unnecessary L0 invalidation (`ginv=0`); paired with a
 // subsequent non-posted `SCOPE_SYS` load ack before releasing `peer_flag`.
-__device__ __forceinline__ void sys_wb_fence() {
+__device__ __forceinline__ void sys_wb_fence(bool sys_wb) {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+    if (sys_wb) {
+        asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+    } else {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    }
 #else
+    (void) sys_wb;
     __threadfence_system();
 #endif
 }
@@ -1626,6 +1645,7 @@ struct P2pSlots4 {
 
 struct P2pTails4 {
     const uint32_t* tails[4];
+    bool sys_wb;
 };
 
 // Grid = (192, 1, 1), Block = (192, 1, 1): 12 rows/CTA, 16 lanes/row, exact 3.00 waves on 64 CUs, 0 tail wave.
@@ -1742,7 +1762,7 @@ q8_soa_out_decode_hip_kernel(
             if (done == 191u) {
                 __hip_atomic_store(done_d, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(seq_d, s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                sys_wb_fence();
+                sys_wb_fence(peer_tails.sys_wb);
                 const int slot = static_cast<int>(s & 3u);
                 const uint32_t* ack_ptr = peer_tails.tails[slot];
                 if (!ack_ptr) {
@@ -1825,7 +1845,7 @@ q8_soa_wmma_out_decode_hip_kernel(
             if (done == 143u) {
                 __hip_atomic_store(done_d, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(seq_d, s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                sys_wb_fence();
+                sys_wb_fence(peer_tails.sys_wb);
                 const int slot = static_cast<int>(s & 3u);
                 const uint32_t* ack_ptr = peer_tails.tails[slot];
                 if (!ack_ptr) {
@@ -2094,6 +2114,7 @@ void launch_out_decode_k(const int8_t* out_qs, const uint16_t* out_d,
         if (RMAX > 8 || RMAX >= q8_soa_wmma_min_t()) {
             if constexpr (K_COLS == 1536) {
                 if (push.enabled) {
+                    pt.sys_wb = q8_soa_sys_wb_enabled();
                     for (int i = 0; i < 4; ++i) {
                         ps.slots[i] = push.peer_pa1_in[i];
                         pt.tails[i] = push.peer_tail[i];
@@ -2121,6 +2142,7 @@ void launch_out_decode_k(const int8_t* out_qs, const uint16_t* out_d,
     if constexpr (RMAX <= 8) {
         if constexpr (K_COLS == 1536) {
             if (push.enabled) {
+                pt.sys_wb = q8_soa_sys_wb_enabled();
                 for (int i = 0; i < 4; ++i) {
                     ps.slots[i] = push.peer_pa1_in[i];
                     pt.tails[i] = push.peer_tail[i];

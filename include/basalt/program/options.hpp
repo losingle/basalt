@@ -104,6 +104,11 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// Opt-in: when > 0, skip GPU DSpark drafting if SuffixDrafter finds a match of at least N tokens that the
+    /// draft policy prefers over single-token decode (0 = off; lossless: verified tokens still go through target
+    /// verification).  Env fallback: BASALT_SFX_SKIP_DSPARK.
+    int flash_sfx_skip_dspark = 0;
+    bool flash_sfx_skip_dspark_given = false;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)

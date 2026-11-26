@@ -71,10 +71,29 @@ __device__ __forceinline__ void wait_storecnt() {
 #endif
 }
 
-__device__ __forceinline__ void sys_wb_fence() {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+inline bool fp8_sys_wb_enabled() {
+    static const bool v = []() {
+        if (const char* e = std::getenv("BASALT_TP2_SYS_WB")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        return false;
 #else
+        return true;
+#endif
+    }();
+    return v;
+}
+
+__device__ __forceinline__ void sys_wb_fence(bool sys_wb) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    if (sys_wb) {
+        asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+    } else {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    }
+#else
+    (void) sys_wb;
     __threadfence_system();
 #endif
 }
@@ -1524,7 +1543,8 @@ __global__ void __launch_bounds__(192, 5) fp8_out_decode_scalar_hip_kernel(
         P2pSlots4 peer_slots,
         uint32_t* __restrict__ seq_d,
         uint32_t* __restrict__ done_d,
-        uint32_t* __restrict__ peer_flag) {
+        uint32_t* __restrict__ peer_flag,
+        bool sys_wb) {
     __shared__ __align__(16) float s_out[RMAX][12];
     __shared__ uint32_t sh_s;
 
@@ -1596,7 +1616,7 @@ __global__ void __launch_bounds__(192, 5) fp8_out_decode_scalar_hip_kernel(
             if (done == 191u) {
                 __hip_atomic_store(done_d, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(seq_d, s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                sys_wb_fence();
+                sys_wb_fence(sys_wb);
                 const int slot = static_cast<int>(s & 3u);
                 if constexpr (PUSH_FP16) {
                     const uint16_t* __restrict__ tail16 =
@@ -1631,7 +1651,8 @@ __global__ void __launch_bounds__(128, 4) fp8_out_decode_wmma_hip_kernel(
         P2pSlots4 peer_slots,
         uint32_t* __restrict__ seq_d,
         uint32_t* __restrict__ done_d,
-        uint32_t* __restrict__ peer_flag) {
+        uint32_t* __restrict__ peer_flag,
+        bool sys_wb) {
     __shared__ __align__(16) Fp8Wmma16Smem<RMAX, 128> sm;
     __shared__ uint32_t sh_s;
 
@@ -1676,7 +1697,7 @@ __global__ void __launch_bounds__(128, 4) fp8_out_decode_wmma_hip_kernel(
             if (done == 143u) {
                 __hip_atomic_store(done_d, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(seq_d, s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                sys_wb_fence();
+                sys_wb_fence(sys_wb);
                 const int slot = static_cast<int>(s & 3u);
                 if constexpr (PUSH_FP16) {
                     const uint16_t* __restrict__ tail16 =
@@ -2452,23 +2473,24 @@ void launch_out_decode(const uint8_t* out_fp8, const float* out_fp8_scale,
     const bool use_wmma = (RMAX >= fp8_wmma_min_t()) || (RMAX > 8);
     if (use_wmma) {
         if (push.enabled) {
+            const bool sys_wb = fp8_sys_wb_enabled();
             for (int i = 0; i < 4; ++i) ps.slots[i] = push.peer_slots[i];
             const bool fp16_payload = (RMAX >= 2) && push.use_fp16;
             if (fp16_payload) {
                 fp8_out_decode_wmma_hip_kernel<RMAX, true, true><<<144u, 128, 0, s>>>(
                     out_fp8, out_fp8_scale, xo_f32, o_out, out_cols,
-                    ps, push.seq_d, push.done_d, push.peer_flag);
+                    ps, push.seq_d, push.done_d, push.peer_flag, sys_wb);
                 ck(cudaGetLastError(), "fp8_out_decode_wmma_hip_kernel<push,fp16>");
             } else {
                 fp8_out_decode_wmma_hip_kernel<RMAX, true, false><<<144u, 128, 0, s>>>(
                     out_fp8, out_fp8_scale, xo_f32, o_out, out_cols,
-                    ps, push.seq_d, push.done_d, push.peer_flag);
+                    ps, push.seq_d, push.done_d, push.peer_flag, sys_wb);
                 ck(cudaGetLastError(), "fp8_out_decode_wmma_hip_kernel<push,fp32>");
             }
         } else {
             fp8_out_decode_wmma_hip_kernel<RMAX, false, false><<<144u, 128, 0, s>>>(
                 out_fp8, out_fp8_scale, xo_f32, o_out, out_cols,
-                ps, nullptr, nullptr, nullptr);
+                ps, nullptr, nullptr, nullptr, false);
             ck(cudaGetLastError(), "fp8_out_decode_wmma_hip_kernel<local>");
         }
         return;
@@ -2476,23 +2498,24 @@ void launch_out_decode(const uint8_t* out_fp8, const float* out_fp8_scale,
 
     if constexpr (RMAX <= 8) {
         if (push.enabled) {
+            const bool sys_wb = fp8_sys_wb_enabled();
             for (int i = 0; i < 4; ++i) ps.slots[i] = push.peer_slots[i];
             const bool fp16_payload = (RMAX >= 2) && push.use_fp16;
             if (fp16_payload) {
                 fp8_out_decode_scalar_hip_kernel<RMAX, true, true><<<192u, 192, 0, s>>>(
                     out_fp8, out_fp8_scale, xo_f32, o_out, out_cols,
-                    ps, push.seq_d, push.done_d, push.peer_flag);
+                    ps, push.seq_d, push.done_d, push.peer_flag, sys_wb);
                 ck(cudaGetLastError(), "fp8_out_decode_scalar_hip_kernel<push,fp16>");
             } else {
                 fp8_out_decode_scalar_hip_kernel<RMAX, true, false><<<192u, 192, 0, s>>>(
                     out_fp8, out_fp8_scale, xo_f32, o_out, out_cols,
-                    ps, push.seq_d, push.done_d, push.peer_flag);
+                    ps, push.seq_d, push.done_d, push.peer_flag, sys_wb);
                 ck(cudaGetLastError(), "fp8_out_decode_scalar_hip_kernel<push,fp32>");
             }
         } else {
             fp8_out_decode_scalar_hip_kernel<RMAX, false, false><<<192u, 192, 0, s>>>(
                 out_fp8, out_fp8_scale, xo_f32, o_out, out_cols,
-                ps, nullptr, nullptr, nullptr);
+                ps, nullptr, nullptr, nullptr, false);
             ck(cudaGetLastError(), "fp8_out_decode_scalar_hip_kernel<local>");
         }
     }

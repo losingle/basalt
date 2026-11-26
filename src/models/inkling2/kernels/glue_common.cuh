@@ -276,7 +276,7 @@ template <int RMAX>
 struct RouterStageShmem {
     int is_last;
     union {
-        float red[RMAX * 2 * 6];
+        float red[RMAX * 4 * 4];
         struct {
             unsigned long long blob[128];
             unsigned long long gblob[kAheadExperts];
@@ -846,18 +846,24 @@ __device__ __forceinline__ void router_ep_stage_128_4exp_hip(const float* __rest
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    auto run_pair = [&](int e_pair) {
-        const float2* __restrict__ ge0 = reinterpret_cast<const float2*>(rf.gate + (size_t) e_pair * kWidth);
-        const float2* __restrict__ ge1 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e_pair + 1) * kWidth);
-        float2 w0[kNV2], w1[kNV2];
+    if constexpr (RMAX <= 8) {
+        const float2* __restrict__ ge0 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e0 + 0) * kWidth);
+        const float2* __restrict__ ge1 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e0 + 1) * kWidth);
+        const float2* __restrict__ ge2 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e0 + 2) * kWidth);
+        const float2* __restrict__ ge3 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e0 + 3) * kWidth);
+        float2 w0[kNV2], w1[kNV2], w2[kNV2], w3[kNV2];
 #pragma unroll
         for (int c = 0; c < kNV2; ++c) w0[c] = ge0[tid + c * kGemvThreads];
 #pragma unroll
         for (int c = 0; c < kNV2; ++c) w1[c] = ge1[tid + c * kGemvThreads];
+#pragma unroll
+        for (int c = 0; c < kNV2; ++c) w2[c] = ge2[tid + c * kGemvThreads];
+#pragma unroll
+        for (int c = 0; c < kNV2; ++c) w3[c] = ge3[tid + c * kGemvThreads];
 
-        auto dot_row = [&](int t) {
+        auto dot_row4 = [&](int t) {
             const uint64_t* __restrict__ x64 = reinterpret_cast<const uint64_t*>(x + (size_t) t * kWidth);
-            float acc0 = 0.f, acc1 = 0.f;
+            float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
 #pragma unroll
             for (int b = 0; b < 3; ++b) {
                 const uint64_t u0 = __hip_atomic_load(x64 + tid + (b * 3 + 0) * kGemvThreads, __ATOMIC_RELAXED,
@@ -873,45 +879,120 @@ __device__ __forceinline__ void router_ep_stage_128_4exp_hip(const float* __rest
                 acc0 = fmaf(w0[b * 3 + 0].y, xv0.y, acc0);
                 acc1 = fmaf(w1[b * 3 + 0].x, xv0.x, acc1);
                 acc1 = fmaf(w1[b * 3 + 0].y, xv0.y, acc1);
+                acc2 = fmaf(w2[b * 3 + 0].x, xv0.x, acc2);
+                acc2 = fmaf(w2[b * 3 + 0].y, xv0.y, acc2);
+                acc3 = fmaf(w3[b * 3 + 0].x, xv0.x, acc3);
+                acc3 = fmaf(w3[b * 3 + 0].y, xv0.y, acc3);
                 acc0 = fmaf(w0[b * 3 + 1].x, xv1.x, acc0);
                 acc0 = fmaf(w0[b * 3 + 1].y, xv1.y, acc0);
                 acc1 = fmaf(w1[b * 3 + 1].x, xv1.x, acc1);
                 acc1 = fmaf(w1[b * 3 + 1].y, xv1.y, acc1);
+                acc2 = fmaf(w2[b * 3 + 1].x, xv1.x, acc2);
+                acc2 = fmaf(w2[b * 3 + 1].y, xv1.y, acc2);
+                acc3 = fmaf(w3[b * 3 + 1].x, xv1.x, acc3);
+                acc3 = fmaf(w3[b * 3 + 1].y, xv1.y, acc3);
                 acc0 = fmaf(w0[b * 3 + 2].x, xv2.x, acc0);
                 acc0 = fmaf(w0[b * 3 + 2].y, xv2.y, acc0);
                 acc1 = fmaf(w1[b * 3 + 2].x, xv2.x, acc1);
                 acc1 = fmaf(w1[b * 3 + 2].y, xv2.y, acc1);
+                acc2 = fmaf(w2[b * 3 + 2].x, xv2.x, acc2);
+                acc2 = fmaf(w2[b * 3 + 2].y, xv2.y, acc2);
+                acc3 = fmaf(w3[b * 3 + 2].x, xv2.x, acc3);
+                acc3 = fmaf(w3[b * 3 + 2].y, xv2.y, acc3);
                 __builtin_amdgcn_sched_barrier(0);
             }
             const float s0 = warp_sum(acc0);
             const float s1 = warp_sum(acc1);
+            const float s2 = warp_sum(acc2);
+            const float s3 = warp_sum(acc3);
             if (lane == 0) {
-                sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
-                sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+                sh.red[(t * 4 + 0) * kGemvWarps + warp] = s0;
+                sh.red[(t * 4 + 1) * kGemvWarps + warp] = s1;
+                sh.red[(t * 4 + 2) * kGemvWarps + warp] = s2;
+                sh.red[(t * 4 + 3) * kGemvWarps + warp] = s3;
             }
         };
 
         if constexpr (RMAX == 1) {
-            dot_row(0);
+            dot_row4(0);
         } else {
 #pragma clang loop unroll(disable)
-            for (int t = 0; t < rows; ++t) dot_row(t);
+            for (int t = 0; t < rows; ++t) dot_row4(t);
         }
         lds_barrier();
-        if (tid < rows * 2) {
-            const int t = tid >> 1;
-            const int ei = tid & 1;
+        if (tid < rows * 4) {
+            const int t = tid >> 2;
+            const int ei = tid & 3;
             float s = 0.f;
 #pragma unroll
             for (int i = 0; i < kGemvWarps; ++i) s += sh.red[tid * kGemvWarps + i];
-            __hip_atomic_store(rf.logits + (size_t) t * 128 + (e_pair + ei), s, __ATOMIC_RELAXED,
+            __hip_atomic_store(rf.logits + (size_t) t * 128 + (e0 + ei), s, __ATOMIC_RELAXED,
                                __HIP_MEMORY_SCOPE_AGENT);
         }
-    };
+    } else {
+        auto run_pair = [&](int e_pair) {
+            const float2* __restrict__ ge0 = reinterpret_cast<const float2*>(rf.gate + (size_t) e_pair * kWidth);
+            const float2* __restrict__ ge1 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e_pair + 1) * kWidth);
+            float2 w0[kNV2], w1[kNV2];
+#pragma unroll
+            for (int c = 0; c < kNV2; ++c) w0[c] = ge0[tid + c * kGemvThreads];
+#pragma unroll
+            for (int c = 0; c < kNV2; ++c) w1[c] = ge1[tid + c * kGemvThreads];
 
-    run_pair(e0);
-    lds_barrier();
-    run_pair(e0 + 2);
+            auto dot_row = [&](int t) {
+                const uint64_t* __restrict__ x64 = reinterpret_cast<const uint64_t*>(x + (size_t) t * kWidth);
+                float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+                for (int b = 0; b < 3; ++b) {
+                    const uint64_t u0 = __hip_atomic_load(x64 + tid + (b * 3 + 0) * kGemvThreads, __ATOMIC_RELAXED,
+                                                          __HIP_MEMORY_SCOPE_AGENT);
+                    const uint64_t u1 = __hip_atomic_load(x64 + tid + (b * 3 + 1) * kGemvThreads, __ATOMIC_RELAXED,
+                                                          __HIP_MEMORY_SCOPE_AGENT);
+                    const uint64_t u2 = __hip_atomic_load(x64 + tid + (b * 3 + 2) * kGemvThreads, __ATOMIC_RELAXED,
+                                                          __HIP_MEMORY_SCOPE_AGENT);
+                    const float2 xv0 = __builtin_bit_cast(float2, u0);
+                    const float2 xv1 = __builtin_bit_cast(float2, u1);
+                    const float2 xv2 = __builtin_bit_cast(float2, u2);
+                    acc0 = fmaf(w0[b * 3 + 0].x, xv0.x, acc0);
+                    acc0 = fmaf(w0[b * 3 + 0].y, xv0.y, acc0);
+                    acc1 = fmaf(w1[b * 3 + 0].x, xv0.x, acc1);
+                    acc1 = fmaf(w1[b * 3 + 0].y, xv0.y, acc1);
+                    acc0 = fmaf(w0[b * 3 + 1].x, xv1.x, acc0);
+                    acc0 = fmaf(w0[b * 3 + 1].y, xv1.y, acc0);
+                    acc1 = fmaf(w1[b * 3 + 1].x, xv1.x, acc1);
+                    acc1 = fmaf(w1[b * 3 + 1].y, xv1.y, acc1);
+                    acc0 = fmaf(w0[b * 3 + 2].x, xv2.x, acc0);
+                    acc0 = fmaf(w0[b * 3 + 2].y, xv2.y, acc0);
+                    acc1 = fmaf(w1[b * 3 + 2].x, xv2.x, acc1);
+                    acc1 = fmaf(w1[b * 3 + 2].y, xv2.y, acc1);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                const float s0 = warp_sum(acc0);
+                const float s1 = warp_sum(acc1);
+                if (lane == 0) {
+                    sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
+                    sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+                }
+            };
+
+#pragma clang loop unroll(disable)
+            for (int t = 0; t < rows; ++t) dot_row(t);
+            lds_barrier();
+            if (tid < rows * 2) {
+                const int t = tid >> 1;
+                const int ei = tid & 1;
+                float s = 0.f;
+#pragma unroll
+                for (int i = 0; i < kGemvWarps; ++i) s += sh.red[tid * kGemvWarps + i];
+                __hip_atomic_store(rf.logits + (size_t) t * 128 + (e_pair + ei), s, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            }
+        };
+
+        run_pair(e0);
+        lds_barrier();
+        run_pair(e0 + 2);
+    }
     router_wait_store_and_barrier();
     if (tid == 0) {
         const int done = __hip_atomic_fetch_add(rf.done_cnt, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);

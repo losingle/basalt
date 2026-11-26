@@ -12,6 +12,7 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -2589,10 +2590,32 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
     return v;
 }
 
-__device__ __forceinline__ void ds_sys_wb_fence() {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+inline bool dspark_sys_wb_enabled() {
+    static const bool v = []() {
+        if (const char* e = std::getenv("BASALT_DSPARK_SYS_WB")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+        if (const char* e = std::getenv("BASALT_TP2_SYS_WB")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        return false;
 #else
+        return true;
+#endif
+    }();
+    return v;
+}
+
+__device__ __forceinline__ void ds_sys_wb_fence(bool sys_wb) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    if (sys_wb) {
+        asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+    } else {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    }
+#else
+    (void) sys_wb;
     __threadfence_system();
 #endif
 }
@@ -2884,7 +2907,7 @@ __device__ __forceinline__ void markov_step_quant_hip_stage(
     float* __restrict__ state_out, float* __restrict__ latent, Q81* __restrict__ lat_q,
     DsFoldActPod* __restrict__ lat_act, DsFoldActPod* __restrict__ peer_lat_act, int32_t* __restrict__ ticket_0to1,
     uint32_t* __restrict__ seq_0_sig, uint32_t* __restrict__ flag_0to1,
-    float* xs, float* sh_lat, int8_t* sh_qs) {
+    float* xs, float* sh_lat, int8_t* sh_qs, bool sys_wb) {
     using u32x4_v = uint32_t __attribute__((__vector_size__(16)));
     using f32x2_v = float __attribute__((__vector_size__(8)));
     using f32x4_v = float __attribute__((__vector_size__(16)));
@@ -2990,11 +3013,11 @@ __device__ __forceinline__ void markov_step_quant_hip_stage(
             asm volatile("s_wait_storecnt 0x0" ::: "memory");
 #endif
             if (lane == 0) {
-                ds_sys_wb_fence();
+                ds_sys_wb_fence(sys_wb);
                 if (__hip_atomic_fetch_add(as_gptr(ticket_0to1), 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) == kStepBlocks - 1) {
                     *as_gptr(ticket_0to1) = 0;
                     __hip_atomic_store(as_gptr(flag_0to1 + 1), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                    ds_sys_wb_fence();
+                    ds_sys_wb_fence(sys_wb);
                     const uint32_t* tail = reinterpret_cast<const uint32_t*>(peer_lat_act + 1) - 1;
                     const uint32_t ack = __hip_atomic_load(as_gptr(tail), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                     asm volatile("" : : "r"(ack) : "memory");
@@ -3014,11 +3037,11 @@ markov_step_quant_hip_kernel(const float* __restrict__ ctx_h, const float* __res
                              Q81* __restrict__ lat_q, DsFoldActPod* __restrict__ lat_act,
                              DsFoldActPod* __restrict__ peer_lat_act, int32_t* __restrict__ ticket_0to1,
                              uint32_t* __restrict__ seq_0_sig, uint32_t* __restrict__ flag_0to1,
-                             const int32_t* __restrict__ stop_flag) {
+                             const int32_t* __restrict__ stop_flag, bool sys_wb) {
     if (stop_flag && *as_gptr(stop_flag)) {
         if (peer_lat_act && blockIdx.x == 0 && threadIdx.x == 0) {
             __hip_atomic_store(as_gptr(flag_0to1 + 1), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            ds_sys_wb_fence();
+            ds_sys_wb_fence(sys_wb);
             const uint32_t ack = __hip_atomic_load(as_gptr(flag_0to1 + 1), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             asm volatile("" : : "r"(ack) : "memory");
             const uint32_t s = ++(*as_gptr(seq_0_sig));
@@ -3031,7 +3054,7 @@ markov_step_quant_hip_kernel(const float* __restrict__ ctx_h, const float* __res
     __shared__ __align__(16) int8_t sh_qs[32];
     markov_step_quant_hip_stage<false>((int) blockIdx.x, ctx_h, ctx_f, bias, w_sp, w1_row, state_in, state_out,
                                        latent, lat_q, lat_act, peer_lat_act, ticket_0to1, seq_0_sig, flag_0to1,
-                                       xs, sh_lat, sh_qs);
+                                       xs, sh_lat, sh_qs, sys_wb);
 }
 
 // Fast 8-group parallel radix select over G SoA CTA summaries (<= 128 CTAs x <= 64 cands) + optional peer top-64.
@@ -3513,6 +3536,7 @@ struct DsHeadFinalReduceArgs {
     uint32_t* seq_0_sig;
     uint32_t* flag_0to1;
     uint32_t* pick_bar;
+    bool sys_wb;
 };
 
 struct DsHeadStepFinalArgs {
@@ -3555,7 +3579,7 @@ __device__ __forceinline__ void head_final_early_stop_hip(const DsHeadFinalReduc
         if constexpr (FUSE_NEXT_MARKOV) {
             if (use_peer) {
                 __hip_atomic_store(as_gptr(a.flag_0to1 + 1), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                ds_sys_wb_fence();
+                ds_sys_wb_fence(a.sys_wb);
                 const uint32_t ack = __hip_atomic_load(as_gptr(a.flag_0to1 + 1), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 asm volatile("" : : "r"(ack) : "memory");
                 const uint32_t s = ++(*as_gptr(a.seq_0_sig));
@@ -3793,7 +3817,7 @@ __device__ __forceinline__ void head_final_markov_tail_hip(
     if (b == 0) {
         if (trigger_stop && use_peer && tid == 0) {
             __hip_atomic_store(as_gptr(a.flag_0to1 + 1), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            ds_sys_wb_fence();
+            ds_sys_wb_fence(a.sys_wb);
             const uint32_t ack = __hip_atomic_load(as_gptr(a.flag_0to1 + 1), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             asm volatile("" : : "r"(ack) : "memory");
             const uint32_t s = ++(*as_gptr(a.seq_0_sig));
@@ -3820,7 +3844,7 @@ __device__ __forceinline__ void head_final_markov_tail_hip(
         markov_step_quant_hip_stage<true>(
             b, a.next_ctx_h, a.ctx_f, a.rnn_b, a.w_sp, a.w1_row, a.next_state_in, a.next_state_out, a.latent,
             a.next_lat_q, a.next_lat_act, a.next_peer_lat_act, a.ticket_0to1, a.seq_0_sig, a.flag_0to1,
-            mk.xs, mk.sh_lat, mk.sh_qs);
+            mk.xs, mk.sh_lat, mk.sh_qs, a.sys_wb);
     }
     lds_barrier();
     if (tid == 0 &&
@@ -4497,7 +4521,7 @@ void dspark_markov_step_quant_hip(const float* ctx_h, const float* ctx_f, const 
     markov_step_quant_hip_kernel<<<dim3(kStepBlocks), dim3(512), 0, (cudaStream_t) stream>>>(
         ctx_h, ctx_f, bias, w_sp, w1_row, state_in, state_out, latent, static_cast<Q81*>(lat_q),
         static_cast<DsFoldActPod*>(lat_act), static_cast<DsFoldActPod*>(peer_lat_act), ticket_0to1, seq_0_sig,
-        flag_0to1, stop_flag);
+        flag_0to1, stop_flag, dspark_sys_wb_enabled());
     check("markov step quant hip");
 }
 
@@ -4579,6 +4603,7 @@ void dspark_head_final_reduce_hip(const DsHead& h, const void* hq, const void* l
     a.seq_0_sig = seq_0_sig;
     a.flag_0to1 = flag_0to1;
     a.pick_bar = pick_bar;
+    a.sys_wb = dspark_sys_wb_enabled();
     const cudaStream_t s = (cudaStream_t) stream;
     if (fuse_next_markov) {
         head_final_reduce_hip_kernel<true><<<dim3(kStepBlocks), dim3(512), 0, s>>>(a);
@@ -4658,6 +4683,7 @@ bool dspark_head_step_final_reduce_hip(
     a.fin.seq_0_sig = seq_0_sig;
     a.fin.flag_0to1 = flag_0to1;
     a.fin.pick_bar = pick_bar;
+    a.fin.sys_wb = dspark_sys_wb_enabled();
 
     const cudaStream_t s = (cudaStream_t) stream;
     if (fuse_next_markov) {

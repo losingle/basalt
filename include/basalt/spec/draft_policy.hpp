@@ -63,6 +63,8 @@ public:
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
+    /// Whether a lookup proposal of `lookup_k` tokens behind a match of `match` beats plain 1-token decode.
+    bool lookup_beats_single(int lookup_k, int match) const;
 
 private:
     static constexpr int kChanceBins = 9;

@@ -2517,7 +2517,11 @@ bool attn_short_span_enabled() {
 bool attn_helper_combine_enabled() {
     static const bool v = [] {
         const char* e = std::getenv("BASALT_ATTN_HELPER_COMBINE");
+#if defined(__HIP_PLATFORM_AMD__)
+        return !(e && e[0] == '0' && e[1] == '\0');
+#else
         return (e && e[0] == '1' && e[1] == '\0');
+#endif
     }();
     return v;
 }

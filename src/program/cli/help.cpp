@@ -127,6 +127,7 @@ void usage() {
                  "  --flash-moe-tail-rank R   minimum 0-based MoE rank eligible for tail pruning in 1..8 (default 5)\n"
                  "  --flash-moe-singleton-tau TAU  drop singleton MoE routing tails (count==1 across batch) below TAU (lossy when > 0; default 0)\n"
                  "  --dspark-chain-conf CONF  DSpark chained speculative confidence gate in [0, 1] (lossless; default 0)\n"
+                 "  --flash-sfx-skip-dspark N  skip GPU DSpark drafting when suffix match >= N and policy agrees (lossless; default 0, env BASALT_SFX_SKIP_DSPARK)\n"
                  "  --route-tail-skip [R]  MoE models: a decode window drops a routed expert no GPU holds when every\n"
                  "                       entry naming it ranks R or lower by router weight (0-based of the model's k):\n"
                  "                       neither copied nor computed, the others keep their weights.  Faster, but LESS\n"

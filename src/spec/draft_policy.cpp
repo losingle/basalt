@@ -110,6 +110,11 @@ double DraftPolicy::cost_ms(int t) const {
     return (scale_ > 0 ? scale_ : 1.0) * base(t);       // before any round: the prior shape
 }
 
+bool DraftPolicy::lookup_beats_single(int lookup_k, int match) const {
+    if (lookup_k <= 0) return false;
+    return lookup_over(1, 1.0 / cost_ms(1), lookup_k, match).lookup;
+}
+
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance

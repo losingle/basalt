@@ -244,6 +244,17 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 basalt::platform::set_env("BASALT_DSPARK_CHAIN_CONF", val);
             } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--suffix-draft") {
                 o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+            } else if (adapter != nullptr && adapter->make_model() != nullptr && a == "--flash-sfx-skip-dspark") {
+                const char* val = next("--flash-sfx-skip-dspark");
+                const std::string_view sv(val);
+                int n = -1;
+                const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), n);
+                if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || n < 0) {
+                    basalt::log::error("basalt", "--flash-sfx-skip-dspark: N must be an integer >= 0");
+                    return 2;
+                }
+                o.flash_sfx_skip_dspark = n;
+                o.flash_sfx_skip_dspark_given = true;
             } else {
                 basalt::log::error("basalt", "unknown argument: %s", a.c_str());
                 usage();
