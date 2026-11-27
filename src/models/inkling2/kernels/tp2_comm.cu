@@ -73,6 +73,7 @@ void tp2_allreduce_push9_kernel(const float* __restrict__ src,
                                 uint32_t* __restrict__ peer_flag_base,
                                 uint32_t* __restrict__ my_flag_base,
                                 int n_floats,
+                                bool skip_ack,
                                 bool sys_wb) {
     __shared__ uint32_t sh_s;
     const int b = (int) blockIdx.x;
@@ -108,7 +109,7 @@ void tp2_allreduce_push9_kernel(const float* __restrict__ src,
     __syncthreads();
     if (tid == 0) {
         sys_wb_fence(sys_wb);
-        if (count > 0) {
+        if (!skip_ack && count > 0) {
             const uint32_t ack = __hip_atomic_load(
                 reinterpret_cast<const uint32_t*>(pdst + hi - 1), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
             asm volatile("" : : "r"(ack) : "memory");
@@ -294,6 +295,7 @@ void tp2_allreduce_push9_fp16_kernel(const float* __restrict__ src,
                                      uint32_t* __restrict__ peer_flag_base,
                                      uint32_t* __restrict__ my_flag_base,
                                      int n_floats,
+                                     bool skip_ack,
                                      bool sys_wb) {
     __shared__ uint32_t sh_s;
     const int b = (int) blockIdx.x;
@@ -341,7 +343,7 @@ void tp2_allreduce_push9_fp16_kernel(const float* __restrict__ src,
     __syncthreads();
     if (tid == 0) {
         sys_wb_fence(sys_wb);
-        if (count > 0) {
+        if (!skip_ack && count > 0) {
             const uint32_t ack = __hip_atomic_load(
                 reinterpret_cast<const uint32_t*>(pdst16 + ((hi - 1) & ~1)), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
             asm volatile("" : : "r"(ack) : "memory");
@@ -416,6 +418,7 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
                                             float* __restrict__ out,
                                             float* __restrict__ tap,
                                             const uint32_t* __restrict__ owner_mask,
+                                            bool skip_ack,
                                             bool sys_wb) {
     static_assert(kWidth == Tp2Comm::kDecodeArBlocks * 288 * 4, "expected kWidth == 2304");
     struct alignas(16) Slot16 {
@@ -499,16 +502,18 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
     tp2_lds_barrier();
     if (tid == 0) {
         sys_wb_fence(sys_wb);
-        if constexpr (USE_FP16) {
-            const uint32_t ack = __hip_atomic_load(
-                reinterpret_cast<const uint32_t*>(pdst16 + (size_t) (rows - 1) * kWidth + (b + 1) * 1152 - 2),
-                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-            asm volatile("" : : "r"(ack) : "memory");
-        } else {
-            const uint32_t ack = __hip_atomic_load(
-                reinterpret_cast<const uint32_t*>(pdst32 + (size_t) (rows - 1) * kWidth + (b + 1) * 1152 - 1),
-                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-            asm volatile("" : : "r"(ack) : "memory");
+        if (!skip_ack) {
+            if constexpr (USE_FP16) {
+                const uint32_t ack = __hip_atomic_load(
+                    reinterpret_cast<const uint32_t*>(pdst16 + (size_t) (rows - 1) * kWidth + (b + 1) * 1152 - 2),
+                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                asm volatile("" : : "r"(ack) : "memory");
+            } else {
+                const uint32_t ack = __hip_atomic_load(
+                    reinterpret_cast<const uint32_t*>(pdst32 + (size_t) (rows - 1) * kWidth + (b + 1) * 1152 - 1),
+                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                asm volatile("" : : "r"(ack) : "memory");
+            }
         }
         __hip_atomic_store(peer_flag_base + b * 16, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
@@ -1850,6 +1855,7 @@ tp2_allreduce_post_attn_1row_kernel(PostAttn a,
                                     uint32_t* __restrict__ seq_d,
                                     uint32_t* __restrict__ peer_flag,
                                     uint32_t* __restrict__ my_flag,
+                                    bool skip_ack,
                                     bool sys_wb) {
     static_assert(kWidth == 576 * 4, "expected kWidth == 2304");
     __shared__ uint32_t sh_s;
@@ -1886,10 +1892,12 @@ tp2_allreduce_post_attn_1row_kernel(PostAttn a,
         tp2_lds_barrier();
         if (tid == 0) {
             sys_wb_fence(sys_wb);
-            const uint32_t ack = __hip_atomic_load(
-                reinterpret_cast<const uint32_t*>(pdst + kWidth - 1),
-                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-            asm volatile("" : : "r"(ack) : "memory");
+            if (!skip_ack) {
+                const uint32_t ack = __hip_atomic_load(
+                    reinterpret_cast<const uint32_t*>(pdst + kWidth - 1),
+                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                asm volatile("" : : "r"(ack) : "memory");
+            }
             __hip_atomic_store(peer_flag, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     } else {
@@ -2262,6 +2270,7 @@ tp2_allreduce_post_attn_1row_router_kernel(PostAttn a,
                                            uint32_t* __restrict__ seq_d,
                                            uint32_t* __restrict__ peer_flag,
                                            uint32_t* __restrict__ my_flag,
+                                           bool skip_ack,
                                            bool sys_wb) {
     static_assert(kWidth == 576 * 4, "expected kWidth == 2304");
     struct Pa1Shmem {
@@ -2318,10 +2327,12 @@ tp2_allreduce_post_attn_1row_router_kernel(PostAttn a,
             tp2_lds_barrier();
             if (tid == 0) {
                 sys_wb_fence(sys_wb);
-                const uint32_t ack = __hip_atomic_load(
-                    reinterpret_cast<const uint32_t*>(pdst + kWidth - 1),
-                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-                asm volatile("" : : "r"(ack) : "memory");
+                if (!skip_ack) {
+                    const uint32_t ack = __hip_atomic_load(
+                        reinterpret_cast<const uint32_t*>(pdst + kWidth - 1),
+                        __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    asm volatile("" : : "r"(ack) : "memory");
+                }
                 __hip_atomic_store(peer_flag, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
         } else {
@@ -2418,6 +2429,7 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                                            uint32_t* __restrict__ done_d,
                                            uint32_t* __restrict__ peer_flag_base,
                                            uint32_t* __restrict__ my_flag_base,
+                                           bool skip_ack,
                                            bool sys_wb,
                                            BatchRingDescHip br = {}) {
     static_assert(kWidth == 576 * 4 && kWidth == 288 * 8, "expected kWidth == 2304");
@@ -2508,19 +2520,21 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
                     __hip_atomic_store(done_d, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                     __hip_atomic_store(seq_d, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                     sys_wb_fence(sys_wb);
-                    if constexpr (USE_FP16) {
-                        const uint16_t* __restrict__ pdst16_last =
-                            reinterpret_cast<const uint16_t*>(peer_slots.slots[slot]) + (size_t) (rows - 1) * kWidth;
-                        const uint32_t ack = __hip_atomic_load(
-                            reinterpret_cast<const uint32_t*>(pdst16_last + kWidth - 2),
-                            __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-                        asm volatile("" : : "r"(ack) : "memory");
-                    } else {
-                        const float* __restrict__ pdst_last = peer_slots.slots[slot] + (size_t) (rows - 1) * kWidth;
-                        const uint32_t ack = __hip_atomic_load(
-                            reinterpret_cast<const uint32_t*>(pdst_last + kWidth - 1),
-                            __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-                        asm volatile("" : : "r"(ack) : "memory");
+                    if (!skip_ack) {
+                        if constexpr (USE_FP16) {
+                            const uint16_t* __restrict__ pdst16_last =
+                                reinterpret_cast<const uint16_t*>(peer_slots.slots[slot]) + (size_t) (rows - 1) * kWidth;
+                            const uint32_t ack = __hip_atomic_load(
+                                reinterpret_cast<const uint32_t*>(pdst16_last + kWidth - 2),
+                                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                            asm volatile("" : : "r"(ack) : "memory");
+                        } else {
+                            const float* __restrict__ pdst_last = peer_slots.slots[slot] + (size_t) (rows - 1) * kWidth;
+                            const uint32_t ack = __hip_atomic_load(
+                                reinterpret_cast<const uint32_t*>(pdst_last + kWidth - 1),
+                                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                            asm volatile("" : : "r"(ack) : "memory");
+                        }
                     }
                     __hip_atomic_store(peer_flag_base, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
@@ -2703,6 +2717,7 @@ void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, 
                                 uint32_t* peer_flag_base, uint32_t* my_flag_base, bool decode_fp16,
                                 bool already_pushed, const RouterFuseArgs* router) {
     const bool sys_wb = tp2_sys_wb_enabled();
+    const bool skip_ack = tp2_skip_ack();
     const bool want_router = (router != nullptr) && !pa.mix_out && pa.norm_out && router->gate && router->done_cnt &&
                              router->k > 0 && router->k <= 16;
     RouterFuseArgs rf{};
@@ -2718,7 +2733,7 @@ void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, 
             auto fn = tp2_allreduce_post_attn_mrow_router_kernel<kR, kF16, kAP, BATCH_RING>;
             if (hip_tp2_pa_router_resident_cached<kTag>(fn) < 64) return false;
             hipLaunchKernelGGL(fn, dim3(64), dim3(256), 0, st, pa, rf, rows, bpct, ps, ms, seq_d, done_d,
-                               peer_flag_base, my_flag_base, sys_wb, br);
+                               peer_flag_base, my_flag_base, skip_ack, sys_wb, br);
             ck(hipGetLastError(), BATCH_RING ? "tp2_allreduce_post_attn_batch_router"
                                              : "tp2_allreduce_post_attn_mrow_router");
             return true;
@@ -2737,7 +2752,6 @@ void launch_post_attn_mrow_impl(const PostAttn& pa, const BatchRingDescHip& br, 
                                       : dispatch_fp16(std::integral_constant<int, kDecodeRows>{});
         if (launched) return;
     }
-    const bool skip_ack = tp2_skip_ack();
     auto launch_no_router = [&](auto fp16_tag, auto ap_tag) {
         constexpr bool kF16 = decltype(fp16_tag)::value;
         constexpr bool kAP = decltype(ap_tag)::value;
@@ -3001,15 +3015,16 @@ void Tp2Comm::allreduce_decode(int rank, const float* src, float* dst, int n_flo
         ms.slots[s] = peer_in[rank][s];
     }
     const bool sys_wb = tp2_sys_wb_enabled();
+    const bool skip_ack = tp2_skip_ack();
     if (decode_fp16 && n_floats > kWidth) {
         hipLaunchKernelGGL(tp2_allreduce_push9_fp16_kernel, dim3(kDecodeArBlocks), dim3(256), 0,
                            static_cast<hipStream_t>(stream), src, dst, ps, ms, seq_d[rank], flag[peer], flag[rank],
-                           n_floats, sys_wb);
+                           n_floats, skip_ack, sys_wb);
         ck(hipGetLastError(), "tp2_allreduce_push9_fp16");
     } else {
         hipLaunchKernelGGL(tp2_allreduce_push9_kernel, dim3(kDecodeArBlocks), dim3(256), 0,
                            static_cast<hipStream_t>(stream), src, dst, ps, ms, seq_d[rank], flag[peer], flag[rank],
-                           n_floats, sys_wb);
+                           n_floats, skip_ack, sys_wb);
         ck(hipGetLastError(), "tp2_allreduce_push9");
     }
 }
@@ -3049,6 +3064,7 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
     }
     hipStream_t st = static_cast<hipStream_t>(stream);
     const bool sys_wb = tp2_sys_wb_enabled();
+    const bool skip_ack = tp2_skip_ack();
     const bool want_router = (router != nullptr) && !pa.mix_out && pa.norm_out && router->gate && router->done_cnt &&
                              router->k > 0 && router->k <= 16;
     RouterFuseArgs rf{};
@@ -3063,10 +3079,10 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
                 (rf.bias_pct >= 50 && rf.bias_pct <= 200) ? rf.bias_pct : ep2_bias_pct();
             if (already_pushed) {
                 hipLaunchKernelGGL((tp2_allreduce_post_attn_1row_router_kernel<true>), dim3(64), dim3(256), 0, st, pa,
-                                   rf, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
+                                   rf, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], skip_ack, sys_wb);
             } else {
                 hipLaunchKernelGGL((tp2_allreduce_post_attn_1row_router_kernel<false>), dim3(64), dim3(256), 0, st, pa,
-                                   rf, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
+                                   rf, bpct, ps, ms, pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], skip_ack, sys_wb);
             }
             ck(hipGetLastError(), "tp2_allreduce_post_attn_1row_router");
             return;
@@ -3074,10 +3090,10 @@ void Tp2Comm::allreduce_post_attn_1row(int rank, const PostAttn& pa, void* strea
     }
     if (already_pushed) {
         hipLaunchKernelGGL((tp2_allreduce_post_attn_1row_kernel<true>), dim3(1), dim3(kThreads), 0, st, pa, ps, ms,
-                           pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
+                           pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], skip_ack, sys_wb);
     } else {
         hipLaunchKernelGGL((tp2_allreduce_post_attn_1row_kernel<false>), dim3(1), dim3(kThreads), 0, st, pa, ps, ms,
-                           pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], sys_wb);
+                           pa1_seq_d[rank], pa1_flag[peer], pa1_flag[rank], skip_ack, sys_wb);
     }
     ck(hipGetLastError(), "tp2_allreduce_post_attn_1row");
     if (want_router) {
@@ -3186,21 +3202,21 @@ void Tp2Comm::allreduce_moe_postconv_decode(int rank, const float* ex_rows, cons
         if (aligned) {
             hipLaunchKernelGGL((tp2_allreduce_moe_postconv_vec_kernel<true, true>), dim3(kDecodeArBlocks), dim3(288), 0, st,
                                ex_rows, rw, ids, rows, k, rank, ps, ms, seq_d[rank], flag[peer], flag[rank], pos, taps,
-                               ring, resid, out, tap, owner_mask, sys_wb);
+                               ring, resid, out, tap, owner_mask, skip_ack, sys_wb);
         } else {
             hipLaunchKernelGGL((tp2_allreduce_moe_postconv_vec_kernel<true, false>), dim3(kDecodeArBlocks), dim3(288), 0, st,
                                ex_rows, rw, ids, rows, k, rank, ps, ms, seq_d[rank], flag[peer], flag[rank], pos, taps,
-                               ring, resid, out, tap, owner_mask, sys_wb);
+                               ring, resid, out, tap, owner_mask, skip_ack, sys_wb);
         }
     } else {
         if (aligned) {
             hipLaunchKernelGGL((tp2_allreduce_moe_postconv_vec_kernel<false, true>), dim3(kDecodeArBlocks), dim3(288), 0, st,
                                ex_rows, rw, ids, rows, k, rank, ps, ms, seq_d[rank], flag[peer], flag[rank], pos, taps,
-                               ring, resid, out, tap, owner_mask, sys_wb);
+                               ring, resid, out, tap, owner_mask, skip_ack, sys_wb);
         } else {
             hipLaunchKernelGGL((tp2_allreduce_moe_postconv_vec_kernel<false, false>), dim3(kDecodeArBlocks), dim3(288), 0, st,
                                ex_rows, rw, ids, rows, k, rank, ps, ms, seq_d[rank], flag[peer], flag[rank], pos, taps,
-                               ring, resid, out, tap, owner_mask, sys_wb);
+                               ring, resid, out, tap, owner_mask, skip_ack, sys_wb);
         }
     }
     ck(hipGetLastError(), "tp2_allreduce_moe_postconv");
