@@ -2011,6 +2011,106 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             }
         }
     }
+    {
+        bool want_router_bf16 = true;
+        if (const char* env = std::getenv("BASALT_ROUTER_BF16")) {
+            want_router_bf16 = !(env[0] == '0' && env[1] == '\0');
+        }
+        const int ne = pack_.geo.n_expert, E = pack_.geo.n_embd, nl = pack_.geo.n_layers;
+        if (want_router_bf16 && ne > 0 && E > 0 && nl > 0 && (E % 8) == 0 && flags_.diag_dump.empty()) {
+            const size_t per_layer_elems = (size_t) ne * (size_t) E;
+            const size_t per_layer_bytes = per_layer_elems * sizeof(uint16_t);
+            const uint64_t total_bytes = (uint64_t) nl * (uint64_t) per_layer_bytes;
+            const uint64_t post_res0 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+            const uint64_t post_res1 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            bool mem_ok = (f0 >= total_bytes + post_res0 + vision_room_ + 512ull * kMiB);
+            if (tp2_ && mem_ok) {
+                size_t f1 = 0, t1 = 0;
+                cudaSetDevice(peer_device_);
+                cudaMemGetInfo(&f1, &t1);
+                cudaSetDevice(device_);
+                mem_ok = (f1 >= total_bytes + post_res1 + 512ull * kMiB);
+            }
+            if (mem_ok) {
+                uint8_t* slab0 = nullptr;
+                uint8_t* slab1 = nullptr;
+                bool alloc_ok = (cudaMalloc(&slab0, total_bytes) == cudaSuccess);
+                if (!alloc_ok) (void) cudaGetLastError();
+                if (tp2_ && alloc_ok) {
+                    cudaSetDevice(peer_device_);
+                    if (cudaMalloc(&slab1, total_bytes) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        alloc_ok = false;
+                    }
+                    cudaSetDevice(device_);
+                }
+                if (!alloc_ok) {
+                    if (slab0) cudaFree(slab0);
+                    if (slab1) {
+                        cudaSetDevice(peer_device_);
+                        cudaFree(slab1);
+                        cudaSetDevice(device_);
+                    }
+                } else {
+                    dev_.push_back(slab0);
+                    if (tp2_) peer_dev_.push_back(slab1);
+                    std::vector<float> h_f32(per_layer_elems);
+                    std::vector<uint16_t> h_bf16(per_layer_elems);
+                    bool copy_ok = true;
+                    for (int l = 0; l < nl && copy_ok; ++l) {
+                        LayerWeights& w = layers_[(size_t) l];
+                        if (!w.router ||
+                            cudaMemcpy(h_f32.data(), w.router, per_layer_elems * sizeof(float),
+                                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            copy_ok = false;
+                            break;
+                        }
+                        for (size_t i = 0; i < per_layer_elems; ++i) {
+                            uint32_t u = 0;
+                            std::memcpy(&u, &h_f32[i], 4);
+                            if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                                h_bf16[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+                            } else {
+                                const uint32_t lsb = (u >> 16) & 1u;
+                                h_bf16[i] = static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+                            }
+                        }
+                        uint16_t* dst0 = reinterpret_cast<uint16_t*>(slab0 + (size_t) l * per_layer_bytes);
+                        if (cudaMemcpy(dst0, h_bf16.data(), per_layer_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            copy_ok = false;
+                            break;
+                        }
+                        w.router_bf16 = dst0;
+                        if (tp2_) {
+                            uint16_t* dst1 = reinterpret_cast<uint16_t*>(slab1 + (size_t) l * per_layer_bytes);
+                            cudaSetDevice(peer_device_);
+                            const cudaError_t e =
+                                cudaMemcpy(dst1, h_bf16.data(), per_layer_bytes, cudaMemcpyHostToDevice);
+                            cudaSetDevice(device_);
+                            if (e != cudaSuccess) {
+                                copy_ok = false;
+                                break;
+                            }
+                            peer_layers_[(size_t) l].router_bf16 = dst1;
+                        }
+                    }
+                    if (!copy_ok) {
+                        (void) cudaGetLastError();
+                        for (LayerWeights& w : layers_) w.router_bf16 = nullptr;
+                        for (LayerWeights& wp : peer_layers_) wp.router_bf16 = nullptr;
+                    } else {
+                        basalt::log::info("basalt inkling2",
+                                          "packed BF16 shadow router weights ready (%.1f MiB/card)",
+                                          (double) total_bytes / (double) kMiB);
+                    }
+                }
+            }
+        }
+    }
 #endif
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;

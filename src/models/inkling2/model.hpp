@@ -43,6 +43,7 @@ struct LayerWeights {
     size_t expert_fp8_stride = 0;            ///< 3 * F * E bytes per expert
     unsigned long long* blob_table_fp8 = nullptr;   ///< device [n_expert]: each expert's address in `experts_fp8`
     bool nvfp4_soa_ = false;                 ///< true when NVFP4 experts were repacked in-place to gfx1201 SoA layout
+    uint16_t* router_bf16 = nullptr;         ///< Optional BF16 shadow router weight [n_expert][n_embd]
 #endif
     const float* attn_norm = nullptr;        ///< sliding-window layers
     const float* q_norm = nullptr, *k_norm = nullptr, *v_norm = nullptr;   ///< full layers

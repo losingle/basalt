@@ -60,6 +60,44 @@
 
 namespace basalt::models::inkling2 {
 
+#if defined(BASALT_HIP)
+namespace {
+template <class Args>
+void set_router_gate_bf16(Args& rf, const uint16_t* bf16) {
+    if constexpr (requires { rf.gate_bf16 = bf16; }) {
+        rf.gate_bf16 = bf16;
+    } else {
+        (void) rf;
+        (void) bf16;
+    }
+}
+
+template <class Bf16Ptr>
+void launch_router_moe_plan_ep2_balanced(
+    const float* x, const float* gate, const float* bias, int rows, int k, int n_expert, float weight_scale,
+    const unsigned long long* blobs, int rank, float* logits, int32_t* ids, float* rw, unsigned long long* ptr,
+    int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt,
+    void* stream, uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float moe_tail_tau,
+    int moe_tail_rank, float moe_singleton_tau, Bf16Ptr gate_bf16) {
+    if constexpr (requires {
+                      router_moe_plan_ep2_balanced(x, gate, bias, rows, k, n_expert, weight_scale, blobs, rank,
+                                                   logits, ids, rw, ptr, start, n_groups, dst, tok, owner_mask,
+                                                   done_cnt, stream, tally, rec_blobs, rec_n, moe_tail_tau,
+                                                   moe_tail_rank, moe_singleton_tau, gate_bf16);
+                  }) {
+        router_moe_plan_ep2_balanced(x, gate, bias, rows, k, n_expert, weight_scale, blobs, rank, logits, ids, rw,
+                                     ptr, start, n_groups, dst, tok, owner_mask, done_cnt, stream, tally,
+                                     rec_blobs, rec_n, moe_tail_tau, moe_tail_rank, moe_singleton_tau, gate_bf16);
+    } else {
+        (void) gate_bf16;
+        router_moe_plan_ep2_balanced(x, gate, bias, rows, k, n_expert, weight_scale, blobs, rank, logits, ids, rw,
+                                     ptr, start, n_groups, dst, tok, owner_mask, done_cnt, stream, tally,
+                                     rec_blobs, rec_n, moe_tail_tau, moe_tail_rank, moe_singleton_tau);
+    }
+}
+}  // namespace
+#endif
+
 /// Prompt execution buffers (PromptRunner, shared drafter tap, TP2 prefill comm) shared across slots.
 struct SharedPromptState {
     std::mutex mu;
@@ -2621,6 +2659,7 @@ private:
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
             rf.moe_tail_rank = opt_flash_moe_tail_rank_;
             rf.moe_singleton_tau = opt_flash_moe_singleton_tau_;
+            set_router_gate_bf16(rf, w.router_bf16);
         }
         if (fuse_pa_router) {
             post_attn_router_hip(pa, rf, rows, stream_);
@@ -2681,12 +2720,12 @@ private:
 #else
         if (!fused_router) {
             if (E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= kDecodeRows && ex_done_) {
-                router_moe_plan_ep2_balanced(nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
-                                             g_.expert_scale, btab, /*rank=*/-1, rlog_, ids_, rw_, ex_ptr_, ex_start_,
-                                             ex_ng_, ex_dst_, ex_tok_, /*owner_mask=*/nullptr, ex_done_, stream_,
-                                             ex_tally_ + (size_t) l * g_.n_expert, nullptr, nullptr,
-                                             opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
-                                             opt_flash_moe_singleton_tau_);
+                launch_router_moe_plan_ep2_balanced(nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
+                                                    g_.expert_scale, btab, /*rank=*/-1, rlog_, ids_, rw_, ex_ptr_,
+                                                    ex_start_, ex_ng_, ex_dst_, ex_tok_, /*owner_mask=*/nullptr,
+                                                    ex_done_, stream_, ex_tally_ + (size_t) l * g_.n_expert, nullptr,
+                                                    nullptr, opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
+                                                    opt_flash_moe_singleton_tau_, w.router_bf16);
             } else {
                 bk::router(nrm, w.router, w.router_bias, rows, ra, rlog_, ids_, rw_, stream_);
                 moe_plan(ids_, rows, g_.n_used, g_.n_expert, btab, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_,
@@ -3128,6 +3167,7 @@ private:
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
             rf.moe_tail_rank = opt_flash_moe_tail_rank_;
             rf.moe_singleton_tau = opt_flash_moe_singleton_tau_;
+            set_router_gate_bf16(rf, w.router_bf16);
         }
         if (is_tp2 && total <= kDecodeRows) {
             BatchRingDesc br;
@@ -3206,12 +3246,12 @@ private:
 #if defined(BASALT_HIP)
         if (!fuse_ctrl_router && !fuse_pa_router) {
             if (router_geom_ok && (!is_tp2 || rep_ep2)) {
-                router_moe_plan_ep2_balanced(bc.nrm, w.router, w.router_bias, total, g_.n_used, g_.n_expert,
-                                             g_.expert_scale, btab, is_tp2 ? bc.rank : -1, bc.rlog, bc.ids, bc.rw,
-                                             bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok,
-                                             is_tp2 ? bc.ex_owner : nullptr, bc.ex_done, bc.stream, tally_ptr, nullptr,
-                                             nullptr, opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
-                                             opt_flash_moe_singleton_tau_);
+                launch_router_moe_plan_ep2_balanced(bc.nrm, w.router, w.router_bias, total, g_.n_used, g_.n_expert,
+                                                    g_.expert_scale, btab, is_tp2 ? bc.rank : -1, bc.rlog, bc.ids,
+                                                    bc.rw, bc.ex_ptr, bc.ex_start, bc.ex_ng, bc.ex_dst, bc.ex_tok,
+                                                    is_tp2 ? bc.ex_owner : nullptr, bc.ex_done, bc.stream, tally_ptr,
+                                                    nullptr, nullptr, opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
+                                                    opt_flash_moe_singleton_tau_, w.router_bf16);
             } else {
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert;
@@ -4120,6 +4160,7 @@ private:
             rf.moe_tail_tau = opt_flash_moe_tail_tau_;
             rf.moe_tail_rank = opt_flash_moe_tail_rank_;
             rf.moe_singleton_tau = opt_flash_moe_singleton_tau_;
+            set_router_gate_bf16(rf, w.router_bf16);
         }
 
         PostAttn pa;
@@ -4162,11 +4203,12 @@ private:
 
         if (!fused_router) {
             if (rep_ep2 && E == 2304 && g_.n_expert == 128 && g_.n_used <= 16 && rows >= 1 && rows <= kDecodeRows) {
-                router_moe_plan_ep2_balanced(rc.nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
-                                             g_.expert_scale, btab, rc.rank, rc.rlog, rc.ids, rc.rw, rc.ex_ptr,
-                                             rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok, rc.ex_owner, rc.ex_done,
-                                             rc.stream, tally_ptr, nullptr, nullptr, opt_flash_moe_tail_tau_,
-                                             opt_flash_moe_tail_rank_, opt_flash_moe_singleton_tau_);
+                launch_router_moe_plan_ep2_balanced(rc.nrm, w.router, w.router_bias, rows, g_.n_used, g_.n_expert,
+                                                    g_.expert_scale, btab, rc.rank, rc.rlog, rc.ids, rc.rw, rc.ex_ptr,
+                                                    rc.ex_start, rc.ex_ng, rc.ex_dst, rc.ex_tok, rc.ex_owner,
+                                                    rc.ex_done, rc.stream, tally_ptr, nullptr, nullptr,
+                                                    opt_flash_moe_tail_tau_, opt_flash_moe_tail_rank_,
+                                                    opt_flash_moe_singleton_tau_, w.router_bf16);
             } else {
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert;
