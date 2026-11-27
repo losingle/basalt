@@ -13,6 +13,7 @@
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/models/inkling2/tp2_comm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -76,12 +77,49 @@ void window_range(const Dflash2Geometry& d, int64_t pos, int64_t lo, int64_t& wi
     }
 }
 
+int df2_attn_splits() {
+    static const int v = []() {
+        if (const char* e = std::getenv("BASALT_DF2_ATTN_SPLITS")) {
+            char* end = nullptr;
+            const long x = std::strtol(e, &end, 10);
+            if (end != e && x >= 0 && x <= 64) return (int) x;
+        }
+#if defined(BASALT_HIP)
+        return 16;
+#else
+        return 0;
+#endif
+    }();
+    return v;
+}
+
+#if defined(BASALT_HIP)
+bool df2_tp2_head_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("BASALT_DF2_TP2_HEAD");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+#endif
+
 }  // namespace
 
 // ---- weights ----------------------------------------------------------------------------------------------------------
 
 Dflash2Weights::~Dflash2Weights() {
-    for (void* p : allocs_) cudaFree(p);
+#if defined(BASALT_HIP)
+    for (void* p : unc_allocs_) tp2_free_dev(p);
+    if (peer_dev_ >= 0 && (!peer_allocs_.empty() || !peer_unc_allocs_.empty())) {
+        int prev = 0;
+        (void) cudaGetDevice(&prev);
+        (void) cudaSetDevice(peer_dev_);
+        for (void* p : peer_allocs_) (void) cudaFree(p);
+        for (void* p : peer_unc_allocs_) tp2_free_dev(p);
+        (void) cudaSetDevice(prev);
+    }
+#endif
+    for (void* p : allocs_) (void) cudaFree(p);
 }
 
 void* Dflash2Weights::dev(size_t bytes, bool& ok) {
@@ -261,6 +299,128 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
     return {};
 }
 
+#if defined(BASALT_HIP)
+model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
+    if (!finished_ || !head_fp4 || !df2_tp2_head_enabled() || peer_ready() || dev1 < 0 || dev1 == dev0) return {};
+    constexpr int kTopChunk = 4096;
+    const int total_chunks = (n_vocab + kTopChunk - 1) / kTopChunk;
+    if (total_chunks < 2) return {};
+    const int chunks0 = (total_chunks + 1) / 2;
+    const int split = chunks0 * kTopChunk;   // divisible by both 4096 and 128
+    const int vocab1 = n_vocab - split;
+    const int rows1 = head_fp4_rows - split;
+    if (split <= 0 || vocab1 <= 0 || rows1 <= 0 || split % 128 != 0 || rows1 % 128 != 0) return {};
+
+    int prev = 0;
+    (void) cudaGetDevice(&prev);
+    int c01 = 0, c10 = 0;
+    if (cudaDeviceCanAccessPeer(&c01, dev0, dev1) != cudaSuccess || cudaDeviceCanAccessPeer(&c10, dev1, dev0) != cudaSuccess ||
+        !c01 || !c10) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    if (cudaSetDevice(dev0) == cudaSuccess) {
+        (void) cudaDeviceEnablePeerAccess(dev1, 0);
+        (void) cudaGetLastError();
+    }
+    if (cudaSetDevice(dev1) == cudaSuccess) {
+        (void) cudaDeviceEnablePeerAccess(dev0, 0);
+        (void) cudaGetLastError();
+    }
+
+    namespace wg = bk::wgemm;
+    wg::Call hc;
+    hc.fmt = wg::Format::Nvfp4;
+    hc.K = kE;
+    hc.n = 1;
+    hc.m[0].rows = rows1;
+    size_t pf = 0, tk = 0;
+    wg::workspace_need(hc, pf, tk);
+
+    std::vector<void*> p_allocs, p_unc;
+    bool ok = true;
+    if (cudaSetDevice(dev1) != cudaSuccess) {
+        (void) cudaSetDevice(prev);
+        return {model::Status::Error, "inkling2: dflash2: failed to select peer GPU"};
+    }
+    auto pdev = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+            ok = false;
+            return nullptr;
+        }
+        p_allocs.push_back(p);
+        return p;
+    };
+    auto punc = [&](size_t bytes) -> void* {
+        void* p = ok ? tp2_alloc_uncached(std::max<size_t>(bytes, 16)) : nullptr;
+        if (!p) {
+            ok = false;
+            return nullptr;
+        }
+        (void) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        p_unc.push_back(p);
+        return p;
+    };
+
+    void* ph = pdev(bk::nvfp4p::bytes(rows1, kE));
+    auto* psc = static_cast<float*>(pdev(4));
+    void* pact_u = punc(wg::act_bytes(kE));
+    void* pact_c = pdev(wg::act_bytes(kE));
+    if (pact_c) (void) cudaMemset(pact_c, 0, wg::act_bytes(kE));
+    auto* plogits = static_cast<float*>(pdev((size_t) kDf2Drafts * (size_t) rows1 * 4));
+    auto* pws_p = static_cast<float*>(pdev(std::max<size_t>(pf, 1) * 4));
+    auto* pws_t = static_cast<int32_t*>(pdev(std::max<size_t>(tk, 1) * 4));
+    if (pws_p) (void) cudaMemset(pws_p, 0, std::max<size_t>(pf, 1) * 4);
+    if (pws_t) (void) cudaMemset(pws_t, 0, std::max<size_t>(tk, 1) * 4);
+
+    if (ok) {
+        const size_t full_sc_off = bk::nvfp4p::scale_offset(head_fp4_rows, kE);
+        const size_t codes0_b = (size_t) split * kE / 2;
+        const size_t codes1_b = (size_t) rows1 * kE / 2;
+        const size_t sc0_b = (size_t) split * kE / 16;
+        const size_t sc1_b = (size_t) rows1 * kE / 16;
+        const size_t dst_sc_off = bk::nvfp4p::scale_offset(rows1, kE);
+        const auto* src = static_cast<const char*>(head_fp4);
+        auto* dst = static_cast<char*>(ph);
+        ok = cudaMemcpyPeerAsync(dst, dev1, src + codes0_b, dev0, codes1_b, nullptr) == cudaSuccess &&
+             cudaMemcpyPeerAsync(dst + dst_sc_off, dev1, src + full_sc_off + sc0_b, dev0, sc1_b, nullptr) == cudaSuccess &&
+             cudaMemcpyPeerAsync(psc, dev1, head_fp4_scale, dev0, sizeof(float), nullptr) == cudaSuccess &&
+             cudaDeviceSynchronize() == cudaSuccess;
+    }
+
+    if (!ok) {
+        (void) cudaGetLastError();
+        for (void* p : p_allocs) (void) cudaFree(p);
+        for (void* p : p_unc) tp2_free_dev(p);
+        (void) cudaSetDevice(prev);
+        return {model::Status::Error, "inkling2: dflash2: out of peer memory or P2P copy failed for head"};
+    }
+    (void) cudaSetDevice(prev);
+
+    peer_dev_ = dev1;
+    head_split_ = split;
+    head_chunks0_ = chunks0;
+    head_total_chunks_ = total_chunks;
+    head_vocab1_ = vocab1;
+    head_fp4_rows1_ = rows1;
+    peer_head_fp4_ = ph;
+    peer_head_fp4_scale_ = psc;
+    peer_scr_.act_unc = pact_u;
+    peer_scr_.act_cached = pact_c;
+    peer_scr_.logits = plogits;
+    peer_scr_.ws.partial = pws_p;
+    peer_scr_.ws.tickets = pws_t;
+    peer_scr_.ws.partial_floats = pf;
+    peer_scr_.ws.tickets_n = tk;
+    peer_allocs_ = std::move(p_allocs);
+    peer_unc_allocs_ = std::move(p_unc);
+    basalt::log::info("basalt inkling2", "dflash2: vocab-parallel NVFP4 head ready (dev%d=%d, dev%d=%d+%d rows)",
+                      dev0, split, dev1, vocab1, rows1 - vocab1);
+    return {};
+}
+#endif
+
 uint64_t dflash2_session_bytes(const Pack& pack) {
     const Dflash2Geometry& d = pack.dflash2;
     if (!d.present) return 0;
@@ -317,7 +477,19 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.g = f(D * kDf2Rank);
     s.tail_lse = f(D * 2);
     s.hq = alloc_z(bk::native_q8_1_bytes(kE, (int) D));
+#if defined(BASALT_HIP)
+    {
+        const size_t top_b = std::max<size_t>(dflash2_top16_scratch_bytes((int) D, n_vocab), 16);
+        s.top_scr = tp2_alloc_uncached(top_b);
+        if (!s.top_scr) ok = false;
+        else {
+            (void) cudaMemset(s.top_scr, 0, top_b);
+            self->unc_allocs_.push_back(s.top_scr);
+        }
+    }
+#else
     s.top_scr = alloc_z(dflash2_top16_scratch_bytes((int) D, n_vocab));
+#endif
     s.cand = (int32_t*) alloc_z(D * 2 * kDf2TopK * 4);
 
     if (!ok) {
@@ -331,13 +503,27 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
 
 Dflash2Hook::~Dflash2Hook() {
     for (cudaGraphExec_t g : g_stage_)
-        if (g) cudaGraphExecDestroy(g);
+        if (g) (void) cudaGraphExecDestroy(g);
     for (cudaGraphExec_t g : g_head_)
-        if (g) cudaGraphExecDestroy(g);
+        if (g) (void) cudaGraphExecDestroy(g);
     for (cudaGraphExec_t g : g_full_)
-        if (g) cudaGraphExecDestroy(g);
-    for (void* p : allocs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
+        if (g) (void) cudaGraphExecDestroy(g);
+#if defined(BASALT_HIP)
+    if (peer_dev_ >= 0) {
+        int prev = 0;
+        (void) cudaGetDevice(&prev);
+        (void) cudaSetDevice(peer_dev_);
+        if (peer_stream_) (void) cudaStreamSynchronize((cudaStream_t) peer_stream_);
+        for (cudaGraphExec_t g : g_peer_head_)
+            if (g) (void) cudaGraphExecDestroy(g);
+        for (void* p : peer_allocs_) (void) cudaFree(p);
+        for (void* p : peer_unc_allocs_) tp2_free_dev(p);
+        (void) cudaSetDevice(prev);
+    }
+    for (void* p : unc_allocs_) tp2_free_dev(p);
+#endif
+    for (void* p : allocs_) (void) cudaFree(p);
+    for (void* p : pinned_) (void) cudaFreeHost(p);
 }
 
 void* Dflash2Hook::dev(size_t bytes, bool& ok) {
@@ -391,6 +577,81 @@ bool Dflash2Hook::init(const Dflash2Weights* w, const Geometry& g, int64_t conte
     w_ = w;
     return true;
 }
+
+#if defined(BASALT_HIP)
+bool Dflash2Hook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err) {
+    if (!w_ || peer_dev < 0 || !peer_stream || !w_->peer_ready() || peer_ready()) return true;
+    int prev = 0;
+    (void) cudaGetDevice(&prev);
+    (void) cudaSetDevice(dev0);
+    bool ok = true;
+    std::vector<void*> new_dev0, new_unc0, new_dev1, new_unc1;
+    auto a0 = [&](size_t b) -> uint32_t* {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, b) != cudaSuccess) { ok = false; return nullptr; }
+        (void) cudaMemset(p, 0, b);
+        new_dev0.push_back(p);
+        return static_cast<uint32_t*>(p);
+    };
+    auto u0 = [&](size_t b) -> uint32_t* {
+        void* p = ok ? tp2_alloc_uncached(b) : nullptr;
+        if (!p) { ok = false; return nullptr; }
+        (void) cudaMemset(p, 0, b);
+        new_unc0.push_back(p);
+        return static_cast<uint32_t*>(p);
+    };
+    uint32_t* f10 = u0(64);
+    uint32_t* s0s = a0(16);
+    uint32_t* s0w = a0(16);
+
+    if (cudaSetDevice(peer_dev) != cudaSuccess) ok = false;
+    auto a1 = [&](size_t b) -> uint32_t* {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, b) != cudaSuccess) { ok = false; return nullptr; }
+        (void) cudaMemset(p, 0, b);
+        new_dev1.push_back(p);
+        return static_cast<uint32_t*>(p);
+    };
+    auto u1 = [&](size_t b) -> uint32_t* {
+        void* p = ok ? tp2_alloc_uncached(b) : nullptr;
+        if (!p) { ok = false; return nullptr; }
+        (void) cudaMemset(p, 0, b);
+        new_unc1.push_back(p);
+        return static_cast<uint32_t*>(p);
+    };
+    uint32_t* f01 = u1(64);
+    uint32_t* s1s = a1(16);
+    uint32_t* s1w = a1(16);
+
+    if (!ok) {
+        (void) cudaGetLastError();
+        for (void* p : new_dev1) (void) cudaFree(p);
+        for (void* p : new_unc1) tp2_free_dev(p);
+        (void) cudaSetDevice(dev0);
+        for (void* p : new_dev0) (void) cudaFree(p);
+        for (void* p : new_unc0) tp2_free_dev(p);
+        (void) cudaSetDevice(prev);
+        err = "out of device memory for DFlash 2 P2P sync flags";
+        return false;
+    }
+    (void) cudaSetDevice(prev);
+
+    dev0_ = dev0;
+    peer_dev_ = peer_dev;
+    peer_stream_ = peer_stream;
+    flag_1to0_ = f10;
+    seq_0_sig_ = s0s;
+    seq_0_wait_ = s0w;
+    flag_0to1_ = f01;
+    seq_1_sig_ = s1s;
+    seq_1_wait_ = s1w;
+    allocs_.insert(allocs_.end(), new_dev0.begin(), new_dev0.end());
+    unc_allocs_.insert(unc_allocs_.end(), new_unc0.begin(), new_unc0.end());
+    peer_allocs_.insert(peer_allocs_.end(), new_dev1.begin(), new_dev1.end());
+    peer_unc_allocs_.insert(peer_unc_allocs_.end(), new_unc1.begin(), new_unc1.end());
+    return true;
+}
+#endif
 
 int Dflash2Hook::slot_of_visit(int visit) const {
     return w_ && visit >= 0 && visit < (int) slot_.size() ? slot_[(size_t) visit] : -1;
@@ -543,7 +804,7 @@ void Dflash2Hook::note(int64_t pos0, int rows) {
     hi_ = end;
 }
 
-void Dflash2Hook::stage(int k, int n, void* stream) {
+void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer) {
     bk::PdlScope pdl(true);
     const Dflash2Weights& w = *w_;
     const Dflash2Geometry& d = w.geo;
@@ -627,37 +888,95 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     }
 
     dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream);
-    const int head_ld = w.head_fp4 ? w.head_fp4_rows : w.n_vocab;
-    {
-        wg::Call hc;
-        hc.fmt = w.head_fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
-        hc.K = kE;
-        hc.m[0] = mat(w.head_fp4 ? w.head_fp4 : w.head, head_ld, w.head_fp4_scale, s.logits, head_ld);
-        wg::gemm(hc, s.act_a, n, s.ws, stream);
-    }
+#if defined(BASALT_HIP)
+    if (use_peer && w.peer_ready()) {
+        const size_t act_b = (size_t) n * kE * sizeof(uint16_t);
+        dspark_p2p_push_signal(s.act_a, w.peer_scr_.act_unc, act_b, seq_0_sig_, flag_0to1_, stream);
+        {
+            wg::Call hc;
+            hc.fmt = wg::Format::Nvfp4;
+            hc.K = kE;
+            hc.m[0] = wg::Matrix{static_cast<const uint8_t*>(w.head_fp4), w.head_split_, w.head_fp4_scale,
+                                 s.logits, w.head_split_,
+                                 static_cast<const uint8_t*>(w.head_fp4) + bk::nvfp4p::scale_offset(w.head_fp4_rows, kE)};
+            wg::gemm(hc, s.act_a, n, s.ws, stream);
+        }
+        wg::Call sc_call;
+        sc_call.fmt = wg::Format::Bf16;
+        sc_call.K = kE;
+        sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank);
+        wg::gemm(sc_call, s.act_a, n, s.ws, stream);
 
-    wg::Call sc_call;
-    sc_call.fmt = wg::Format::Bf16;
-    sc_call.K = kE;
-    sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank);
-    wg::gemm(sc_call, s.act_a, n, s.ws, stream);
+        dflash2_top16_part(s.logits, n, w.head_split_, 0, w.head_total_chunks_, 0, d.logit_softcap, s.top_scr, true,
+                           stream, w.head_split_);
+        dspark_p2p_wait(seq_0_wait_, flag_1to0_, stream);
+        dflash2_top16_rescore(w.head, false, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream);
+    } else
+#endif
+    {
+        const int head_ld = w.head_fp4 ? w.head_fp4_rows : w.n_vocab;
+        {
+            wg::Call hc;
+            hc.fmt = w.head_fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
+            hc.K = kE;
+            hc.m[0] = mat(w.head_fp4 ? w.head_fp4 : w.head, head_ld, w.head_fp4_scale, s.logits, head_ld);
+            wg::gemm(hc, s.act_a, n, s.ws, stream);
+        }
+
+        wg::Call sc_call;
+        sc_call.fmt = wg::Format::Bf16;
+        sc_call.K = kE;
+        sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank);
+        wg::gemm(sc_call, s.act_a, n, s.ws, stream);
 
 #if defined(BASALT_HIP)
-    dflash2_top16(s.logits, w.head, false, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream,
-                  head_ld);
+        dflash2_top16(s.logits, w.head, false, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse,
+                      stream, head_ld);
 #else
-    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream,
-                  head_ld);
+        dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream,
+                      head_ld);
 #endif
+    }
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
                    conf_d_, kDf2Block, stream);
-    cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    (void) cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    (void) cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
 }
+
+#if defined(BASALT_HIP)
+void Dflash2Hook::stage_peer_head(int n, void* peer_stream) {
+    bk::PdlScope pdl(true);
+    const Dflash2Weights& w = *w_;
+    const Dflash2Geometry& d = w.geo;
+    const auto& s = w.shared_scr_;
+    namespace wg = bk::wgemm;
+    const size_t act_b = (size_t) n * kE * sizeof(uint16_t);
+    dspark_p2p_wait_copy(seq_1_wait_, flag_0to1_, w.peer_scr_.act_unc, w.peer_scr_.act_cached, act_b, peer_stream);
+    {
+        wg::Call hc;
+        hc.fmt = wg::Format::Nvfp4;
+        hc.K = kE;
+        hc.m[0] = wg::Matrix{static_cast<const uint8_t*>(w.peer_head_fp4_), w.head_fp4_rows1_, w.peer_head_fp4_scale_,
+                             w.peer_scr_.logits, w.head_fp4_rows1_};
+        wg::gemm(hc, w.peer_scr_.act_cached, n, w.peer_scr_.ws, peer_stream);
+    }
+    dflash2_top16_part(w.peer_scr_.logits, n, w.head_vocab1_, w.head_split_, w.head_total_chunks_, w.head_chunks0_,
+                       d.logit_softcap, s.top_scr, true, peer_stream, w.head_fp4_rows1_);
+    const uint8_t* peer_tail = static_cast<const uint8_t*>(s.top_scr) +
+                               (size_t) n * w.head_total_chunks_ * kDf2TopK * sizeof(float2) +
+                               ((size_t) n * w.head_total_chunks_ - 1) * sizeof(float2);
+    dspark_p2p_signal_done(peer_tail, seq_1_sig_, flag_1to0_, peer_stream);
+}
+#endif
 
 bool Dflash2Hook::full_graph(int n, void* stream) {
     cudaGraphExec_t& g = g_full_[n];
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(BASALT_HIP)
+    const bool use_peer = peer_ready();
+#else
+    constexpr bool use_peer = false;
+#endif
     if (!g) {
         cudaGraph_t graph = nullptr;
         if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
@@ -666,16 +985,17 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
         }
         const Dflash2Geometry& d = w_->geo;
         const auto& s = w_->shared_scr_;
-        stage(0, n, stream);
+        stage(0, n, stream, use_peer);
         for (int k = 1; k <= d.n_layers; ++k) {
             const Cache& c = cache_[(size_t) k - 1];
             bk::gqa_window_attn_dev(s.qr, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, meta_d_ + 1, kDf2Block,
-                                    d.window, c.cap, s.att_scr, s.att_cells, 0, nullptr, s.attn, stream, false);
-            stage(k, n, stream);
+                                    d.window, c.cap, s.att_scr, s.att_cells, df2_attn_splits(), nullptr, s.attn,
+                                    stream, false);
+            stage(k, n, stream, use_peer);
         }
         const cudaError_t ce = cudaStreamEndCapture(st, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) (void) cudaGraphDestroy(graph);
         if (ci != cudaSuccess) {
             (void) cudaGetLastError();
             g = nullptr;
@@ -684,7 +1004,71 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
             return false;
         }
     }
-    return cudaGraphLaunch(g, st) == cudaSuccess;
+#if defined(BASALT_HIP)
+    if (use_peer && !g_peer_head_[n]) {
+        (void) cudaSetDevice(peer_dev_);
+        cudaGraph_t pg = nullptr;
+        const cudaStream_t pst = (cudaStream_t) peer_stream_;
+        cudaError_t pci = cudaStreamBeginCapture(pst, cudaStreamCaptureModeThreadLocal);
+        if (pci == cudaSuccess) {
+            try {
+                stage_peer_head(n, peer_stream_);
+            } catch (...) {
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(pst, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t dummy = nullptr;
+                    (void) cudaStreamEndCapture(pst, &dummy);
+                    if (dummy) (void) cudaGraphDestroy(dummy);
+                }
+                (void) cudaSetDevice(dev0_);
+                (void) cudaGraphExecDestroy(g);
+                g = nullptr;
+                throw;
+            }
+            const cudaError_t pce = cudaStreamEndCapture(pst, &pg);
+            pci = pce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g_peer_head_[n], pg, 0) : pce;
+            if (pg) (void) cudaGraphDestroy(pg);
+        }
+        if (pci != cudaSuccess) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(pst, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+                cudaGraph_t dummy = nullptr;
+                (void) cudaStreamEndCapture(pst, &dummy);
+                if (dummy) (void) cudaGraphDestroy(dummy);
+            }
+        }
+        (void) cudaSetDevice(dev0_);
+        if (pci != cudaSuccess) {
+            (void) cudaGetLastError();
+            g_peer_head_[n] = nullptr;
+            (void) cudaGraphExecDestroy(g);
+            g = nullptr;
+            basalt::log::warn("basalt inkling2", "dflash2: peer head graph failed (%s); falling back to stage graphs",
+                              cudaGetErrorString(pci));
+            return false;
+        }
+    }
+    bool peer_launched_async = false;
+    if (use_peer && peer_launcher_) {
+        peer_launched_async = peer_launcher_(peer_launcher_ctx_, peer_dev_, peer_stream_, g_peer_head_[n]);
+    }
+#endif
+    if (cudaGraphLaunch(g, st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#if defined(BASALT_HIP)
+    if (use_peer && !peer_launched_async) {
+        (void) cudaSetDevice(peer_dev_);
+        const cudaError_t le1 = cudaGraphLaunch(g_peer_head_[n], (cudaStream_t) peer_stream_);
+        (void) cudaSetDevice(dev0_);
+        if (le1 != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+#endif
+    return true;
 }
 
 bool Dflash2Hook::stage_graph(int k, int n, void* stream) {
@@ -1070,7 +1454,10 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
                 }
                 dflash2_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_ + 2 * s0,
                                             kDf2Block, cn, qr_, kv, cap, st);
-                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, cn, att_scr_, max_cells, attn_, st);
+                const int base_sp = df2_attn_splits();
+                const int batch_splits = base_sp > 0 ? std::max(1, base_sp / cn) : (cn >= 4 ? 1 : (cn >= 2 ? 2 : 0));
+                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, cn, att_scr_, max_cells, attn_,
+                                         st, batch_splits);
 
                 wg::pack(attn_, kDf2Q, kDf2Q, R, act_q_, st);
                 wg::Call o;

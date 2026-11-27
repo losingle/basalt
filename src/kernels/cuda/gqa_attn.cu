@@ -2058,7 +2058,7 @@ void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream) {
+                          float* scratch, int64_t scratch_cells, float* out, void* stream, int splits_override) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
@@ -2091,8 +2091,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
             std::exit(1);
         }
     }
-    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream);
-    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream);
+    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, nullptr, nullptr, splits_override);
+    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, nullptr, nullptr, splits_override);
 }
 
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }

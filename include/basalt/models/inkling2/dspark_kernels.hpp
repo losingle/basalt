@@ -137,6 +137,8 @@ void dspark_p2p_push_signal(const void* src, void* peer_dst, size_t bytes, uint3
                             void* stream);
 void dspark_p2p_signal_done(const void* peer_tail, uint32_t* seq_d, uint32_t* peer_flag, void* stream);
 void dspark_p2p_wait(uint32_t* seq_d, const uint32_t* my_flag, void* stream);
+void dspark_p2p_wait_copy(uint32_t* seq_d, const uint32_t* my_flag, const void* src_uncached, void* dst_cached,
+                          size_t bytes, void* stream);
 bool dspark_head_step_final_reduce_hip(
     const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard, const void* lat_act,
     const float* approx_shard, int tile_offset, int n_local_tiles, void* head_soa_scratch,

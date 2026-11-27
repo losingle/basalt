@@ -684,7 +684,7 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
 
 #if defined(BASALT_HIP)
 model::Result DsparkWeights::init_peer(int dev0, int dev1) {
-    if (df2) return {};
+    if (df2) return df2->init_peer(dev0, dev1);
     if (!finished_ || peer_ready() || dev1 < 0 || dev1 == dev0) return {};
     const int n_tiles = (int) ((n_vocab + 31) / 32);
     if (n_tiles < 2) return {};
@@ -1021,7 +1021,8 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
 
 #if defined(BASALT_HIP)
 bool DsparkHook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err) {
-    if (df2_ || !w_ || dump_ || peer_dev < 0 || !peer_stream || peer_ready()) return true;
+    if (df2_) return df2_->attach_peer(dev0, peer_dev, peer_stream, err);
+    if (!w_ || dump_ || peer_dev < 0 || !peer_stream || peer_ready()) return true;
     dev0_ = dev0;
     destroy_graphs();
     int prev = 0;
@@ -1225,6 +1226,12 @@ bool DsparkHook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::str
     cu1_ = query_cu_count(peer_dev_);
     peer_stream_ = peer_stream;
     return true;
+}
+
+void DsparkHook::set_peer_launcher(PeerLaunchFn fn, void* ctx) {
+    peer_launcher_ = fn;
+    peer_launcher_ctx_ = ctx;
+    if (df2_) df2_->set_peer_launcher(fn, ctx);
 }
 
 bool DsparkHook::use_peer_for(int n) const {

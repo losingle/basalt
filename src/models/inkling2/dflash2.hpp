@@ -46,6 +46,10 @@ class Dflash2Weights {
 public:
     ~Dflash2Weights();
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream);
+#if defined(BASALT_HIP)
+    model::Result init_peer(int dev0, int dev1);
+    bool peer_ready() const { return peer_dev_ >= 0 && peer_head_fp4_ != nullptr && peer_head_fp4_scale_ != nullptr; }
+#endif
     uint64_t bytes() const { return bytes_; }
 
     Dflash2Geometry geo;
@@ -80,6 +84,26 @@ public:
 
 private:
     mutable SharedScratch shared_scr_;
+#if defined(BASALT_HIP)
+    struct PeerScratch {
+        void* act_unc = nullptr;
+        void* act_cached = nullptr;
+        float* logits = nullptr;
+        basalt::kernels::wgemm::Workspace ws;
+    };
+    int peer_dev_ = -1;
+    int head_split_ = 0;
+    int head_chunks0_ = 0;
+    int head_total_chunks_ = 0;
+    int head_vocab1_ = 0;
+    int head_fp4_rows1_ = 0;
+    void* peer_head_fp4_ = nullptr;
+    float* peer_head_fp4_scale_ = nullptr;
+    mutable PeerScratch peer_scr_;
+    std::vector<void*> unc_allocs_;
+    std::vector<void*> peer_allocs_;
+    std::vector<void*> peer_unc_allocs_;
+#endif
     friend class Dflash2Hook;
     friend model::Result dflash2_plan(const Pack&, core::LoadPlan&, int, int, std::unique_ptr<Dflash2Weights>&);
     void* dev(size_t bytes, bool& ok);
@@ -97,7 +121,18 @@ class Dflash2Hook {
 public:
     ~Dflash2Hook();
     bool init(const Dflash2Weights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, std::string& err);
+#if defined(BASALT_HIP)
+    bool attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err);
+    void set_peer_launcher(DsparkHook::PeerLaunchFn fn, void* ctx) {
+        peer_launcher_ = fn;
+        peer_launcher_ctx_ = ctx;
+    }
+    bool peer_ready() const {
+        return dev0_ >= 0 && peer_dev_ >= 0 && peer_stream_ != nullptr && w_ != nullptr && w_->peer_ready();
+    }
+#endif
     bool on() const { return w_ != nullptr; }
+    const Dflash2Weights* weights() const { return w_; }
     int slot_of_visit(int visit) const;
     float* tap(int slot) const { return tap_ + (size_t) slot * tap_rows_ * kWidth; }
     float* tap_base() const { return tap_; }
@@ -130,7 +165,10 @@ private:
         int64_t cap = 0;
     };
     void* dev(size_t bytes, bool& ok);
-    void stage(int k, int n, void* stream);
+    void stage(int k, int n, void* stream, bool use_peer = false);
+#if defined(BASALT_HIP)
+    void stage_peer_head(int n, void* peer_stream);
+#endif
     bool stage_graph(int k, int n, void* stream);
     bool full_graph(int n, void* stream);
 
@@ -148,6 +186,17 @@ private:
     cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
     cudaGraphExec_t g_head_[kDf2Block] = {};
     cudaGraphExec_t g_full_[kDf2Block] = {};
+#if defined(BASALT_HIP)
+    int dev0_ = 0, peer_dev_ = -1;
+    void* peer_stream_ = nullptr;
+    DsparkHook::PeerLaunchFn peer_launcher_ = nullptr;
+    void* peer_launcher_ctx_ = nullptr;
+    uint32_t *flag_0to1_ = nullptr, *flag_1to0_ = nullptr;
+    uint32_t *seq_0_sig_ = nullptr, *seq_0_wait_ = nullptr;
+    uint32_t *seq_1_sig_ = nullptr, *seq_1_wait_ = nullptr;
+    cudaGraphExec_t g_peer_head_[kDf2Block] = {};
+    std::vector<void*> unc_allocs_, peer_allocs_, peer_unc_allocs_;
+#endif
     bool graphs_ = true;
 
     int64_t lo_ = 0, hi_ = 0;

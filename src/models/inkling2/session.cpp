@@ -31,6 +31,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/inkling2/caches.hpp"
+#include "models/inkling2/dflash2.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/expert_map.hpp"
 #include "models/inkling2/model.hpp"
@@ -910,6 +911,10 @@ public:
                                   (unsigned long long) (all - card));
             }
         }
+        if (df2_batch_) {
+            cudaSetDevice(dev0_);
+            df2_batch_.reset();
+        }
         for (void* p : bufs_) cudaFree(p);
         if (kv_staging_) {
             kv_xfer_staging_destroy(kv_staging_);
@@ -1365,6 +1370,31 @@ public:
             const auto* s = static_cast<const Session*>(peers[i]);
             if (&s->m_ != &m_) return {model::Status::Error, "inkling2: foreign session in draft_batch"};
         }
+        if (count <= 0) return {};
+#if defined(BASALT_HIP)
+        if (count >= 2 && dspark_.is_dflash2()) {
+            cudaSetDevice(dev0_);
+            for (int i = 1; i < count; ++i) {
+                auto* s = static_cast<Session*>(peers[i]);
+                if (tp2_ && s->opt_tp2_par_launch_) {
+                    std::string pe;
+                    if (!s->par_launch_.wait(pe)) return {model::Status::Error, "inkling2: " + pe};
+                }
+                cudaEventRecord(s->draft_ev0_, s->stream_);
+                cudaStreamWaitEvent(stream_, s->draft_ev0_, 0);
+            }
+            if (!df2_batch_) {
+                auto b = std::make_unique<Dflash2Batch>();
+                std::string be;
+                if (!b->init(dspark_.dflash2_hook()->weights(), kMaxRows, kMaxRows, dspark_.tap_rows(), dspark_.tap_base(), be))
+                    return {model::Status::Error, "inkling2: " + be};
+                df2_batch_ = std::move(b);
+            }
+            std::vector<Dflash2Hook*> hooks((size_t) count);
+            for (int i = 0; i < count; ++i) hooks[(size_t) i] = static_cast<Session*>(peers[i])->dspark_.dflash2_hook();
+            return df2_batch_->draft(hooks.data(), anchors, pos, n, count, stream_);
+        }
+#endif
         for (int i = 0; i < count; ++i) {
             auto* cur = static_cast<Session*>(peers[i]);
 #if defined(BASALT_HIP)
@@ -4674,6 +4704,7 @@ private:
     std::vector<VisitCache> vc_;
     std::unique_ptr<PromptRunner> prompt_;   // PROMPT HOOK
     DsparkHook dspark_;                      // DSPARK HOOK
+    std::unique_ptr<Dflash2Batch> df2_batch_;
     Walk walk_;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: rows, head rows, the full visits' launch bound
     std::set<uint64_t> direct_;                        // the shapes whose first window has run

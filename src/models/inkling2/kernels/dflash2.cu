@@ -472,8 +472,9 @@ __device__ __forceinline__ float q8p_dot(const void* __restrict__ planes, int64_
 
 // Stage 1: grid (rows, chunks), 256 threads = 8 warps. Each warp extracts its exact Top-16 via pure warp shuffles (0 CTA
 // barriers), then 128 threads rank the 128 warp winners in parallel (1 barrier), while computing chunk softcapped LSE.
-__global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, int ld_logits, int n_vocab, float cap,
-                                                         float2* part, float2* part_lse) {
+__global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, int ld_logits, int n_vocab_slice,
+                                                         int vocab_offset, int total_chunks, int chunk_offset,
+                                                         float cap, float2* part, float2* part_lse) {
     __shared__ float w_val[8 * kDf2TopK];
     __shared__ int w_id[8 * kDf2TopK];
     __shared__ float lse_sh[8];
@@ -490,7 +491,7 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int col = c0 + j * 256 + tid;
-        if (col < n_vocab) {
+        if (col < n_vocab_slice) {
             const float v = row[col];
             vals[j] = v;
             alive |= (1u << j);
@@ -507,9 +508,10 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
         for (int j = 0; j < 16; ++j) {
             if (alive & (1u << j)) {
                 const int col = c0 + j * 256 + tid;
-                if (better_cand(vals[j], col, bv, bi)) {
+                const int gid = vocab_offset + col;
+                if (better_cand(vals[j], gid, bv, bi)) {
                     bv = vals[j];
-                    bi = col;
+                    bi = gid;
                     bj = j;
                 }
             }
@@ -541,7 +543,8 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
     __syncthreads();
     pdl_launch_dependents();
 
-    float2* dst = part + ((int64_t) r * gridDim.y + chunk) * kDf2TopK;
+    const int global_chunk = chunk_offset + chunk;
+    float2* dst = part + ((int64_t) r * total_chunks + global_chunk) * kDf2TopK;
     if (tid < 8 * kDf2TopK) {
         const float mv = w_val[tid];
         const int mi = w_id[tid];
@@ -560,7 +563,7 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 const int col = c0 + j * 256 + tid;
-                if (col < n_vocab) tl += __expf(softcap_val(vals[j], cap) - cm);
+                if (col < n_vocab_slice) tl += __expf(softcap_val(vals[j], cap) - cm);
             }
         }
         const float wl = warp_sum(tl);
@@ -571,7 +574,7 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
             float sl = 0.f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) sl += lse_sh[w];
-            part_lse[(int64_t) r * gridDim.y + chunk] = make_float2(cm, sl);
+            part_lse[(int64_t) r * total_chunks + global_chunk] = make_float2(cm, sl);
         }
     }
 }
@@ -903,20 +906,39 @@ size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab) {
     return (size_t) max_rows * chunks * (kDf2TopK + 1) * sizeof(float2);
 }
 
-void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab,
-                   float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream, int ld_logits) {
+void dflash2_top16_part(const float* logits, int rows, int n_vocab_slice, int vocab_offset, int total_chunks,
+                        int chunk_offset, float cap, void* scratch, bool want_lse, void* stream, int ld_logits) {
+    if (rows <= 0 || n_vocab_slice <= 0) return;
+    if (total_chunks > 64) throw std::runtime_error("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
+    const int ld = ld_logits > 0 ? ld_logits : n_vocab_slice;
+    const int chunks = (n_vocab_slice + kTopChunk - 1) / kTopChunk;
+    auto* part = static_cast<float2*>(scratch);
+    float2* part_lse = want_lse ? part + (size_t) rows * total_chunks * kDf2TopK : nullptr;
+    launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,
+               ld, n_vocab_slice, vocab_offset, total_chunks, chunk_offset, cap, part, part_lse);
+    if (!stream) cudaDeviceSynchronize();
+    check("top16_part");
+}
+
+void dflash2_top16_rescore(const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab, float cap,
+                           void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream) {
     if (rows <= 0) return;
-    const int ld = ld_logits > 0 ? ld_logits : n_vocab;
     const int chunks = (n_vocab + kTopChunk - 1) / kTopChunk;
     if (chunks > 64) throw std::runtime_error("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
     auto* part = static_cast<float2*>(scratch);
-    float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
-    launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,
-               ld, n_vocab, cap, part, part_lse);
+    const float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
     launch_pdl(top16_rescore_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part, part_lse, chunks,
                head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, cap, cand_out, tail_lse_out);
     if (!stream) cudaDeviceSynchronize();
-    check("top16");
+    check("top16_rescore");
+}
+
+void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab,
+                   float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream, int ld_logits) {
+    if (rows <= 0) return;
+    const int chunks = (n_vocab + kTopChunk - 1) / kTopChunk;
+    dflash2_top16_part(logits, rows, n_vocab, 0, chunks, 0, cap, scratch, tail_lse_out != nullptr, stream, ld_logits);
+    dflash2_top16_rescore(head_q8, head_planes, hq, rows, n_vocab, cap, scratch, cand_out, tail_lse_out, stream);
 }
 
 void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, const float* tail_lse, const float* g,

@@ -81,6 +81,13 @@ size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab);
 /// each row in `logits` has stride `ld_logits` floats (allowing 128-padded NVFP4 head outputs).
 void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab,
                    float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream, int ld_logits = 0);
+/// Runs stage 1 of Top-16 extraction over a contiguous vocabulary slice `[vocab_offset, vocab_offset + n_vocab_slice)`
+/// into `total_chunks` slots starting at `chunk_offset` (allowing vocab-parallel dual-GPU partial extraction).
+void dflash2_top16_part(const float* logits, int rows, int n_vocab_slice, int vocab_offset, int total_chunks,
+                        int chunk_offset, float cap, void* scratch, bool want_lse, void* stream, int ld_logits = 0);
+/// Runs stage 2 of Top-16 extraction (global rank-64 merge, exact Q8 target head rescore, and tail LSE).
+void dflash2_top16_rescore(const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab, float cap,
+                           void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream);
 
 /// Walks the bilinear candidate selector across `n_drafts` steps for `count` slots using 16 warps (one warp per candidate,
 /// 128-bit uint4 codebook loads). Applies after-correction softcapping `cap * tanh(raw_sc / cap)`; when `tail_lse` is

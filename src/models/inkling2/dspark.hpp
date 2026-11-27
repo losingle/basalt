@@ -173,13 +173,11 @@ public:
 #if defined(BASALT_HIP)
     bool attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err);
     using PeerLaunchFn = bool (*)(void* ctx, int peer_dev, void* peer_stream, void* graph_exec);
-    void set_peer_launcher(PeerLaunchFn fn, void* ctx) {
-        peer_launcher_ = fn;
-        peer_launcher_ctx_ = ctx;
-    }
+    void set_peer_launcher(PeerLaunchFn fn, void* ctx);
 #endif
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
     bool is_dflash2() const { return df2_ != nullptr; }
+    Dflash2Hook* dflash2_hook() { return df2_.get(); }
     /// The tap slot visit `visit` fills with its input rows, or -1.
     int slot_of_visit(int visit) const;
     /// Slot k's rows (fp32, kWidth each, contiguous): slots 0..2 the visits' inputs, slot 3 the final normed state.
