@@ -226,6 +226,50 @@ int main() {
         check(p.lookup_rate(8) < 0.85 && !p.lookup_beats_single(7, 8),
               "lookup_beats_single: rejected matches drop below 0.85 and stop beating 1-token decode");
     }
+    {   // position-group and regime separation: pos>=2 high acceptance does not inflate pos=0; stochastic regime does not pollute greedy
+        DraftPolicy p(8);
+        const float ch[5] = {0.92f, 0.92f, 0.92f, 0.92f, 0.92f};
+        for (int i = 0; i < 60; ++i) {
+            p.observe_window(ch, 5, (i % 2 == 0) ? 0 : 4, ds_cost(5));
+        }
+        check(p.chance_rate(0.92f, 2) > p.chance_rate(0.92f, 0) + 0.15,
+              "position groups: pos>=2 streak learns higher rate than pos=0");
+        p.set_regime(2);
+        for (int i = 0; i < 40; ++i) p.observe_window(ch, 3, 0, ds_cost(3));
+        const double r_stoch = p.chance_rate(0.92f, 0);
+        p.set_regime(0);
+        const double r_greedy = p.chance_rate(0.92f, 0);
+        check(r_greedy > r_stoch + 0.25, "regimes: stochastic rejections do not pollute greedy regime");
+    }
+    {   // DFlash 2 verify+draft curve (T=1 ~8.2ms -> T=8 ~15.4ms): unmeasured T=1 stays calibrated and non-greedy prose picks T>=2
+        auto df2_cost = [](int t) {
+            static constexpr double c[9] = {0.0, 8.23, 9.45, 10.47, 11.38, 12.58, 13.52, 14.30, 15.35};
+            return c[t];
+        };
+        DraftPolicy p(8);
+        p.set_regime(0);
+        const float struct_ch[7] = {0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f};
+        for (int i = 0; i < 100; ++i) {
+            const int t = p.window(struct_ch, 7);
+            p.observe_window(struct_ch, t, t - 1, df2_cost(t));
+        }
+        p.set_regime(1);
+        const float prose_ch[7] = {0.62f, 0.48f, 0.42f, 0.36f, 0.32f, 0.28f, 0.25f};
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        const float true_q[7] = {0.48f, 0.36f, 0.30f, 0.25f, 0.22f, 0.20f, 0.18f};
+        int t1_count = 0, ge2_count = 0;
+        for (int i = 0; i < 150; ++i) {
+            const int t = p.window(prose_ch, 7);
+            if (t == 1) ++t1_count;
+            else ++ge2_count;
+            int a = 0;
+            while (a < t - 1 && u(rng) < true_q[a]) ++a;
+            p.observe_window(prose_ch, t, a, df2_cost(t));
+        }
+        check(p.cost_ms(1) > 7.5 && p.cost_ms(1) < 9.2, "dflash2: unmeasured T=1 cost stays close to 8.2ms");
+        check(ge2_count > 130 && t1_count < 15, "dflash2: non-greedy medium-temp prose keeps speculative windows T>=2");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
