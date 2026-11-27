@@ -67,6 +67,16 @@ public:
             bs.resize((size_t) o.batch);
             slot_sampling.resize((size_t) o.batch);
         }
+        if (const char* e = std::getenv("BASALT_PREFILL_INTERLEAVE_CHUNK")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && *end == '\0' && v >= 0) prefill_interleave_chunk_ = v == 0 ? 0 : (int) std::max(16L, v);
+        }
+        if (const char* e = std::getenv("BASALT_PREFILL_INTERLEAVE_MS")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && *end == '\0' && v >= 0) prefill_interleave_ms_ = (int) v;
+        }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
@@ -190,7 +200,40 @@ public:
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
     }
-    bool next_batch_window() override { return batch_round(); }
+    bool next_batch_window() override {
+        const bool ok = batch_round();
+        last_batch_round_ = Clock::now();
+        batch_was_on_ = batch_on();
+        return ok;
+    }
+    int prefill_interleave_chunk() const { return prefill_interleave_chunk_; }
+    void note_batch_slot_added() {
+        if (!batch_was_on_) {
+            batch_was_on_ = true;
+            last_batch_round_ = Clock::now();
+        }
+    }
+    bool interleave_batch_if_due() {
+        if (!batch_on()) {
+            batch_was_on_ = false;
+            return true;
+        }
+        if (!batch_was_on_) {
+            batch_was_on_ = true;
+            last_batch_round_ = Clock::now();
+            return true;
+        }
+        if (prefill_interleave_ms_ <= 0) return true;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - last_batch_round_).count();
+        if (elapsed < prefill_interleave_ms_) return true;
+        const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
+        if (!batch_round()) return false;
+        last_batch_round_ = Clock::now();
+        batch_was_on_ = batch_on();
+        stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
+        return true;
+    }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     void probe_command(const std::string& line, std::string& e) override {
         basalt::program::ProbeEnv env;
@@ -502,6 +545,10 @@ private:
     std::vector<uint8_t> relax_special_;
     int32_t relax_call_open_ = -1;
     int32_t relax_call_close_ = -1;
+    Clock::time_point last_batch_round_ = Clock::now();
+    bool batch_was_on_ = false;
+    int prefill_interleave_chunk_ = 512;
+    int prefill_interleave_ms_ = 25;
 };
 
 class SessionRequest final : public Request {
@@ -531,6 +578,17 @@ public:
     }
     void decode_stats_begin() {
         counts0_ = rt_.session().expert_counts();
+        if (rt_.policy) {
+            auto apply_regime = [](auto& policy, const basalt::kernels::SamplerParams& sp) {
+                if constexpr (requires { policy.set_regime(0); }) {
+                    policy.set_regime((sp.greedy || sp.temperature <= 0.35f) ? 0 : (sp.temperature <= 0.75f ? 1 : 2));
+                } else {
+                    (void) policy;
+                    (void) sp;
+                }
+            };
+            apply_regime(*rt_.policy, req_sp);
+        }
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
             std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
@@ -783,6 +841,7 @@ private:
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
+        rt_.note_batch_slot_added();
         sl.relax = req_relax;
         sl.relax_on = relax_on_;
         sl.in_call = in_call_;
@@ -915,15 +974,65 @@ Flow SessionRequest::read_to(int64_t to) {
         fold_tail = to - at;
     }
     const int64_t pre_to = to - fold_tail;
+    const int interleave_chunk = rt_.prefill_interleave_chunk();
+    auto poll_controls = [&](int64_t chunk_lim) -> bool {
+        if (runtime_.bs.empty()) return false;
+        std::lock_guard<std::mutex> lk(runtime_.in_mu);
+        for (auto it = runtime_.in_lines.begin(); it != runtime_.in_lines.end();) {
+            if (it->rfind("BSTOP ", 0) == 0) {
+                char* e = nullptr;
+                const long b = std::strtol(it->c_str() + 6, &e, 10);
+                if (e != it->c_str() + 6 && b >= 0 && b < (long) runtime_.bs.size() && runtime_.bs[(size_t) b].active) {
+                    runtime_.bs[(size_t) b].stop = true;
+                    it = runtime_.in_lines.erase(it);
+                    continue;
+                }
+            } else if (it->rfind("BYIELD ", 0) == 0 && !geni && yielded_at < 0 && chunk_lim > 0 &&
+                       pre_to - at > chunk_lim) {
+                char* e = nullptr;
+                const long ys = std::strtol(it->c_str() + 7, &e, 10);
+                const bool can_yield = e != it->c_str() + 7 && ys >= 0 && ys < (long) runtime_.bs.size() &&
+                                       ((in_slot && !solo_req && ys == slot_b) ||
+                                        (!in_slot && ys == 0 && !runtime_.bs[0].active));
+                if (can_yield) {
+                    it = runtime_.in_lines.erase(it);
+                    BSlot& sb = runtime_.bs[(size_t) ys];
+                    auto sfx = std::move(sb.sfx);
+                    sb = BSlot{};
+                    sb.sfx = std::move(sfx);
+                    sb.ids.assign(ids32.begin(), ids32.begin() + at);
+                    sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
+                    sb.cvec = runtime_.cvec_cached;
+                    sb.cached = true;
+                    sb.partial = true;
+                    sb.partial_from0 = (read_from == 0 || resumed_from0);
+                    sb.partial_chunk = chunk_lim;
+                    sb.idle_busy = runtime_.busy_now();
+                    sb.checks = std::move(runtime_.checks);
+                    yielded_slot = (int) ys;
+                    yielded_at = at;
+                    cancelled = true;
+                    return true;
+                }
+            }
+            ++it;
+        }
+        return false;
+    };
     while (at < pre_to) {
+        if (!rt_.interleave_batch_if_due()) return Flow::error;
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+        const int64_t chunk_lim =
+            (!image && runtime_.batch_on() && interleave_chunk > 0) ? (int64_t) interleave_chunk : 0;
+        if (poll_controls(chunk_lim)) return Flow::quit;
         basalt::model::Result r;
         if (image) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
-            const int64_t end = next_block_ < blocks_.size() ? std::min(pre_to, blocks_[next_block_].at) : pre_to;
+            int64_t end = next_block_ < blocks_.size() ? std::min(pre_to, blocks_[next_block_].at) : pre_to;
+            if (chunk_lim > 0) end = std::min(end, at + chunk_lim);
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -962,6 +1071,10 @@ Flow SessionRequest::read_to(int64_t to) {
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
+        if (at < pre_to) {
+            if (poll_controls(chunk_lim)) return Flow::quit;
+            if (!rt_.interleave_batch_if_due()) return Flow::error;
+        }
     }
     if (fold_tail > 0) {
         fold_p0 = pre_to;

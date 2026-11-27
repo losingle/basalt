@@ -11,6 +11,28 @@
 
 namespace basalt::program::serve {
 
+namespace {
+template <class Policy>
+void policy_set_regime(Policy& policy, const basalt::kernels::SamplerParams& sp) {
+    if constexpr (requires { policy.set_regime(0); }) {
+        policy.set_regime((sp.greedy || sp.temperature <= 0.35f) ? 0 : (sp.temperature <= 0.75f ? 1 : 2));
+    } else {
+        (void) policy;
+        (void) sp;
+    }
+}
+
+template <class Policy>
+double policy_chance_rate(const Policy& policy, float chance, int k) {
+    if constexpr (requires { policy.chance_rate(chance, k); }) {
+        return policy.chance_rate(chance, k);
+    } else {
+        (void) k;
+        return policy.chance_rate(chance);
+    }
+}
+}  // namespace
+
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
     int T = 1;
@@ -40,6 +62,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
+    if (bpolicy) policy_set_regime(*bpolicy, slot_sampling[(size_t) b]);
     w.T = std::max(1, std::min(own > 0 ? own : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
@@ -214,6 +237,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const char* fin = w.fin;
     basalt::protocol::emit_text(w.line + "\n");
     basalt::core::progress_beat();
+    if (bpolicy) policy_set_regime(*bpolicy, slot_sampling[(size_t) b]);
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
         const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || bpolicy->may_verify(c, j, m); };
@@ -310,7 +334,8 @@ bool Runtime::batch_round() {
             const BSlot& sl = bs[(size_t) act[(size_t) i]];
             double all = 1.0;
             const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
-            for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+            if (bpolicy) policy_set_regime(*bpolicy, slot_sampling[(size_t) act[(size_t) i]]);
+            for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= policy_chance_rate(*bpolicy, sl.dprob[k], k));
         }
         const std::vector<int> share = batch_shares(joint, row_cap);
         for (int i = 0; i < n_act; ++i) {
