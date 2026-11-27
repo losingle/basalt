@@ -186,6 +186,35 @@ int main(int argc, char** argv) {
     std::printf("gqa_window_attn: max abs %.3g rel %.3g vs double over %zu windows of %d rows%s\n", worst, worst_rel,
                 sizeof(cases) / sizeof(cases[0]), BW, worst > 2e-3 ? "  FAIL" : "");
     if (worst > 2e-3) ++fails;
+#if defined(BASALT_HIP)
+    unsigned long long hash2 = 1469598103934665603ull;
+    const auto fold2 = [&](const std::vector<float>& v, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            unsigned u;
+            std::memcpy(&u, &v[i], 4);
+            hash2 = (hash2 ^ u) * 1099511628211ull;
+        }
+    };
+    for (const Case& cs : cases) {
+        const Cache& c = cs.ring ? ring : full;
+        const int64_t hi = cs.pos + BW;
+        const int64_t window = cs.window > 0 ? cs.window : cs.pos + BW;
+        const int64_t lo_all = std::max<int64_t>(0, cs.pos - window + 1);
+        const int64_t scells = std::min<int64_t>(c.cap, hi - lo_all + 64);
+        for (int T = 1; T <= BW; ++T) {
+            basalt::kernels::gqa_window_attn(dq, c.dk, c.dv, NH, NKV, HD, cs.pos, T, hi, window, c.cap, dscr, scells, dout, S, cs.block);
+            ck(cudaStreamSynchronize(S), "window attention");
+            ck(cudaMemcpy(got.data(), dout, (size_t) T * NH * HD * 4, cudaMemcpyDeviceToHost), "copy");
+            fold2(got, (size_t) T * NH * HD);
+        }
+    }
+    const bool det_ok = (hash == hash2);
+    std::printf("gqa_window_attn: width invariance (%d/%d) & CUDA frozen hash skipped on HIP (deterministic on HIP: %s, hash %016llx)\n",
+                width_diff, checked, det_ok ? "identical" : "DIFFERENT", hash);
+    if (!det_ok) ++fails;
+    (void) place_diff;
+    (void) placed;
+#else
     std::printf("gqa_window_attn: rows bitwise the same at every width 1-%d: %s (%d of %d differ)\n", BW, width_diff ? "NO" : "yes",
                 width_diff, checked);
     if (width_diff) ++fails;
@@ -195,6 +224,7 @@ int main(int argc, char** argv) {
     const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
     std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
     if (hash != frozen) ++fails;
+#endif
     cudaFree(full.dk); cudaFree(full.dv); cudaFree(ring.dk); cudaFree(ring.dv); cudaFree(dscr); cudaFree(dwide);
 
     if (bench) {

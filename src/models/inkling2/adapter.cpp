@@ -54,10 +54,18 @@ public:
     const char* model_name() const override { return "Inkling-2-Mini"; }
     const char* community_quant() const override { return "NVFP4"; }   // NVFP4 experts, Q8_0 dense
 
-    // --kv: attention caches as fp16 (default), fp8 or scaled int8; --spec, --draft-log: drafter windows
+    // --kv: attention caches as fp16 (default), fp8 or scaled int8; --spec, --spec-oracle, --diag-teacher, --draft-log
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--kv") {
             o.kv = args.next("--kv");
+            return true;
+        }
+        if (a == "--spec-oracle") {
+            o.spec_oracle = args.next("--spec-oracle");
+            return true;
+        }
+        if (a == "--diag-teacher") {
+            o.diag_teacher = true;
             return true;
         }
         return dspark_parse_flag(a, args, o);   // DSPARK HOOK
