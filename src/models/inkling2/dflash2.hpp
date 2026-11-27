@@ -24,7 +24,9 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,9 +36,9 @@ namespace basalt::models::inkling2 {
 struct Dflash2Layer {
     void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;          ///< NVFP4 planes (commit & block wgemm)
     void *gate = nullptr, *up = nullptr, *down = nullptr;                      ///< NVFP4 planes (block wgemm)
-    float* fp4_scale = nullptr;                                                ///< [7]: q, k, v, o, gate, up, down
+    float* fp4_scale = nullptr;                                                ///< [9]: q, k, v, o, gate, up, down, conv_a, conv_f
     void *wk_q8 = nullptr, *wv_q8 = nullptr;                                   ///< Q8_0 (prompt MMQ)
-    void *conv_a = nullptr, *conv_f = nullptr;                                 ///< Q8 planes [576][2304]
+    void *conv_a = nullptr, *conv_f = nullptr;                                 ///< NVFP4 or Q8 planes [576][2304]
     float *base_a = nullptr, *base_f = nullptr;                                ///< F32 [2][2][2304]
     float *attn_norm = nullptr, *post_norm = nullptr;                          ///< F32 [2304]
     float *q_norm = nullptr, *k_norm = nullptr;                                ///< F32 [128]
@@ -63,6 +65,7 @@ public:
     void* head_fp4 = nullptr;            ///< NVFP4 planes [head_fp4_rows][2304] (aligned to 128 on HIP for padded FP4 head)
     float* head_fp4_scale = nullptr;
     int head_fp4_rows = 0;               ///< padded row count >= n_vocab when head_fp4 != nullptr
+    bool conv_fp4 = false;               ///< true when conv_a/conv_f are converted to NVFP4 planes
     const void* head = nullptr;          ///< target's Q8 head (exact rescoring of top candidates)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
@@ -74,7 +77,7 @@ public:
         int32_t* ring_bounds = nullptr;  ///< {0, ring_cells}
         float *x = nullptr, *xn = nullptr, *z = nullptr, *dyn = nullptr;
         float *q = nullptr, *qr = nullptr, *attn = nullptr, *att_scr = nullptr;
-        void *act_a = nullptr, *act_q = nullptr, *act_h = nullptr;
+        void *act_a = nullptr, *act_conv = nullptr, *act_q = nullptr, *act_h = nullptr;
         basalt::kernels::wgemm::Workspace ws;
         float *logits = nullptr, *g = nullptr, *tail_lse = nullptr;
         void *hq = nullptr, *top_scr = nullptr;
@@ -105,6 +108,7 @@ private:
     std::vector<void*> peer_unc_allocs_;
 #endif
     friend class Dflash2Hook;
+    friend class Dflash2Batch;
     friend model::Result dflash2_plan(const Pack&, core::LoadPlan&, int, int, std::unique_ptr<Dflash2Weights>&);
     void* dev(size_t bytes, bool& ok);
     std::vector<void*> allocs_;
@@ -207,6 +211,7 @@ private:
 
 class Dflash2Batch {
 public:
+    static constexpr int kChunkSlots = 8;
     ~Dflash2Batch();
     bool init(const Dflash2Weights* w, int max_sessions, int max_rows, int tap_rows, float* tap, std::string& err);
     bool on() const { return w_ != nullptr; }
@@ -229,10 +234,27 @@ private:
     float *c_raw_ = nullptr, *c_kb_ = nullptr, *c_vb_ = nullptr;
 
     // block + head chunk scratch (up to kChunkSlots = 8 slots -> R <= 64 block rows, D <= 56 draft rows)
-    static constexpr int kChunkSlots = 8;
+    static constexpr size_t kMaxBatchGraphs = 64;
+    struct BatchGraphKey {
+        int s0 = 0, cn = 0, sub_nmax = 0;
+        bool use_peer = false;
+        std::array<uintptr_t, kChunkSlots> hooks{};
+        bool operator<(const BatchGraphKey& o) const {
+            return std::tie(s0, cn, sub_nmax, use_peer, hooks) <
+                   std::tie(o.s0, o.cn, o.sub_nmax, o.use_peer, o.hooks);
+        }
+    };
+    void stage_chunk(int s0, int cn, int sub_nmax, Dflash2Hook* const* act, const int64_t* act_pos,
+                     Dflash2Hook* peer_hk, bool use_peer, bool for_graph, void* stream);
+#if defined(BASALT_HIP)
+    void stage_peer_head(int d_rows, Dflash2Hook* peer_hk, void* peer_stream);
+#endif
+    bool chunk_graph(int s0, int cn, int sub_nmax, Dflash2Hook* const* act, const int64_t* act_pos,
+                     Dflash2Hook* peer_hk, bool use_peer, bool launch_peer_async, void* stream);
+
     float *x_ = nullptr, *xn_ = nullptr, *z_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr;
-    void *act_a_ = nullptr, *act_q_ = nullptr, *act_h_ = nullptr;
+    void *act_a_ = nullptr, *act_conv_ = nullptr, *act_q_ = nullptr, *act_h_ = nullptr;
     basalt::kernels::wgemm::Workspace ws_;
     float *logits_ = nullptr, *g_ = nullptr, *tail_lse_ = nullptr;
     void *hq_ = nullptr, *top_scr_ = nullptr;
@@ -241,6 +263,16 @@ private:
     float *conf_d_ = nullptr, *conf_h_ = nullptr;
     void* sync_stream_ = nullptr;
     bool synced_ = true;
+    bool graphs_ = true;
+    std::map<BatchGraphKey, cudaGraphExec_t> g_batch_;
+    std::vector<BatchGraphKey> g_batch_order_;
+#if defined(BASALT_HIP)
+    std::vector<void*> unc_allocs_;
+    cudaGraphExec_t g_peer_head_[kChunkSlots * kDf2Drafts + 1] = {};
+    int peer_dev_sync_ = -1;
+    int dev0_sync_ = 0;
+    void* peer_stream_sync_ = nullptr;
+#endif
 };
 
 }  // namespace basalt::models::inkling2

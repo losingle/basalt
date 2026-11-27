@@ -963,10 +963,37 @@ __global__ void __launch_bounds__(32 * kTilesPerBlock) head_step_shard_kernel(
     }
 }
 
+inline bool dspark_p2p_sys_wb_enabled() {
+    static const bool v = []() {
+        if (const char* e = std::getenv("BASALT_DSPARK_SYS_WB")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+        if (const char* e = std::getenv("BASALT_TP2_SYS_WB")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+        return false;
+    }();
+    return v;
+}
+
+__device__ __forceinline__ void p2p_sys_wb_fence(bool sys_wb) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    if (sys_wb) {
+        asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+    } else {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    }
+#else
+    (void) sys_wb;
+    __threadfence_system();
+#endif
+}
+
 __global__ void __launch_bounds__(128) dspark_p2p_push_signal_kernel(const void* __restrict__ src,
                                                                      void* __restrict__ peer_dst, size_t bytes,
                                                                      uint32_t* __restrict__ seq_d,
-                                                                     uint32_t* __restrict__ peer_flag) {
+                                                                     uint32_t* __restrict__ peer_flag,
+                                                                     bool sys_wb) {
     const int tid = threadIdx.x;
     const size_t n4 = bytes / 16;
     const uint4* s4 = static_cast<const uint4*>(src);
@@ -974,8 +1001,8 @@ __global__ void __launch_bounds__(128) dspark_p2p_push_signal_kernel(const void*
     for (size_t i = (size_t) tid; i < n4; i += 128) d4[i] = s4[i];
     const size_t tail0 = n4 * 16;
     for (size_t b = tail0 + tid; b < bytes; b += 128) static_cast<uint8_t*>(peer_dst)[b] = static_cast<const uint8_t*>(src)[b];
+    p2p_sys_wb_fence(sys_wb);
     __syncthreads();
-    __threadfence_system();
     if (tid == 0) {
         if (bytes >= 4) {
             const uint32_t* tail = reinterpret_cast<const uint32_t*>(
@@ -990,9 +1017,10 @@ __global__ void __launch_bounds__(128) dspark_p2p_push_signal_kernel(const void*
 
 __global__ void __launch_bounds__(64) dspark_p2p_signal_done_kernel(const void* __restrict__ peer_tail,
                                                                     uint32_t* __restrict__ seq_d,
-                                                                    uint32_t* __restrict__ peer_flag) {
+                                                                    uint32_t* __restrict__ peer_flag,
+                                                                    bool sys_wb) {
     if (threadIdx.x == 0) {
-        __threadfence_system();
+        p2p_sys_wb_fence(sys_wb);
         if (peer_tail) {
             const uint32_t ack = __hip_atomic_load(static_cast<const uint32_t*>(peer_tail),
                                                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -4426,13 +4454,23 @@ void dspark_head_final_only(const DsHead& h, const void* hq, const void* latq, i
 
 void dspark_p2p_push_signal(const void* src, void* peer_dst, size_t bytes, uint32_t* seq_d, uint32_t* peer_flag,
                             void* stream) {
+#if defined(BASALT_HIP)
+    dspark_p2p_push_signal_kernel<<<dim3(1), dim3(128), 0, (cudaStream_t) stream>>>(
+        src, peer_dst, bytes, seq_d, peer_flag, dspark_p2p_sys_wb_enabled());
+#else
     dspark_p2p_push_signal_kernel<<<dim3(1), dim3(128), 0, (cudaStream_t) stream>>>(
         src, peer_dst, bytes, seq_d, peer_flag);
+#endif
     check("p2p push signal");
 }
 
 void dspark_p2p_signal_done(const void* peer_tail, uint32_t* seq_d, uint32_t* peer_flag, void* stream) {
+#if defined(BASALT_HIP)
+    dspark_p2p_signal_done_kernel<<<dim3(1), dim3(64), 0, (cudaStream_t) stream>>>(
+        peer_tail, seq_d, peer_flag, dspark_p2p_sys_wb_enabled());
+#else
     dspark_p2p_signal_done_kernel<<<dim3(1), dim3(64), 0, (cudaStream_t) stream>>>(peer_tail, seq_d, peer_flag);
+#endif
     check("p2p signal done");
 }
 

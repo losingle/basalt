@@ -47,6 +47,13 @@ void dflash2_make_mask(const uint16_t* embedding, int32_t mask_id, const float* 
 void dflash2_block_inputs_batch(const uint16_t* embedding, const int32_t* meta, const float* embed_norm, float eps,
                                 const float* mask, int block, int count, float* x, void* stream);
 
+/// Fused pre-attention / pre-MLP conv_a/f GEMM (`w_conv`: NVFP4 padded to 640 rows or Q8 planes [576][2304]) + dynamic
+/// 2-tap group-16 causal convolution packed to BF16 in `act_bf16` (distinct from `act_in`). Writes post-conv dyn rows
+/// into `dyn` (`[R][ld_dyn]`) and pre-conv BF16 into `act_bf16`. Falls back to unfused `wgemm` + `conv2_pack` on CUDA.
+void dflash2_conv_gemm_pack(const void* w_conv, const float* w_scale, bool fp4, const void* act_in, const float* xn,
+                            const float* base, int block, int count, float* dyn, int64_t ld_dyn, void* act_bf16,
+                            float* partial, int32_t* tickets, void* stream);
+
 /// Pre-attention / pre-MLP dynamic 2-tap group-16 causal convolution over `count` blocks of `block` rows, packed to BF16.
 void dflash2_conv2_pack(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count,
                         void* act_bf16, float* y_opt, void* stream);
@@ -68,9 +75,12 @@ void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* v
                                  const DsBatchKv& kv, int64_t cap, void* stream);
 
 /// RMSNorm of draft rows t = 1..n_drafts (skipping row 0, the anchor) of `count` blocks in `x` ([count][block][kWidth]),
-/// packed in a single pass to BF16 `act_bf16` and Q8_1 `hq_q8_1`, with optional fp32 output `hd_opt`.
+/// packed in a single pass to BF16 `act_bf16` and Q8_1 `hq_q8_1`, with optional fp32 output `hd_opt`. When `peer_act_unc`
+/// is non-null, also pushes BF16 rows over P2P and signals `peer_flag` from the last arriving block.
 void dflash2_norm_draft_pack(const float* x, const float* norm_w, float eps, int block, int count, int n_drafts,
-                             void* act_bf16, void* hq_q8_1, float* hd_opt, void* stream);
+                             void* act_bf16, void* hq_q8_1, float* hd_opt, void* stream,
+                             void* peer_act_unc = nullptr, uint32_t* seq_d = nullptr, uint32_t* done_cnt = nullptr,
+                             uint32_t* peer_flag = nullptr, bool sys_wb = false);
 
 /// Scratch bytes `dflash2_top16` needs for `max_rows` draft rows over `n_vocab` columns (holds chunk candidates + LSE).
 size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab);

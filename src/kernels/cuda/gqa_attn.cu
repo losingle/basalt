@@ -138,7 +138,8 @@ __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
 
 template <int HD>
 __device__ __forceinline__ void decode_merge_body(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                  uint16_t* gated16, int h, int row, int d, const Range& r, int t) {
+                                                  uint16_t* gated16, int h, int row, int d, const Range& r, int t,
+                                                  uint16_t* out_bf16 = nullptr) {
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - range_base(r);   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
@@ -158,6 +159,7 @@ __device__ __forceinline__ void decode_merge_body(const float* part, int n_head,
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
     if (out) out[i] = o;
+    if (out_bf16) out_bf16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(o));
     if (gated16) {
         const float g = gate_q[((int64_t) row * n_head + h) * 2 * HD + HD + d];
 #if defined(__HIP_PLATFORM_AMD__)
@@ -173,21 +175,23 @@ __device__ __forceinline__ void decode_merge_body(const float* part, int n_head,
 // split that holds one of its cells; the sums and their order are those of the full loop.
 template <int HD>
 __global__ void __launch_bounds__(HD) decode_merge_single_kernel(const float* part, int n_head, int gx, float* out,
-                                                                 const float* gate_q, uint16_t* gated16, const Range r) {
+                                                                 const float* gate_q, uint16_t* gated16, const Range r,
+                                                                 uint16_t* out_bf16 = nullptr) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
-    decode_merge_body<HD>(part, n_head, gx, out, gate_q, gated16, h, row, d, r, row);
+    decode_merge_body<HD>(part, n_head, gx, out, gate_q, gated16, h, row, d, r, row, out_bf16);
 }
 
 template <int HD>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const MergeSegs segs) {
+                                                          uint16_t* gated16, const MergeSegs segs,
+                                                          uint16_t* out_bf16 = nullptr) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
     const int k = seg_of(segs.row0, segs.n, row), t = row - segs.row0[k];
-    decode_merge_body<HD>(part, n_head, gx, out, gate_q, gated16, h, row, d, segs.r[k], t);
+    decode_merge_body<HD>(part, n_head, gx, out, gate_q, gated16, h, row, d, segs.r[k], t, out_bf16);
 }
 
 // the splits a row's chunks go to: from the capacity's chunks alone
@@ -776,7 +780,8 @@ __device__ __forceinline__ void gqa_unpack_fp8_16_to_lds(
 template <int MTILES, bool FP8_KV = false>
 __device__ __forceinline__ void decode_wmma_fast_hd128_body(
     const float* q, int n_head, int n_kv, const void* kc, const void* vc, const uint16_t* ksc, const uint16_t* vsc,
-    const Range r, int T, bool nt_load_cfg, int n_chunks, float scale, float* part, float* out_all) {
+    const Range r, int T, bool nt_load_cfg, int n_chunks, float scale, float* part, float* out_all,
+    uint16_t* out_bf16_all = nullptr) {
     constexpr int kHD = 128;
     constexpr int kM = MTILES * 16;
     using f16x8_v = _Float16 __attribute__((__vector_size__(8 * sizeof(_Float16))));
@@ -1037,7 +1042,7 @@ __device__ __forceinline__ void decode_wmma_fast_hd128_body(
     }
 
     // Fast single-split path: write normalized output directly without scratch or decode_merge_kernel.
-    if (gx == 1 && out_all) {
+    if (gx == 1 && (out_all || out_bf16_all)) {
         if (tid < M) s_l[tid] = 1.0f / s_l[tid];
         lds_barrier();
 #pragma unroll
@@ -1050,8 +1055,16 @@ __device__ __forceinline__ void decode_wmma_fast_hd128_body(
                 const int row = m / G;
                 const int h = kvh * G + (m % G);
                 const int64_t base_i = ((int64_t) row * n_head + h) * kHD;
-                *gqa_as_gptr(out_all + base_i + d0 + m_lane) = o_acc[mt][0][i] * inv_l;
-                *gqa_as_gptr(out_all + base_i + d0 + 16 + m_lane) = o_acc[mt][1][i] * inv_l;
+                const float v0 = o_acc[mt][0][i] * inv_l;
+                const float v1 = o_acc[mt][1][i] * inv_l;
+                if (out_all) {
+                    *gqa_as_gptr(out_all + base_i + d0 + m_lane) = v0;
+                    *gqa_as_gptr(out_all + base_i + d0 + 16 + m_lane) = v1;
+                }
+                if (out_bf16_all) {
+                    *gqa_as_gptr(out_bf16_all + base_i + d0 + m_lane) = __bfloat16_as_ushort(__float2bfloat16_rn(v0));
+                    *gqa_as_gptr(out_bf16_all + base_i + d0 + 16 + m_lane) = __bfloat16_as_ushort(__float2bfloat16_rn(v1));
+                }
             }
         }
         return;
@@ -1077,15 +1090,15 @@ __device__ __forceinline__ void decode_wmma_fast_hd128_body(
 template <int MTILES, bool FP8_KV = false>
 __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const float* q_all, int n_head, int n_kv, const FastDec1 seg, int n_chunks, float scale, float* part_all,
-    float* out_all) {
+    float* out_all, uint16_t* out_bf16_all = nullptr) {
     decode_wmma_fast_hd128_body<MTILES, FP8_KV>(q_all, n_head, n_kv, seg.kc, seg.vc, seg.ks, seg.vs, seg.r, seg.T,
-                                                seg.nt_load, n_chunks, scale, part_all, out_all);
+                                                seg.nt_load, n_chunks, scale, part_all, out_all, out_bf16_all);
 }
 
 template <int MTILES, bool FP8_KV = false>
 __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_segs_hip_kernel(
     const float* q_all, int n_head, int n_kv, const DecSegs segs, bool nt_load_cfg, int n_chunks, float scale,
-    float* part_all, float* out_all) {
+    float* part_all, float* out_all, uint16_t* out_bf16_all = nullptr) {
     const int k = (int) blockIdx.z;
     const int row0 = segs.row0[k];
     const int T = segs.row0[k + 1] - row0;
@@ -1093,7 +1106,8 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_segs_hip_kernel(
     decode_wmma_fast_hd128_body<MTILES, FP8_KV>(
         q_all + (int64_t) row0 * n_head * 128, n_head, n_kv, segs.kc[k], segs.vc[k], segs.ks[k], segs.vs[k],
         segs.r[k], T, nt_load_cfg, n_chunks, scale, part_all + (int64_t) row0 * n_head * gx * (128 + 2),
-        out_all ? out_all + (int64_t) row0 * n_head * 128 : nullptr);
+        out_all ? out_all + (int64_t) row0 * n_head * 128 : nullptr,
+        out_bf16_all ? out_bf16_all + (int64_t) row0 * n_head * 128 : nullptr);
 }
 #endif
 
@@ -1103,7 +1117,7 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_segs_hip_kernel(
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, int splits_override = 0,
-                 int32_t* tickets = nullptr) {
+                 int32_t* tickets = nullptr, uint16_t* out_bf16 = nullptr) {
     (void) tickets;
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const int max_gx = decode_splits(n_chunks);
@@ -1127,22 +1141,22 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                 if (fp8_sc) {
                     if (m <= 16)
                         launch_pdl(decode_wmma_fast_hd128_hip_kernel<1, true>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
-                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr, direct_out ? out_bf16 : nullptr);
                     else
                         launch_pdl(decode_wmma_fast_hd128_hip_kernel<2, true>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
-                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr, direct_out ? out_bf16 : nullptr);
                 } else {
                     if (m <= 16)
                         launch_pdl(decode_wmma_fast_hd128_hip_kernel<1, false>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
-                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr, direct_out ? out_bf16 : nullptr);
                     else
                         launch_pdl(decode_wmma_fast_hd128_hip_kernel<2, false>, grid_f, dim3(128), 0, s, q, n_head, n_kv, seg1,
-                                   n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_chunks, scale, scratch, direct_out ? out : nullptr, direct_out ? out_bf16 : nullptr);
                 }
                 check("gqa decode attention");
                 if (!direct_out) {
                     launch_pdl(decode_merge_single_kernel<HD>, dim3((unsigned) n_head, (unsigned) seg1.T), dim3(HD), 0,
-                               s, (const float*) scratch, n_head, gx, out, gate_q, gated16, seg1.r);
+                               s, (const float*) scratch, n_head, gx, out, gate_q, gated16, seg1.r, out_bf16);
                     check("gqa decode attention/merge");
                 }
                 return;
@@ -1169,17 +1183,21 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                 if (fp8_sc) {
                     if (max_m <= 16)
                         launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<1, true>, grid_f, dim3(128), 0, s, q, n_head,
-                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr,
+                                   direct_out ? out_bf16 : nullptr);
                     else
                         launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<2, true>, grid_f, dim3(128), 0, s, q, n_head,
-                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr,
+                                   direct_out ? out_bf16 : nullptr);
                 } else {
                     if (max_m <= 16)
                         launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<1, false>, grid_f, dim3(128), 0, s, q, n_head,
-                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr,
+                                   direct_out ? out_bf16 : nullptr);
                     else
                         launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<2, false>, grid_f, dim3(128), 0, s, q, n_head,
-                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr,
+                                   direct_out ? out_bf16 : nullptr);
                 }
                 check("gqa decode attention");
                 if (!direct_out) {
@@ -1188,7 +1206,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                     for (int k = 0; k <= segs.n; ++k) mseg.row0[k] = segs.row0[k];
                     for (int k = 0; k < segs.n; ++k) mseg.r[k] = segs.r[k];
                     launch_pdl(decode_merge_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD),
-                               0, s, (const float*) scratch, n_head, gx, out, gate_q, gated16, mseg);
+                               0, s, (const float*) scratch, n_head, gx, out, gate_q, gated16, mseg, out_bf16);
                     check("gqa decode attention/merge");
                 }
                 return;
@@ -1227,14 +1245,14 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     check("gqa decode attention");
     if (segs.n == 1) {
         launch_pdl(decode_merge_single_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[1]), dim3(HD), 0, s,
-                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs.r[0]);
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs.r[0], out_bf16);
     } else {
         MergeSegs mseg;
         mseg.n = segs.n;
         for (int k = 0; k <= segs.n; ++k) mseg.row0[k] = segs.row0[k];
         for (int k = 0; k < segs.n; ++k) mseg.r[k] = segs.r[k];
         launch_pdl(decode_merge_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
-                   (const float*) scratch, n_head, gx, out, gate_q, gated16, mseg);
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, mseg, out_bf16);
     }
     check("gqa decode attention/merge");
 }
@@ -1243,7 +1261,7 @@ template <int HD>
 void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n_head, int n_kv, const Range& r, int T,
                    float* scratch, int n_chunks, float* out, cudaStream_t s, KvInt8 q8 = {}, const float* gate_q = nullptr,
                    uint16_t* gated16 = nullptr, KvFar far_kv = {}, int splits_override = 0, int32_t* tickets = nullptr,
-                   const uint16_t* ks = nullptr, const uint16_t* vs = nullptr) {
+                   const uint16_t* ks = nullptr, const uint16_t* vs = nullptr, uint16_t* out_bf16 = nullptr) {
     DecSegs segs;
     segs.row0[1] = T;
     segs.kc[0] = (const __half*) kc;
@@ -1253,7 +1271,8 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
     segs.q8[0] = q8;
     segs.far_kv[0] = far_kv;
     segs.r[0] = r;
-    launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16, splits_override, tickets);
+    launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16, splits_override, tickets,
+                    out_bf16);
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2004,7 +2023,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block) {
+                     float* out, void* stream, bool block, uint16_t* out_bf16) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
         (head_dim != 128 && head_dim != 256) || hi < pos0 + T) {
         basalt::log::error("basalt", "gqa_window_attn: invalid arguments");
@@ -2025,14 +2044,18 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         basalt::log::error("basalt", "gqa_window_attn: the window passes its scratch");
         std::exit(1);
     }
-    if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
-    else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
+    if (head_dim == 128)
+        launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, {},
+                           nullptr, nullptr, {}, 0, nullptr, nullptr, nullptr, out_bf16);
+    else
+        launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, {},
+                           nullptr, nullptr, {}, 0, nullptr, nullptr, nullptr, out_bf16);
 }
 
 void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                          const int32_t* pos_dev, int T, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
                          int splits_override, int32_t* tickets, float* out, void* stream, bool block,
-                         const uint16_t* k_scale, const uint16_t* v_scale) {
+                         const uint16_t* k_scale, const uint16_t* v_scale, uint16_t* out_bf16) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256) || !pos_dev) {
         basalt::log::error("basalt", "gqa_window_attn_dev: invalid arguments");
@@ -2051,14 +2074,15 @@ void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
     if (head_dim == 128)
         launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, {}, nullptr,
-                           nullptr, {}, splits_override, tickets, k_scale, v_scale);
+                           nullptr, {}, splits_override, tickets, k_scale, v_scale, out_bf16);
     else
         launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, {}, nullptr,
-                           nullptr, {}, splits_override, tickets, k_scale, v_scale);
+                           nullptr, {}, splits_override, tickets, k_scale, v_scale, out_bf16);
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream, int splits_override) {
+                          float* scratch, int64_t scratch_cells, float* out, void* stream, int splits_override,
+                          uint16_t* out_bf16) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
@@ -2069,7 +2093,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
-        if (g.T < 1 || d.row0[k] + g.T > kGqaMaxWindow || g.window <= 0 || g.hi < g.pos0 + g.T) {
+        if (g.T < 1 || d.row0[k] + g.T > kGqaMaxWindow || g.window <= 0 || (!g.pos_dev && g.hi < g.pos0 + g.T)) {
             basalt::log::error("basalt", "gqa_window_attn_segs: invalid segment");
             std::exit(1);
         }
@@ -2077,22 +2101,34 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         d.kc[k] = (const __half*) g.k_cache;
         d.vc[k] = (const __half*) g.v_cache;
         Range& r = d.r[k];
-        r.pos0 = g.pos0;
-        r.hi = g.hi;
         r.window = g.window;
         r.cap = g.cap;
         r.causal = 0;
         r.block = g.block ? 1 : 0;
-        const int64_t lo = std::max<int64_t>(0, g.pos0 - g.window + 1);
-        r.base = (int) (lo / CHUNK);
-        const int used = (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
-        if (used > n_chunks) {
-            basalt::log::error("basalt", "gqa_window_attn_segs: the window passes its scratch");
-            std::exit(1);
+        if (g.pos_dev) {
+            r.pos0 = 0;
+            r.hi = g.T;
+            r.base = 0;
+            r.hi_rel = 1;
+            r.pos_dev = g.pos_dev;
+        } else {
+            r.pos0 = g.pos0;
+            r.hi = g.hi;
+            const int64_t lo = std::max<int64_t>(0, g.pos0 - g.window + 1);
+            r.base = (int) (lo / CHUNK);
+            const int used = (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
+            if (used > n_chunks) {
+                basalt::log::error("basalt", "gqa_window_attn_segs: the window passes its scratch");
+                std::exit(1);
+            }
         }
     }
-    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, nullptr, nullptr, splits_override);
-    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, nullptr, nullptr, splits_override);
+    if (head_dim == 128)
+        launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, nullptr, nullptr,
+                         splits_override, nullptr, out_bf16);
+    else
+        launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, nullptr, nullptr,
+                         splits_override, nullptr, out_bf16);
 }
 
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }
