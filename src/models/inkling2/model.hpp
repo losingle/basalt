@@ -106,6 +106,7 @@ public:
         return tp2_asym_experts() ? (e < tp2_n0_experts_ ? e : e - tp2_n0_experts_) : (e >> 1);
     }
     bool pp2_prefill_ready() const { return pp2_prefill_ready_; }
+    uint64_t vision_room() const { return vision_room_; }
     int peer_device() const { return peer_device_; }
     const LayerWeights& peer_layer(int l) const { return peer_layers_[(size_t) l]; }
     const uint8_t* head_peer() const { return head_peer_; }

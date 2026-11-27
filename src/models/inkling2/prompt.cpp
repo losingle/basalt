@@ -801,7 +801,7 @@ private:
         cudaSetDevice(dev1_);
         cudaMemGetInfo(&f1, &t1);
         cudaSetDevice(dev0_);
-        if (f0 < need0 + (512ull << 20) || f1 < need1 + (512ull << 20)) {
+        if (f0 < need0 + m_.vision_room() + (512ull << 20) || f1 < need1 + (512ull << 20)) {
             basalt::log::warn("basalt inkling2", "PP2 prefill disabled: insufficient VRAM headroom for split-KV shadows");
             return;
         }
