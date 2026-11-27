@@ -132,6 +132,25 @@ int main() {
               "max cleanly skips PP2 full-width weight allocation when split-KV shadows exceed VRAM");
     }
 
+    // 4. inkling-2-mini-uncensored (parallel=2, slot-full-context ctx=262144, kv=fp16, legacy DSpark)
+    {
+        Pack p_ds = p;
+        p_ds.dflash2.present = false;
+        constexpr int64_t kCtx = 262144;
+        constexpr size_t kSess = 2;
+        constexpr uint64_t kVisionRoom = 1372ull * kMiB;
+        // Observed GPU0 free VRAM on dual-R9700 right after Q8-MoE/decode/head/router shadows
+        // and before PP2 full-width weight allocation (2834 MiB free after PP2 + 621 MiB PP2 weights).
+        constexpr uint64_t kUncensoredFreeAfterOtherShadows = 3455ull * kMiB;
+        const uint64_t tot0 = session_total_bytes(g, p_ds, kCtx, false, true, true, kSess, 0);
+        const uint64_t pp_kv0 = pp2_kv_headroom_bytes(g, kCtx, false, true);
+        std::printf("uncen: tot0=%.1f pp_kv0=%.1f MiB\n", (double) tot0 / kMiB, (double) pp_kv0 / kMiB);
+        check(pp_kv0 >= 2048ull * kMiB && pp_kv0 <= 2150ull * kMiB,
+              "uncensored FP16 split-KV shadow estimate matches runtime (~2094 MiB)");
+        check(kUncensoredFreeAfterOtherShadows < kPp2FullWeights + pp_kv0 + kVisionRoom + 512ull * kMiB,
+              "uncensored cleanly skips PP2 full-width weight allocation after Q8-MoE/decode shadows");
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -144,13 +144,18 @@ uint64_t post_attach_reserve_bytes(const Pack& pack, int64_t context, bool fp8, 
 
 uint64_t pp2_kv_headroom_bytes(const Geometry& g, int64_t context, bool fp8, bool tp2) {
     if (!tp2) return 0ull;
-    int global = 0;
-    for (const Visit& v : g.visits)
-        if (!g.swa[(size_t) v.layer]) ++global;
+    int global = 0, swa = 0;
+    for (const Visit& v : g.visits) (g.swa[(size_t) v.layer] ? swa : global) += 1;
     const int half_global = (global + 1) / 2;
+    const int half_swa = (swa + 1) / 2;
     const uint64_t elem = fp8 ? 1 : 2;
-    const uint64_t per_pos = 2ull * (uint64_t) (kKvHeads / 2) * kHeadDim * elem;
-    return (uint64_t) half_global * 2ull * per_pos * (uint64_t) context;
+    const uint64_t half_kvh = kKvHeads / 2;
+    const uint64_t per_pos = 2ull * half_kvh * kHeadDim * elem;  // K + V
+    const uint64_t ring_cap = (uint64_t) g.window + kDecodeRows;
+    const uint64_t conv_rings = (uint64_t) ((g.visits.size() + 1) / 2) * 2ull * (uint64_t) kConvRing *
+                                half_kvh * kHeadDim * sizeof(float);
+    return (uint64_t) half_global * per_pos * (uint64_t) context +
+           (uint64_t) half_swa * per_pos * ring_cap + conv_rings;
 }
 
 InklingModel::InklingModel() = default;
@@ -1477,163 +1482,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                     basalt::log::info("basalt inkling2",
                                       "pre-quantized FP8 dense shadow weights ready (%.1f MiB/card)",
                                       (double) need / (double) kMiB);
-                    bool want_pp2 = true;
-                    if (const char* env = std::getenv("BASALT_TP2_PREFILL_PP2")) {
-                        want_pp2 = !(env[0] == '0' && env[1] == '\0');
-                    }
-                    if (tp2_ && tp2_rep_experts_ && want_pp2 && flags_.diag_dump.empty() && E == kWidth) {
-                        const uint64_t clip_q_bytes = (uint64_t) kHeads * kHeadDim * 4ull;
-                        const uint64_t clip_r_bytes = (uint64_t) kHeads * kRel * 4ull;
-                        const uint64_t conv_bytes = 1024ull * kConv * 4ull;
-                        const uint64_t per_layer_full = (uint64_t) kProj * (uint64_t) E + (uint64_t) kProj * 4ull +
-                                                        (uint64_t) E * (uint64_t) (kHeads * kHeadDim) +
-                                                        (uint64_t) E * 4ull + clip_q_bytes + clip_r_bytes +
-                                                        2ull * conv_bytes;
-                        const uint64_t need_full = (uint64_t) pack_.geo.n_layers * per_layer_full;
-                        size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
-                        cudaMemGetInfo(&f0, &t0);
-                        cudaSetDevice(peer_device_);
-                        cudaMemGetInfo(&f1, &t1);
-                        cudaSetDevice(device_);
-                        const uint64_t pp_kv = pp2_kv_headroom_bytes(pack_.geo, ctx_, fp8_, tp2_);
-                        if (f0 >= need_full + post_res0 + pp_kv + vision_room_ + 1536ull * kMiB &&
-                            f1 >= need_full + post_res1 + pp_kv + 1536ull * kMiB) {
-                            std::vector<void*> ptmp0, ptmp1;
-                            const size_t half_out_row = (size_t) (1536 / 32 * 34);
-                            const size_t full_out_row = half_out_row * 2;
-                            uint8_t* full_out_q8 = nullptr;
-                            uint8_t* tmp_out_half = nullptr;
-                            bool pp_ok = (cudaMalloc(&full_out_q8, (size_t) E * full_out_row) == cudaSuccess &&
-                                          cudaMalloc(&tmp_out_half, (size_t) E * half_out_row) == cudaSuccess);
-                            for (int l = 0; l < pack_.geo.n_layers && pp_ok; ++l) {
-                                LayerWeights& w = layers_[(size_t) l];
-                                LayerWeights& wp = peer_layers_[(size_t) l];
-                                w.proj_fp8_full = static_cast<uint8_t*>(alloc_on(device_, ptmp0, (size_t) kProj * E));
-                                w.proj_fp8_scale_full = static_cast<float*>(alloc_on(device_, ptmp0, (size_t) kProj * 4));
-                                w.out_fp8_full = static_cast<uint8_t*>(alloc_on(device_, ptmp0, (size_t) E * 3072));
-                                w.out_fp8_scale_full = static_cast<float*>(alloc_on(device_, ptmp0, (size_t) E * 4));
-                                float* qc0 = static_cast<float*>(alloc_on(device_, ptmp0, clip_q_bytes));
-                                float* rc0 = static_cast<float*>(alloc_on(device_, ptmp0, clip_r_bytes));
-                                float* kc0 = static_cast<float*>(alloc_on(device_, ptmp0, conv_bytes));
-                                float* vc0 = static_cast<float*>(alloc_on(device_, ptmp0, conv_bytes));
-                                w.q_clip_full = qc0;
-                                w.r_clip_full = rc0;
-                                w.k_conv_full = kc0;
-                                w.v_conv_full = vc0;
-
-                                wp.proj_fp8_full = static_cast<uint8_t*>(alloc_on(peer_device_, ptmp1, (size_t) kProj * E));
-                                wp.proj_fp8_scale_full = static_cast<float*>(alloc_on(peer_device_, ptmp1, (size_t) kProj * 4));
-                                wp.out_fp8_full = static_cast<uint8_t*>(alloc_on(peer_device_, ptmp1, (size_t) E * 3072));
-                                wp.out_fp8_scale_full = static_cast<float*>(alloc_on(peer_device_, ptmp1, (size_t) E * 4));
-                                float* qc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, clip_q_bytes));
-                                float* rc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, clip_r_bytes));
-                                float* kc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, conv_bytes));
-                                float* vc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, conv_bytes));
-                                wp.q_clip_full = qc1;
-                                wp.r_clip_full = rc1;
-                                wp.k_conv_full = kc1;
-                                wp.v_conv_full = vc1;
-
-                                if (!w.proj_fp8_full || !w.proj_fp8_scale_full || !w.out_fp8_full || !w.out_fp8_scale_full ||
-                                    !qc0 || !rc0 || !kc0 || !vc0 || !wp.proj_fp8_full || !wp.proj_fp8_scale_full ||
-                                    !wp.out_fp8_full || !wp.out_fp8_scale_full || !qc1 || !rc1 || !kc1 || !vc1) {
-                                    pp_ok = false;
-                                    break;
-                                }
-                                cudaMemset(w.proj_fp8_full, 0, (size_t) kProj * E);
-                                cudaMemset(w.proj_fp8_scale_full, 0, (size_t) kProj * 4);
-                                const bool full_l = !pack_.geo.swa[(size_t) l];
-                                for (const ProjPart& part : kProjParts) {
-                                    if (part.full_only && !full_l) continue;
-                                    const size_t half_rows = (size_t) (part.rows / 2);
-                                    const size_t half_row0 = (size_t) (part.row0 / 2);
-                                    if (cudaMemcpy(w.proj_fp8_full + (size_t) part.row0 * E, w.proj_fp8 + half_row0 * E,
-                                                   half_rows * E, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                                        cudaMemcpy(w.proj_fp8_scale_full + part.row0, w.proj_fp8_scale + half_row0,
-                                                   half_rows * 4, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                                        hipMemcpyPeer(w.proj_fp8_full + ((size_t) part.row0 + half_rows) * E, device_,
-                                                      wp.proj_fp8 + half_row0 * E, peer_device_, half_rows * E) != hipSuccess ||
-                                        hipMemcpyPeer(w.proj_fp8_scale_full + part.row0 + half_rows, device_,
-                                                      wp.proj_fp8_scale + half_row0, peer_device_, half_rows * 4) != hipSuccess) {
-                                        pp_ok = false;
-                                        break;
-                                    }
-                                }
-                                if (!pp_ok) break;
-                                if (hipMemcpyPeer(wp.proj_fp8_full, peer_device_, w.proj_fp8_full, device_,
-                                                  (size_t) kProj * E) != hipSuccess ||
-                                    hipMemcpyPeer(wp.proj_fp8_scale_full, peer_device_, w.proj_fp8_scale_full, device_,
-                                                  (size_t) kProj * 4) != hipSuccess) {
-                                    pp_ok = false;
-                                    break;
-                                }
-                                if (hipMemcpy2D(full_out_q8, full_out_row, w.out, half_out_row, half_out_row, (size_t) E,
-                                                hipMemcpyDeviceToDevice) != hipSuccess ||
-                                    hipMemcpyPeer(tmp_out_half, device_, wp.out, peer_device_,
-                                                  (size_t) E * half_out_row) != hipSuccess ||
-                                    hipMemcpy2D(full_out_q8 + half_out_row, full_out_row, tmp_out_half, half_out_row,
-                                                half_out_row, (size_t) E, hipMemcpyDeviceToDevice) != hipSuccess) {
-                                    pp_ok = false;
-                                    break;
-                                }
-                                prefill::q8hip::q8_0_to_fp8_rows(full_out_q8, w.out_fp8_full, w.out_fp8_scale_full, E, 3072,
-                                                                 nullptr);
-                                if (hipMemcpyPeer(wp.out_fp8_full, peer_device_, w.out_fp8_full, device_,
-                                                  (size_t) E * 3072) != hipSuccess ||
-                                    hipMemcpyPeer(wp.out_fp8_scale_full, peer_device_, w.out_fp8_scale_full, device_,
-                                                  (size_t) E * 4) != hipSuccess) {
-                                    pp_ok = false;
-                                    break;
-                                }
-                                auto stitch_vec = [&](const float* s0, const float* s1, float* dst0, float* dst1, size_t bytes) {
-                                    const size_t hb = bytes / 2;
-                                    return cudaMemcpy(dst0, s0, hb, cudaMemcpyDeviceToDevice) == cudaSuccess &&
-                                           hipMemcpyPeer(reinterpret_cast<uint8_t*>(dst0) + hb, device_, s1, peer_device_, hb) ==
-                                               hipSuccess &&
-                                           hipMemcpyPeer(dst1, peer_device_, dst0, device_, bytes) == hipSuccess;
-                                };
-                                if (!stitch_vec(w.q_clip, wp.q_clip, qc0, qc1, clip_q_bytes) ||
-                                    !stitch_vec(w.r_clip, wp.r_clip, rc0, rc1, clip_r_bytes) ||
-                                    !stitch_vec(w.k_conv, wp.k_conv, kc0, kc1, conv_bytes) ||
-                                    !stitch_vec(w.v_conv, wp.v_conv, vc0, vc1, conv_bytes)) {
-                                    pp_ok = false;
-                                    break;
-                                }
-                            }
-                            if (full_out_q8) cudaFree(full_out_q8);
-                            if (tmp_out_half) cudaFree(tmp_out_half);
-                            if (!pp_ok) {
-                                (void) cudaGetLastError();
-                                for (LayerWeights& w : layers_) {
-                                    w.proj_fp8_full = w.out_fp8_full = nullptr;
-                                    w.proj_fp8_scale_full = w.out_fp8_scale_full = nullptr;
-                                    w.q_clip_full = w.r_clip_full = w.k_conv_full = w.v_conv_full = nullptr;
-                                }
-                                for (LayerWeights& wp : peer_layers_) {
-                                    wp.proj_fp8_full = wp.out_fp8_full = nullptr;
-                                    wp.proj_fp8_scale_full = wp.out_fp8_scale_full = nullptr;
-                                    wp.q_clip_full = wp.r_clip_full = wp.k_conv_full = wp.v_conv_full = nullptr;
-                                }
-                                for (void* p : ptmp0) cudaFree(p);
-                                if (!ptmp1.empty()) {
-                                    cudaSetDevice(peer_device_);
-                                    for (void* p : ptmp1) cudaFree(p);
-                                    cudaSetDevice(device_);
-                                }
-                            } else {
-                                cudaDeviceSynchronize();
-                                cudaSetDevice(peer_device_);
-                                cudaDeviceSynchronize();
-                                cudaSetDevice(device_);
-                                dev_.insert(dev_.end(), ptmp0.begin(), ptmp0.end());
-                                peer_dev_.insert(peer_dev_.end(), ptmp1.begin(), ptmp1.end());
-                                pp2_prefill_ready_ = true;
-                                basalt::log::info("basalt inkling2",
-                                                  "PP2 full-width FP8 prefill shadow weights ready (%.1f MiB/card)",
-                                                  (double) need_full / (double) kMiB);
-                            }
-                        }
-                    }
                     bool want_q8_moe_fp8 = true;
                     if (const char* env = std::getenv("BASALT_Q8_MOE_FP8_SHADOW")) {
                         want_q8_moe_fp8 = !(env[0] == '0' && env[1] == '\0');
@@ -2107,6 +1955,178 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                                           "packed BF16 shadow router weights ready (%.1f MiB/card)",
                                           (double) total_bytes / (double) kMiB);
                     }
+                }
+            }
+        }
+    }
+    {
+        bool want_pp2 = true;
+        if (const char* env = std::getenv("BASALT_TP2_PREFILL_PP2")) {
+            want_pp2 = !(env[0] == '0' && env[1] == '\0');
+        }
+        const int E = pack_.geo.n_embd;
+        if (tp2_ && tp2_rep_experts_ && want_pp2 && flags_.diag_dump.empty() && E == kWidth && !layers_.empty() &&
+            layers_[0].proj_fp8 != nullptr && !peer_layers_.empty() && peer_layers_[0].proj_fp8 != nullptr) {
+            const uint64_t clip_q_bytes = (uint64_t) kHeads * kHeadDim * 4ull;
+            const uint64_t clip_r_bytes = (uint64_t) kHeads * kRel * 4ull;
+            const uint64_t conv_bytes = 1024ull * kConv * 4ull;
+            const uint64_t per_layer_full = (uint64_t) kProj * (uint64_t) E + (uint64_t) kProj * 4ull +
+                                            (uint64_t) E * (uint64_t) (kHeads * kHeadDim) + (uint64_t) E * 4ull +
+                                            clip_q_bytes + clip_r_bytes + 2ull * conv_bytes;
+            const uint64_t need_full = (uint64_t) pack_.geo.n_layers * per_layer_full;
+            const uint64_t post_res1 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
+            const uint64_t pp_kv0 = pp2_kv_headroom_bytes(pack_.geo, ctx_, fp8_, tp2_);
+            const uint64_t pp_kv1 = pp_kv0 + (dspark_ ? (128ull * kMiB) : 0ull);
+            size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            cudaSetDevice(peer_device_);
+            cudaMemGetInfo(&f1, &t1);
+            cudaSetDevice(device_);
+            if (f0 >= need_full + pp_kv0 + vision_room_ + 512ull * kMiB &&
+                f1 >= need_full + post_res1 + pp_kv1 + 512ull * kMiB) {
+                std::vector<void*> ptmp0, ptmp1;
+                auto alloc_on = [&](int target_dev, std::vector<void*>& vec, size_t bytes) -> void* {
+                    void* p = nullptr;
+                    if (target_dev != device_) cudaSetDevice(target_dev);
+                    const cudaError_t e = cudaMalloc(&p, bytes);
+                    if (target_dev != device_) cudaSetDevice(device_);
+                    if (e != cudaSuccess) return nullptr;
+                    vec.push_back(p);
+                    return p;
+                };
+                const size_t half_out_row = (size_t) (1536 / 32 * 34);
+                const size_t full_out_row = half_out_row * 2;
+                uint8_t* full_out_q8 = nullptr;
+                uint8_t* tmp_out_half = nullptr;
+                bool pp_ok = (cudaMalloc(&full_out_q8, (size_t) E * full_out_row) == cudaSuccess &&
+                              cudaMalloc(&tmp_out_half, (size_t) E * half_out_row) == cudaSuccess);
+                for (int l = 0; l < pack_.geo.n_layers && pp_ok; ++l) {
+                    LayerWeights& w = layers_[(size_t) l];
+                    LayerWeights& wp = peer_layers_[(size_t) l];
+                    w.proj_fp8_full = static_cast<uint8_t*>(alloc_on(device_, ptmp0, (size_t) kProj * E));
+                    w.proj_fp8_scale_full = static_cast<float*>(alloc_on(device_, ptmp0, (size_t) kProj * 4));
+                    w.out_fp8_full = static_cast<uint8_t*>(alloc_on(device_, ptmp0, (size_t) E * 3072));
+                    w.out_fp8_scale_full = static_cast<float*>(alloc_on(device_, ptmp0, (size_t) E * 4));
+                    float* qc0 = static_cast<float*>(alloc_on(device_, ptmp0, clip_q_bytes));
+                    float* rc0 = static_cast<float*>(alloc_on(device_, ptmp0, clip_r_bytes));
+                    float* kc0 = static_cast<float*>(alloc_on(device_, ptmp0, conv_bytes));
+                    float* vc0 = static_cast<float*>(alloc_on(device_, ptmp0, conv_bytes));
+                    w.q_clip_full = qc0;
+                    w.r_clip_full = rc0;
+                    w.k_conv_full = kc0;
+                    w.v_conv_full = vc0;
+
+                    wp.proj_fp8_full = static_cast<uint8_t*>(alloc_on(peer_device_, ptmp1, (size_t) kProj * E));
+                    wp.proj_fp8_scale_full = static_cast<float*>(alloc_on(peer_device_, ptmp1, (size_t) kProj * 4));
+                    wp.out_fp8_full = static_cast<uint8_t*>(alloc_on(peer_device_, ptmp1, (size_t) E * 3072));
+                    wp.out_fp8_scale_full = static_cast<float*>(alloc_on(peer_device_, ptmp1, (size_t) E * 4));
+                    float* qc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, clip_q_bytes));
+                    float* rc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, clip_r_bytes));
+                    float* kc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, conv_bytes));
+                    float* vc1 = static_cast<float*>(alloc_on(peer_device_, ptmp1, conv_bytes));
+                    wp.q_clip_full = qc1;
+                    wp.r_clip_full = rc1;
+                    wp.k_conv_full = kc1;
+                    wp.v_conv_full = vc1;
+
+                    if (!w.proj_fp8_full || !w.proj_fp8_scale_full || !w.out_fp8_full || !w.out_fp8_scale_full || !qc0 ||
+                        !rc0 || !kc0 || !vc0 || !wp.proj_fp8_full || !wp.proj_fp8_scale_full || !wp.out_fp8_full ||
+                        !wp.out_fp8_scale_full || !qc1 || !rc1 || !kc1 || !vc1) {
+                        pp_ok = false;
+                        break;
+                    }
+                    cudaMemset(w.proj_fp8_full, 0, (size_t) kProj * E);
+                    cudaMemset(w.proj_fp8_scale_full, 0, (size_t) kProj * 4);
+                    const bool full_l = !pack_.geo.swa[(size_t) l];
+                    for (const ProjPart& part : kProjParts) {
+                        if (part.full_only && !full_l) continue;
+                        const size_t half_rows = (size_t) (part.rows / 2);
+                        const size_t half_row0 = (size_t) (part.row0 / 2);
+                        if (cudaMemcpy(w.proj_fp8_full + (size_t) part.row0 * E, w.proj_fp8 + half_row0 * E,
+                                       half_rows * E, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                            cudaMemcpy(w.proj_fp8_scale_full + part.row0, w.proj_fp8_scale + half_row0, half_rows * 4,
+                                       cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                            hipMemcpyPeer(w.proj_fp8_full + ((size_t) part.row0 + half_rows) * E, device_,
+                                          wp.proj_fp8 + half_row0 * E, peer_device_, half_rows * E) != hipSuccess ||
+                            hipMemcpyPeer(w.proj_fp8_scale_full + part.row0 + half_rows, device_,
+                                          wp.proj_fp8_scale + half_row0, peer_device_, half_rows * 4) != hipSuccess) {
+                            pp_ok = false;
+                            break;
+                        }
+                    }
+                    if (!pp_ok) break;
+                    if (hipMemcpyPeer(wp.proj_fp8_full, peer_device_, w.proj_fp8_full, device_, (size_t) kProj * E) !=
+                            hipSuccess ||
+                        hipMemcpyPeer(wp.proj_fp8_scale_full, peer_device_, w.proj_fp8_scale_full, device_,
+                                      (size_t) kProj * 4) != hipSuccess) {
+                        pp_ok = false;
+                        break;
+                    }
+                    if (hipMemcpy2D(full_out_q8, full_out_row, w.out, half_out_row, half_out_row, (size_t) E,
+                                    hipMemcpyDeviceToDevice) != hipSuccess ||
+                        hipMemcpyPeer(tmp_out_half, device_, wp.out, peer_device_, (size_t) E * half_out_row) !=
+                            hipSuccess ||
+                        hipMemcpy2D(full_out_q8 + half_out_row, full_out_row, tmp_out_half, half_out_row,
+                                    half_out_row, (size_t) E, hipMemcpyDeviceToDevice) != hipSuccess) {
+                        pp_ok = false;
+                        break;
+                    }
+                    prefill::q8hip::q8_0_to_fp8_rows(full_out_q8, w.out_fp8_full, w.out_fp8_scale_full, E, 3072,
+                                                     nullptr);
+                    if (hipMemcpyPeer(wp.out_fp8_full, peer_device_, w.out_fp8_full, device_, (size_t) E * 3072) !=
+                            hipSuccess ||
+                        hipMemcpyPeer(wp.out_fp8_scale_full, peer_device_, w.out_fp8_scale_full, device_,
+                                      (size_t) E * 4) != hipSuccess) {
+                        pp_ok = false;
+                        break;
+                    }
+                    auto stitch_vec = [&](const float* s0, const float* s1, float* dst0, float* dst1, size_t bytes) {
+                        const size_t hb = bytes / 2;
+                        return cudaMemcpy(dst0, s0, hb, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                               hipMemcpyPeer(reinterpret_cast<uint8_t*>(dst0) + hb, device_, s1, peer_device_, hb) ==
+                                   hipSuccess &&
+                               hipMemcpyPeer(dst1, peer_device_, dst0, device_, bytes) == hipSuccess;
+                    };
+                    if (!stitch_vec(w.q_clip, wp.q_clip, qc0, qc1, clip_q_bytes) ||
+                        !stitch_vec(w.r_clip, wp.r_clip, rc0, rc1, clip_r_bytes) ||
+                        !stitch_vec(w.k_conv, wp.k_conv, kc0, kc1, conv_bytes) ||
+                        !stitch_vec(w.v_conv, wp.v_conv, vc0, vc1, conv_bytes)) {
+                        pp_ok = false;
+                        break;
+                    }
+                }
+                if (full_out_q8) cudaFree(full_out_q8);
+                if (tmp_out_half) cudaFree(tmp_out_half);
+                if (!pp_ok) {
+                    (void) cudaGetLastError();
+                    for (LayerWeights& w : layers_) {
+                        w.proj_fp8_full = w.out_fp8_full = nullptr;
+                        w.proj_fp8_scale_full = w.out_fp8_scale_full = nullptr;
+                        w.q_clip_full = w.r_clip_full = w.k_conv_full = w.v_conv_full = nullptr;
+                    }
+                    for (LayerWeights& wp : peer_layers_) {
+                        wp.proj_fp8_full = wp.out_fp8_full = nullptr;
+                        wp.proj_fp8_scale_full = wp.out_fp8_scale_full = nullptr;
+                        wp.q_clip_full = wp.r_clip_full = wp.k_conv_full = wp.v_conv_full = nullptr;
+                    }
+                    for (void* p : ptmp0) cudaFree(p);
+                    if (!ptmp1.empty()) {
+                        cudaSetDevice(peer_device_);
+                        for (void* p : ptmp1) cudaFree(p);
+                        cudaSetDevice(device_);
+                    }
+                } else {
+                    cudaDeviceSynchronize();
+                    cudaSetDevice(peer_device_);
+                    cudaDeviceSynchronize();
+                    cudaSetDevice(device_);
+                    dev_.insert(dev_.end(), ptmp0.begin(), ptmp0.end());
+                    peer_dev_.insert(peer_dev_.end(), ptmp1.begin(), ptmp1.end());
+                    pp2_prefill_ready_ = true;
+                    basalt::log::info("basalt inkling2",
+                                      "PP2 full-width FP8 prefill shadow weights ready (%.1f MiB/card)",
+                                      (double) need_full / (double) kMiB);
                 }
             }
         }
