@@ -113,21 +113,33 @@ cmake --build build-hip -j16
 
 Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, `Inkling-2-Mini-NVFP4-DQ8`, uncontended idle GPUs):
 `bin/basalt-bench --model Inkling-2-Mini-NVFP4-q8.basalt -t conv,struct,prose -p 16384 --seed 42`
-(Phase 2C–5A used default KV; Wave B14–B18 dual-card benchmarks used `-c 8320 --gpu 0,1 --kv fp8 --spec 8` across `-r 3` / `-r 5`).
+(Phase 2C–5A used default KV; Wave B14–B18 DSpark dual-card benchmarks used `-c 8320 --gpu 0,1 --kv fp8 --spec 8`; Wave B20 DFlash 2 dual-card benchmarks used `--gpu 0,1 --gpu-mode tensor --kv fp8/fp16 --spec 8` across `-r 3` / `-r 5`).
 
-| Test | Phase 2C (1× R9700) | Phase 4B (1× R9700) | Phase 5A (2× R9700) | Wave B18 `pro` (`-r 5`) | Wave B18 `flash` (`-r 3` / `-r 5`) | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp16384` | `550 tok/s` | `5,057 tok/s` | `6,330 / 6,943 tok/s` | **`16,153.5 tok/s`** | **`16,098.3–16,113.4 tok/s`** | `12,310 tok/s` (16K) | `3,093` (`pp512`) |
-| `tg conv` (`--spec 8`) | `70.3 tok/s` | `133.3 tok/s` | `159.8 tok/s` | **`219.94 tok/s`** | **`249.18–251.22 tok/s`** | `347 tok/s` | `94.5 tok/s` |
-| `tg conv` (`--spec 1`) | `38.7 tok/s` | `89.6 tok/s` | `108.4 tok/s` | — | — | - | - |
-| `tg struct` (`--spec 8`) | `126.1 tok/s` | `256.2 tok/s` | `326.7 tok/s` | **`471.88`** (peak `486.98`) | **`499.60`** (`-r 3`, peak **`522.12`**) / `482.85` (`-r 5`) | `628 tok/s` | `92.5 tok/s` |
-| `tg prose` (`--spec 8`) | `57.6 tok/s` | `100.2 tok/s` | `127.5 tok/s` | **`181.39 tok/s`** | **`196.17–199.82 tok/s`** | `296 tok/s` | `94.5 tok/s` |
+| Test | Phase 2C (1× R9700) | Phase 4B (1× R9700) | Phase 5A (2× R9700) | Wave B18 `pro` (`DSpark`) | Wave B18 `flash` (`DSpark`) | **Wave B20 `pro` (`DFlash 2`, `fp8` / `fp16`)** | **Wave B20 `flash` (`DFlash 2`)** | RTX 5090 400W ([docs/models/inkling2.md](models/inkling2.md)) | `llama.cpp` IQ4_NL ([docs/models/inkling2.md](models/inkling2.md)) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pp16384` | `550 tok/s` | `5,057 tok/s` | `6,330 / 6,943 tok/s` | `16,153.5 tok/s` | `16,098.3–16,113.4 tok/s` | **`15,944.6 / 15,428.9 tok/s`** | **`15,981.6 tok/s`** | `12,310 tok/s` (16K) | `3,093` (`pp512`) |
+| `tg conv` (`--spec 8`) | `70.3 tok/s` | `133.3 tok/s` | `159.8 tok/s` | `219.94 tok/s` | `249.18–251.22 tok/s` | `219.56 / 227.91 tok/s` | **`263.75 tok/s`** | `347 tok/s` | `94.5 tok/s` |
+| `tg conv` (`--spec 1`) | `38.7 tok/s` | `89.6 tok/s` | `108.4 tok/s` | — | — | — | — | - | - |
+| `tg struct` (`--spec 8`) | `126.1 tok/s` | `256.2 tok/s` | `326.7 tok/s` | `471.88` (peak `486.98`) | **`499.60`** (`-r 3`, peak `522.12`) / `482.85` (`-r 5`) | `441.16 / 439.23 tok/s` | `473.13 tok/s` | `628 tok/s` | `92.5 tok/s` |
+| `tg prose` (`--spec 8`) | `57.6 tok/s` | `100.2 tok/s` | `127.5 tok/s` | `181.39 tok/s` | `196.17–199.82 tok/s` | `193.57 / 197.94 tok/s` | **`223.85 tok/s`** | `296 tok/s` | `94.5 tok/s` |
 
 ### Wave B14–B18 Highlights (Dual R9700 `TP2+EP2`, 1M Context & Audit)
 - **Physical Roofline & 512K Odd-`units` Fix (`--spec 1`)**: Measured `mclk = 1258 MHz` gives `1,288.2 GB/s` dual-card pin bandwidth. Fixing `attn_wmma` `units = 64` channel camping (exact `2.000 MiB` CTA stride) via odd-`units` alignment flattened `64K → 256K → 512K → 960K` FP8 KV slopes to **`1,214.1 / 1,217.9 / 1,229.1 GB/s`** (`1,284.6 GB/s` FP16 @ 256K). Zero-cache high-entropy `pp16384` scales from `9,792.6 tok/s` (`1.687s`, `1× R9700`) to **`16,432.3 tok/s`** (`1.015s`, `2× R9700`).
 - **1M Context & Precision Verification**: Non-repetitive **`975,140`-token** corpus achieved **3/3 verbatim needle recall** (`367.17s`); `1M fp8 --spec 8` sustains `124.2 tok/s` @ `512K` and `81.0 tok/s` @ `960K`; `fp16` vs `fp8` KV KLD is `4.531e-06` (`@34K`) and `1.190e-05` (`@256K`, both `64/64` Top-1).
-- **RDNA4 Decode Kernels & `T=8` Verify KL / 30-Task Eval**: Single-pass `NC=8` NVFP4 MoE, 4-expert single-pass router (`router_ep_stage_128_4exp_hip`), `attn_helper_combine` (with helper CTA arrival-count fix `db1ec1fe`), and redundant `SCOPE_SYS` L3 flush removal reduce `1×T=8` outer verify from `14.223 ms` (`WB16 pro`) → `14.126 ms` (`WB18 pro`) → `13.074 ms` (`WB18 flash`). Teacher-forced `--spec 8 --diag-teacher --spec-oracle` (`1b07914a`, `64` rows vs `g0_all_off`) measures `Verify Mean KL = 0.001890` (`P95 = 0.003500`, `63/64` Top-1; `b18_pro` `P95 = 0.001453`, `64/64`), isolated `singleton=0.35 + rank=6` adds `0.002790` (`64/64`), and 30-task automated eval (`temp=0.6`, Math/Code/JSON/Logic) scores **`30/30` vs `30/30`** (`+12.6%` faster).
+- **RDNA4 Decode Kernels & `T=8` Verify KL / 30-Task Eval**: Single-pass `NC=8` NVFP4 MoE, 4-expert single-pass router (`router_ep_stage_128_4exp_hip`), `attn_helper_combine` (with helper CTA arrival-count fix `db1ec1fe`), and redundant `SCOPE_SYS` L3 flush removal reduce `1×T=8` outer verify from `14.223 ms` (`WB16 pro`) → `14.126 ms` (`WB18 pro`) → `13.074 ms` (`WB18 flash`). Teacher-forced `--spec 8 --diag-teacher --spec-oracle` (`1b07914a`, `64` rows vs `g0_all_off`) measures `Verify Mean KL = 0.001890` (`P95 = 0.003500`, `63/64` Top-1; `b18_pro` `0.003698`, `P95 = 0.001453`, `64/64`), isolated `singleton=0.35 + rank=6` adds `0.002790` (`64/64`), and 30-task automated eval (`temp=0.6`, Math/Code/JSON/Logic) scores **`30/30` vs `30/30`** (`+12.6%` faster).
 - **Continuous Batching & Stability**: Fused multi-slot P2P AllReduce and batched attention cut `6×T=1` nodes from `1,687` (`25.17 ms`) → `631` (`15.49 ms`, `-38.5%`); `fp8_192k_par6` reaches `356.40 t/s` (`B16`) / `333.86 t/s` (`B18`) at `c=6` and **`324.71 t/s`** (`think_c6`) with `0` errors. Full audit: `0` register spills across core `.cu.o` binaries, `128/128` CTest PASS (+ explicit `inkling2_batch_decode_test`), `0` kernel GPU faults.
+
+### Wave B19–B20 Highlights (v0.5.7 Sync, DFlash 2, Dynamic Vision & Full Audit)
+- **Upstream v0.5.7 + DFlash 2 + `vision=dynamic` (`a7ea50c5`, `f6b2a0ff`, `0c6a25fc`)**: Synced upstream `d0f35a8f` onto HIP with `--gpu-mode tensor` (`{0, 0, 2}`), DFlash 2 5-layer `win=2048` block-diffusion drafting (`src/models/inkling2/dflash2.{hpp,cpp}`, `src/models/inkling2/kernels/dflash2.cu`), `T>32` batched `window_gemm` chunking in `src/kernels/cuda/window_gemm.cu`, and `m_.vision_room()` deduction in `Prompt::init_pp2()` so dynamic vision encoding (`vision=dynamic`, `612 MiB` mmproj) coexists cleanly with `256K FP16` PP2 split-KV shadows.
+- **Wave B20 Padded `head_fp4`, Single Fused Graph & Ring-Skip Prefill (`eebee3e5`, `324c2c3c`)**:
+  - Restored `--spec-oracle` / `--diag-teacher` forwarding in `src/models/inkling2/adapter.cpp` and added HIP determinism sweeps in `tests/kernels/gqa_window_parity.cpp` (`max_abs <= 2e-3` gate intact).
+  - Zero-padded `nvfp4p::from_q8(..., src_rows)` (`200,058 → 200,064`) for DFlash 2 full-vocab NVFP4 `head_fp4` with masked `top16_part` (`ld_logits`) + lossless `Q8_0` top-64 rescore (head projection cut from `885.25 us` to `~486 us`; freed `~220 MiB` VRAM at 1M context), and fused `stage(0..5)` + 5× `gqa_window_attn_dev` into a single 78-node HIP graph `g_full_[n]` (`~1.98 ms` outer / `2.04–2.05 ms` at `512K`/`960K`, down from `2.46–2.47 ms`).
+  - Added `Dflash2Hook::commit_prompt_window` and ring-tail pruning in `commit_prompt` (`prompt_end - 2112` ring capacity skip + `kSoloCommitMax = 32`), recovering `pp16384` from `14,289.8` → **`15,944.6 tok/s`** (`pro fp8`, `+11.6%`) and `14,466.9` → **`15,981.6 tok/s`** (`flash`, `+10.5%`).
+  - Eliminated dead HIP `NT=8` template instantiations in `src/kernels/cuda/window_gemm_f8.cu` (`0` spills across all 15 kernels; `max_vgpr=174`) and added zero-spill multi-segment `decode_wmma_fast_hd128_segs_hip_kernel` in `src/kernels/cuda/gqa_attn.cu` (`0` runtime hot-path spills across `16/17` core `.cu.o` objects).
+- **Verified Wave B20 Audit Metrics**:
+  - **64-Row `T=8` Verify KL & Eval**: Bit-exact `0.000000` drift vs Wave B18 (`b20_pro` `0.003698`, `64/64` Top-1; `b20_flash` `0.001890`, `63/64` Top-1); `30/30` objective eval hits new highs (`pro 254.81 tok/s`, `flash 278.24 tok/s`).
+  - **1M Context (`1,048,576` ctx, `fp8`, `--spec 8`, zero env)**: Constant $O(1)$ draft latency (`2.04 ms` @ `512K` → `2.05 ms` @ `960K`) yields **`117.8 tok/s`** at `512K` (`3,048.7 / 4,369.2 MiB` free) and **`104.9 tok/s`** at `960K` (`+29.5%` vs Wave B18 `81.0`, `acc=37.7%`, `dl=3.64`, `ram_experts_mib=0`, verbatim Passkey recall).
+  - **`Dflash2Batch` Concurrency (`--vision dynamic`) & `a3_ram` Prefix Cache**: `fp8_192k_par6` reaches `318.69 tok/s` (`c=6`) and **`326.76 tok/s`** (`think_c6`, exceeding B18 DSpark); `fp16_256k_par4` hits **`296.27 tok/s`** (`think_c4`); `a3_ram` Prefix Cache (`32K`/`128K` × `fp16`/`fp8`, VRAM/RAM/Disk) passes **`20/20`** (`8.8×–91.3×` TTFT speedup, `0 SIGPIPE/SIGABRT`); `inkling2_batch_decode_test` (`[1-GPU]` & `[TP2]`), `inkling2_vision_parity`, and `0` kernel GPU faults.
 
 ## 5. Known HIP Limitations & Interconnect Probe
 
@@ -135,7 +147,7 @@ Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, `Inkling-2-Mini-N
 - `MMVQ_MMA` remains disabled on HIP (`mmvq_mma_sms() == 0`).
 - `src/core/vmm.cpp` returns `supported() = false` on HIP (dual 32 GiB R9700 cards hold `Inkling-2-Mini-NVFP4-q8.basalt` + 1M FP8 KV in VRAM without expert spill; configs requiring VMM expert spilling remain gated until HIP virtual memory management is wired).
 - `vision::current_context()` returns `nullptr` on HIP (`nvdec`/hardware video interop omitted; video decoding falls back to CPU).
-- `gqa_attn_parity` skips CUDA frozen decode hashes on HIP and verifies HIP sweep determinism instead.
+- `gqa_attn_parity` and `gqa_window_parity` skip CUDA frozen decode hashes on HIP and verify HIP determinism and numerical parity (`<= 2e-3`) instead.
 
 ### Dual-R9700 Interconnect Probe (`HIP_VISIBLE_DEVICES=0,1`)
 - GPUs: `dev 0` (`pci=0000:03:00`) and `dev 1` (`pci=0000:07:00`), both `gfx1201`, `hipDeviceCanAccessPeer = 1` bidirectionally, `hipDeviceEnablePeerAccess` succeeds both ways.
