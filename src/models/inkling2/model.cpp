@@ -41,32 +41,20 @@ constexpr int kTypeNvfp4 = 40;
 constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 row of the hidden width
 // what a session needs beside its caches (its row buffers, the expert scratch, the head's logits) and what the card keeps
 // free for the kernels' modules and the driver
-constexpr uint64_t kSessionFixed = 768 * kMiB;
+// Per-slot fixed device state (decode row buffers, expert scratch, logits, decode comm) excluding shared prompt/Session-0.
+constexpr uint64_t kSlotFixedGpu0 = 192 * kMiB;
+constexpr uint64_t kSlotFixedGpu1 = 128 * kMiB;
 constexpr uint64_t kCardSpare = 1024 * kMiB;
 
-uint64_t session_card_bytes(const Geometry& g, const Pack& pack, int64_t ctx, bool fp8, bool tp2, bool has_dspark,
-                            int gpu) {
-#if defined(BASALT_HIP)
-    if (tp2) {
-        return session_bytes(g, ctx, fp8, kKvHeads / 2) + 160 * kMiB +
-               ((gpu == 0 && has_dspark) ? dspark_session_bytes(pack, ctx, std::max(kDecodeRows, kPromptChunk)) : 0);
-    }
-#else
-    (void) tp2;
-#endif
-    return session_bytes(g, ctx, fp8) +
-           ((gpu == 0 && has_dspark) ? dspark_session_bytes(pack, ctx, std::max(kDecodeRows, kPromptChunk)) : 0);
-}
-
-// Residual GPU memory reserved for s->prepare() (dspark peer KV + prompt staging) on multi-session attaches,
-// since sessions are already allocated in finish() before attach() shadow allocations run.
-uint64_t post_attach_reserve(int64_t ctx, bool fp8, bool tp2, bool has_dspark, size_t n_sessions, int gpu) {
-    if (n_sessions <= 1) return 0ull;
-    const uint64_t dspark_peer_kv =
-        has_dspark ? ((uint64_t) (ctx + 64) * (uint64_t) (kKvHeads / 2) * kHeadDim * (fp8 ? 1ull : 2ull) * 2ull)
-                   : 0ull;
-    if (gpu == 0) return (uint64_t) n_sessions * 64ull * kMiB;
-    return tp2 ? ((uint64_t) n_sessions * (dspark_peer_kv + 64ull * kMiB)) : 0ull;
+uint64_t session_kv_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads) {
+    int global = 0, swa = 0;
+    for (const Visit& v : g.visits) (g.swa[(size_t) v.layer] ? swa : global) += 1;
+    const uint64_t elem = fp8 ? 1 : 2;
+    const uint64_t per_pos = 2ull * (uint64_t) kv_heads * kHeadDim * elem;
+    const uint64_t ring = (uint64_t) g.window + kDecodeRows;
+    const uint64_t conv = (uint64_t) g.visits.size() * (uint64_t) kConvRing *
+                          (2ull * (uint64_t) kv_heads * kHeadDim + 2ull * (uint64_t) g.n_embd) * 4ull;
+    return (uint64_t) global * per_pos * (uint64_t) context + (uint64_t) swa * per_pos * ring + conv;
 }
 
 // The fused projection rows of a layer: tensor suffix, first row, rows, needed on a full layer only.
@@ -97,13 +85,72 @@ uint64_t expert_stride(int type, uint64_t blob) {
 }  // namespace
 
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads) {
-    int global = 0, swa = 0;
-    for (const Visit& v : g.visits) (g.swa[(size_t) v.layer] ? swa : global) += 1;
+    return session_kv_bytes(g, context, fp8, kv_heads) + kSlotFixedGpu0;
+}
+
+uint64_t session_slot_bytes(const Geometry& g, const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
+                            int gpu) {
+#if defined(BASALT_HIP)
+    const int kvh = tp2 ? (kKvHeads / 2) : kKvHeads;
+    const uint64_t fixed = (tp2 && gpu != 0) ? kSlotFixedGpu1 : kSlotFixedGpu0;
+#else
+    (void) tp2;
+    const int kvh = kKvHeads;
+    const uint64_t fixed = kSlotFixedGpu0;
+#endif
+    const uint64_t draft =
+        (gpu == 0 && has_dspark) ? dspark_session_bytes(pack, context, kDecodeRows, fp8) : 0ull;
+    return session_kv_bytes(g, context, fp8, kvh) + fixed + draft;
+}
+
+uint64_t session_shared_bytes(const Geometry& g, const Pack& pack, bool fp8, bool tp2, bool has_dspark, int gpu) {
+    (void) fp8;
+#if defined(BASALT_HIP)
+    const int kvh = tp2 ? (kKvHeads / 2) : kKvHeads;
+    const uint64_t comm_prefill = tp2 ? (384ull * kMiB) : 0ull;
+    const uint64_t slack = (gpu == 0) ? (128ull * kMiB) : (64ull * kMiB);
+#else
+    (void) tp2;
+    const int kvh = kKvHeads;
+    const uint64_t comm_prefill = 0ull;
+    const uint64_t slack = (gpu == 0) ? (128ull * kMiB) : 0ull;
+#endif
+    const uint64_t prompt = (tp2 || gpu == 0) ? prompt_bytes(g, kvh) : 0ull;
+    const uint64_t draft_shared =
+        (gpu == 0 && has_dspark) ? (pack.dflash2.present ? 320ull * kMiB : 384ull * kMiB) : 0ull;
+    return prompt + comm_prefill + draft_shared + slack;
+}
+
+uint64_t session_total_bytes(const Geometry& g, const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
+                             size_t n_sessions, int gpu) {
+    const uint64_t slots = (uint64_t) std::max<size_t>(n_sessions, 1);
+    return session_shared_bytes(g, pack, fp8, tp2, has_dspark, gpu) +
+           slots * session_slot_bytes(g, pack, context, fp8, tp2, has_dspark, gpu);
+}
+
+uint64_t post_attach_reserve_bytes(const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
+                                   size_t n_sessions, int gpu) {
+    const uint64_t slots = (uint64_t) std::max<size_t>(n_sessions, 1);
+    if (slots <= 1) return 0ull;
+    // DFlash 2 uses tiny P2P sync flags in attach_peer(); only legacy DSpark allocates peer KV on GPU 1 per slot.
+    const bool legacy_dspark_peer = has_dspark && !pack.dflash2.present;
+    const uint64_t dspark_peer_kv =
+        legacy_dspark_peer
+            ? ((uint64_t) (context + 64) * (uint64_t) (kKvHeads / 2) * kHeadDim * (fp8 ? 1ull : 2ull) * 2ull)
+            : 0ull;
+    if (gpu == 0) return 64ull * kMiB + slots * 16ull * kMiB;
+    return tp2 ? (64ull * kMiB + slots * (dspark_peer_kv + 16ull * kMiB)) : 0ull;
+}
+
+uint64_t pp2_kv_headroom_bytes(const Geometry& g, int64_t context, bool fp8, bool tp2) {
+    if (!tp2) return 0ull;
+    int global = 0;
+    for (const Visit& v : g.visits)
+        if (!g.swa[(size_t) v.layer]) ++global;
+    const int half_global = (global + 1) / 2;
     const uint64_t elem = fp8 ? 1 : 2;
-    const uint64_t per_pos = 2ull * (uint64_t) kv_heads * kHeadDim * elem;
-    const uint64_t ring = (uint64_t) g.window + kDecodeRows;
-    return (uint64_t) global * per_pos * (uint64_t) context + (uint64_t) swa * per_pos * ring + kSessionFixed +
-           prompt_bytes(g);   // PROMPT HOOK
+    const uint64_t per_pos = 2ull * (uint64_t) (kKvHeads / 2) * kHeadDim * elem;
+    return (uint64_t) half_global * 2ull * per_pos * (uint64_t) context;
 }
 
 InklingModel::InklingModel() = default;
@@ -283,7 +330,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (ok0 && ok1) {
                 tp2_ = true;
                 peer_device_ = pdev;
-                int64_t target_v0 = ((int64_t) g.n_vocab > 88032ll) ? 88000ll : ((int64_t) g.n_vocab / 2);
+                const int64_t base_v0 = pack_.dflash2.present ? 70000ll : 88000ll;
+                int64_t target_v0 = ((int64_t) g.n_vocab > base_v0 + 32ll) ? base_v0 : ((int64_t) g.n_vocab / 2);
                 if (const char* env = std::getenv("BASALT_TP2_HEAD_V0")) {
                     char* end = nullptr;
                     const long long val = std::strtoll(env, &end, 10);
@@ -607,8 +655,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare0 = kCardSpare + vision_room;   // [vision]
         const uint64_t spare1 = kCardSpare;
         const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-        const auto bytes_at = [&](int64_t c, int gpu) {   // DSPARK HOOK: a session's drafter beside its caches (GPU0 only)
-            return session_card_bytes(g, pack_, c, fp8_, tp2_, dspark_ != nullptr, gpu);
+        const auto slot_at = [&](int64_t c, int gpu) {
+            return session_slot_bytes(g, pack_, c, fp8_, tp2_, dspark_ != nullptr, gpu);
+        };
+        const auto shared_at = [&](int gpu) {
+            return session_shared_bytes(g, pack_, fp8_, tp2_, dspark_ != nullptr, gpu);
+        };
+        const auto total_at = [&](int64_t c, int gpu) {
+            return shared_at(gpu) + n_sess * slot_at(c, gpu);
         };
         // the experts: all on the card when they fit beside the asked context; else the least routed go to RAM, just enough
         // (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
@@ -631,8 +685,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 per_exp += st;
             }
 #if defined(BASALT_HIP)
-            const uint64_t sess0 = bytes_at(want, 0) * n_sess;
-            const uint64_t sess1 = bytes_at(want, 1) * n_sess;
+            const uint64_t sess0 = total_at(want, 0);
+            const uint64_t sess1 = total_at(want, 1);
             if (tp2_) {
                 bool allow_rep = true;
                 if (const char* env = std::getenv("BASALT_TP2_REP_EXPERTS")) allow_rep = !(env[0] == '0' && env[1] == '\0');
@@ -691,7 +745,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                          ? (full + sess0 + spare0 - free0 + 128 * kMiB)
                                          : 0;
 #else
-            const uint64_t sess0 = bytes_at(want, 0) * n_sess;
+            const uint64_t sess0 = total_at(want, 0);
             const uint64_t want_b = full + sess0 + spare0;
             // when some must go: a margin for the tables and maps allocated after the plan and the driver's own rounding
             const uint64_t short_b = want_b > free0 ? want_b - free0 + 128 * kMiB : 0;
@@ -734,14 +788,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         size_t free0 = 0, total0 = 0;
         cudaMemGetInfo(&free0, &total0);
-        const uint64_t avail0 = free0 > spare0 ? (free0 - spare0) / n_sess : 0;
-        const uint64_t need0 = bytes_at(want, 0);
+        const uint64_t fixed0 = spare0 + shared_at(0);
+        const uint64_t avail0 = free0 > fixed0 ? (free0 - fixed0) / n_sess : 0;
+        const uint64_t need0 = slot_at(want, 0);
         bool ok_ctx = (need0 <= avail0);
         int64_t fits = 0;
         uint64_t report_need = need0;
         if (!ok_ctx) {
-            const uint64_t per = bytes_at(2, 0) - bytes_at(1, 0);
-            const uint64_t base = bytes_at(0, 0);
+            const uint64_t per = slot_at(2, 0) - slot_at(1, 0);
+            const uint64_t base = slot_at(0, 0);
             fits = avail0 > base ? (int64_t) ((avail0 - base) / per) : 0;
         }
 #if defined(BASALT_HIP)
@@ -750,11 +805,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             cudaSetDevice(peer_device_);
             cudaMemGetInfo(&free1, &total1);
             cudaSetDevice(device_);
-            const uint64_t avail1 = free1 > spare1 ? (free1 - spare1) / n_sess : 0;
-            const uint64_t need1 = bytes_at(want, 1);
+            const uint64_t fixed1 = spare1 + shared_at(1);
+            const uint64_t avail1 = free1 > fixed1 ? (free1 - fixed1) / n_sess : 0;
+            const uint64_t need1 = slot_at(want, 1);
             if (need1 > avail1) {
-                const uint64_t per1 = bytes_at(2, 1) - bytes_at(1, 1);
-                const uint64_t base1 = bytes_at(0, 1);
+                const uint64_t per1 = slot_at(2, 1) - slot_at(1, 1);
+                const uint64_t base1 = slot_at(0, 1);
                 const int64_t fits1 = avail1 > base1 ? (int64_t) ((avail1 - base1) / per1) : 0;
                 if (ok_ctx || fits1 < fits) {
                     fits = fits1;
@@ -1333,8 +1389,10 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         const int E = pack_.geo.n_embd;
         const int proj_rows = tp2_ ? (kProj / 2) : kProj;
         const int out_cols = tp2_ ? ((kHeads / 2) * kHeadDim) : (kHeads * kHeadDim);
-        const uint64_t post_res0 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-        const uint64_t post_res1 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
+        const uint64_t post_res0 =
+            post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+        const uint64_t post_res1 =
+            post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
         if (enable_fp8 && E > 0 && (E % 64) == 0 && (out_cols % 64) == 0) {
             const uint64_t per_layer = (uint64_t) proj_rows * (uint64_t) E + (uint64_t) proj_rows * 4ull +
                                        (uint64_t) E * (uint64_t) out_cols + (uint64_t) E * 4ull;
@@ -1437,8 +1495,9 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         cudaSetDevice(peer_device_);
                         cudaMemGetInfo(&f1, &t1);
                         cudaSetDevice(device_);
-                        if (f0 >= need_full + post_res0 + vision_room_ + 1536ull * kMiB &&
-                            f1 >= need_full + post_res1 + 1536ull * kMiB) {
+                        const uint64_t pp_kv = pp2_kv_headroom_bytes(pack_.geo, ctx_, fp8_, tp2_);
+                        if (f0 >= need_full + post_res0 + pp_kv + vision_room_ + 1536ull * kMiB &&
+                            f1 >= need_full + post_res1 + pp_kv + 1536ull * kMiB) {
                             std::vector<void*> ptmp0, ptmp1;
                             const size_t half_out_row = (size_t) (1536 / 32 * 34);
                             const size_t full_out_row = half_out_row * 2;
@@ -1596,10 +1655,10 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                             const size_t per_layer1 = (size_t) n_local1 * fp8_stride;
                             const uint64_t need_moe0 = (uint64_t) q8_layers.size() * (uint64_t) per_layer0;
                             const uint64_t need_moe1 = (uint64_t) q8_layers.size() * (uint64_t) per_layer1;
-                            const uint64_t post_res0 =
-                                post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-                            const uint64_t post_res1 =
-                                post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
+                            const uint64_t post_res0 = post_attach_reserve_bytes(
+                                pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+                            const uint64_t post_res1 = post_attach_reserve_bytes(
+                                pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
                             size_t f0 = 0, t0 = 0;
                             cudaMemGetInfo(&f0, &t0);
                             bool moe_mem_ok = (f0 >= need_moe0 + post_res0 + vision_room_ + 1024ull * kMiB);
@@ -1738,8 +1797,10 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const size_t proj_b = q8_0_soa_bytes(proj_rows, E);
             const size_t out_b = q8_0_soa_bytes(E, out_cols);
             const uint64_t need_soa = (uint64_t) pack_.geo.n_layers * ((uint64_t) proj_b + (uint64_t) out_b);
-            const uint64_t post_res0 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-            const uint64_t post_res1 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
+            const uint64_t post_res0 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+            const uint64_t post_res1 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
             bool soa_mem_ok = (f0 >= need_soa + post_res0 + vision_room_ + 512ull * kMiB);
@@ -1822,8 +1883,10 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const int v1 = tp2_ ? static_cast<int>(head_v1_) : 0;
             const size_t b0 = q8_0_soa_bytes(v0, E);
             const size_t b1 = tp2_ ? q8_0_soa_bytes(v1, E) : 0;
-            const uint64_t post_res0 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-            const uint64_t post_res1 = post_attach_reserve(ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
+            const uint64_t post_res0 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
+            const uint64_t post_res1 =
+                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
             bool mem_ok = (b0 > 0 && f0 >= b0 + post_res0 + vision_room_ + 512ull * kMiB);

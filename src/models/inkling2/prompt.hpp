@@ -27,6 +27,16 @@ class PromptRunner {
 public:
     virtual ~PromptRunner() = default;
     virtual void prepare() {}
+    virtual void rebind(const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream,
+                        Tp2Comm* comm = nullptr, void* peer_stream = nullptr,
+                        const std::vector<VisitCache>* peer_caches = nullptr) {
+        (void) caches;
+        (void) dspark;
+        (void) stream;
+        (void) comm;
+        (void) peer_stream;
+        (void) peer_caches;
+    }
     /// Reads r.tokens at r.pos.. into the caches; `hist` takes each token read.
     virtual model::Result read(const model::PrefillRequest& r, std::vector<int32_t>& hist) = 0;
     /// Reads `n` embedding rows (host fp32 [n][n_embd], taken as they are: no embedding norm) at pos..; `hist` takes `pad`
@@ -42,6 +52,6 @@ std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, const std::vector<Vis
                                           void* peer_stream = nullptr, const std::vector<VisitCache>* peer_caches = nullptr);
 
 /// The device bytes the prompt path adds to a session.
-uint64_t prompt_bytes(const Geometry& g);
+uint64_t prompt_bytes(const Geometry& g, int kv_heads = 8);
 
 }  // namespace basalt::models::inkling2

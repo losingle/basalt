@@ -60,6 +60,38 @@
 
 namespace basalt::models::inkling2 {
 
+/// Prompt execution buffers (PromptRunner, shared drafter tap, TP2 prefill comm) shared across slots.
+struct SharedPromptState {
+    std::mutex mu;
+    int dev0 = 0;
+    std::unique_ptr<PromptRunner> prompt;
+    float* tap = nullptr;
+    int tap_rows = 0;
+#if defined(BASALT_HIP)
+    Tp2Comm comm;
+    bool comm_init = false;
+#endif
+    bool prepared = false;
+
+    ~SharedPromptState() {
+        if (tap) {
+            int prev = 0;
+            (void) cudaGetDevice(&prev);
+            (void) cudaSetDevice(dev0);
+            (void) cudaFree(tap);
+            (void) cudaSetDevice(prev);
+            tap = nullptr;
+        }
+        prompt.reset();
+#if defined(BASALT_HIP)
+        if (comm_init) {
+            comm.close();
+            comm_init = false;
+        }
+#endif
+    }
+};
+
 /// Reusable double-buffered pinned host staging for fast 1-GPU and TP2 KV cell save/restore.
 struct KvXferStaging {
     static constexpr size_t kHalfChunkBytes = 16ull << 20;   // 16 MiB per buffer per GPU (64 MiB total on TP2)
@@ -870,7 +902,6 @@ public:
             cudaSetDevice(dev0_);
         }
 #endif
-        prompt_.reset();   // it synchronizes the session's streams as it goes, so before those streams are destroyed
         graphs_.clear();
         batch_graphs_.clear();
 #if defined(BASALT_HIP)
@@ -881,7 +912,7 @@ public:
             if (draft_ev1_) cudaEventDestroy(draft_ev1_);
             draft_ev1_ = nullptr;
             cudaSetDevice(dev0_);
-            comm_.close();
+            if (!use_shared_comm_) local_comm_.close();
             if (logits_) {
                 tp2_free_dev(logits_);
                 logits_ = nullptr;
@@ -1247,26 +1278,112 @@ public:
                 cudaMemcpyAsync(peer_.ex_owner, static_owner_mask, sizeof(static_owner_mask), cudaMemcpyHostToDevice, peer_.stream);
             cudaStreamSynchronize(peer_.stream);
             cudaSetDevice(dev0_);
-            if (!comm_.init(dev0_, dev1_, (int) (R * E), kPromptChunk * (int) E, err)) return false;
         }
 #endif
 #if defined(BASALT_HIP)
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err,
-                          dev0_, tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr, m_.cache_fp8()))   // DSPARK HOOK
+        std::shared_ptr<SharedPromptState>& shared_slot = m_.shared_prompt_slot();
+        const bool create_shared = !shared_slot;
+        if (create_shared) {
+            auto sp = std::make_shared<SharedPromptState>();
+            sp->dev0 = dev0_;
+            shared_slot = sp;
+        }
+        shared_ = shared_slot;
+        auto rollback_shared = [&]() {
+            if (create_shared) {
+                shared_.reset();
+                shared_slot.reset();
+            }
+        };
+        if (tp2_) {
+            if (create_shared) {
+                if (!shared_->comm.init(dev0_, dev1_, (int) (R * E), kPromptChunk * (int) E, err)) {
+                    rollback_shared();
+                    return false;
+                }
+                shared_->comm_init = true;
+                use_shared_comm_ = true;
+            } else {
+                if (!local_comm_.init(dev0_, dev1_, (int) (R * E), 0, err)) return false;
+                use_shared_comm_ = false;
+            }
+        }
+        const int tap_rows_init = (create_shared && m_.dspark() && !m_.dspark()->df2) ? 512 : kMaxRows;
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), tap_rows_init, m_.flags().diag_dump, err, dev0_,
+                          tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr, m_.cache_fp8())) {   // DSPARK HOOK
+            rollback_shared();
             return false;
+        }
+        own_tap_ = dspark_.tap_base();
+        own_tap_rows_ = dspark_.tap_rows();
         if (tp2_ && opt_tp2_par_launch_) {
             par_launch_.start(dev1_);
             dspark_.set_peer_launcher(&Session::dspark_peer_launch_cb, this);
         }
-        prompt_ = make_prompt(m_, vc_, dspark_, stream_, err, tp2_ ? &comm_ : nullptr, tp2_ ? peer_.stream : nullptr,
-                              tp2_ ? &peer_.vc : nullptr);   // PROMPT HOOK
+        if (create_shared) {
+            if (m_.dspark() != nullptr) {
+                cudaSetDevice(dev0_);
+                const size_t tap_bytes = 4ull * (size_t) kPromptChunk * (size_t) E * sizeof(float);
+                if (cudaMalloc(&shared_->tap, tap_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    rollback_shared();
+                    err = "out of device memory for shared prompt drafter tap";
+                    return false;
+                }
+                cudaMemset(shared_->tap, 0, tap_bytes);
+                shared_->tap_rows = kPromptChunk;
+            }
+            shared_->prompt = make_prompt(m_, vc_, dspark_, stream_, err, tp2_ ? &shared_->comm : nullptr,
+                                          tp2_ ? peer_.stream : nullptr, tp2_ ? &peer_.vc : nullptr);   // PROMPT HOOK
+            if (!shared_->prompt && !err.empty()) {
+                rollback_shared();
+                return false;
+            }
+        }
+        return true;
 #else
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), m_.flags().diag_dump, err,
-                          0, -1, nullptr, m_.cache_fp8()))   // DSPARK HOOK
+        std::shared_ptr<SharedPromptState>& shared_slot = m_.shared_prompt_slot();
+        const bool create_shared = !shared_slot;
+        if (create_shared) {
+            auto sp = std::make_shared<SharedPromptState>();
+            sp->dev0 = dev0_;
+            shared_slot = sp;
+        }
+        shared_ = shared_slot;
+        auto rollback_shared = [&]() {
+            if (create_shared) {
+                shared_.reset();
+                shared_slot.reset();
+            }
+        };
+        const int tap_rows_init = (create_shared && m_.dspark() && !m_.dspark()->df2) ? 512 : kMaxRows;
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), tap_rows_init, m_.flags().diag_dump, err, 0, -1, nullptr,
+                          m_.cache_fp8())) {   // DSPARK HOOK
+            rollback_shared();
             return false;
-        prompt_ = make_prompt(m_, vc_, dspark_, stream_, err);   // PROMPT HOOK
+        }
+        own_tap_ = dspark_.tap_base();
+        own_tap_rows_ = dspark_.tap_rows();
+        if (create_shared) {
+            if (m_.dspark() != nullptr) {
+                const size_t tap_bytes = 4ull * (size_t) kPromptChunk * (size_t) E * sizeof(float);
+                if (cudaMalloc(&shared_->tap, tap_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    rollback_shared();
+                    err = "out of device memory for shared prompt drafter tap";
+                    return false;
+                }
+                cudaMemset(shared_->tap, 0, tap_bytes);
+                shared_->tap_rows = kPromptChunk;
+            }
+            shared_->prompt = make_prompt(m_, vc_, dspark_, stream_, err);   // PROMPT HOOK
+            if (!shared_->prompt && !err.empty()) {
+                rollback_shared();
+                return false;
+            }
+        }
+        return true;
 #endif
-        return prompt_ != nullptr || err.empty();
     }
 
     model::Result prepare() override {
@@ -1277,7 +1394,19 @@ public:
                 return {model::Status::Error, "inkling2: " + err};
         }
 #endif
-        if (prompt_) prompt_->prepare();
+        if (shared_ && shared_->prompt) {
+            std::lock_guard<std::mutex> lk(shared_->mu);
+            if (!shared_->prepared) {
+#if defined(BASALT_HIP)
+                shared_->prompt->rebind(vc_, dspark_, stream_, tp2_ ? &shared_->comm : nullptr,
+                                        tp2_ ? peer_.stream : nullptr, tp2_ ? &peer_.vc : nullptr);
+#else
+                shared_->prompt->rebind(vc_, dspark_, stream_);
+#endif
+                shared_->prompt->prepare();
+                shared_->prepared = true;
+            }
+        }
         return {};
     }
 
@@ -1334,6 +1463,7 @@ public:
             head_rows_ = head;
             head_pruned_ = (mode != 0 && head > 0);
             head_mode_last_ = mode;
+            batch_logits_ = nullptr;
             if (!want) {
                 synced0 = false;
                 continue;
@@ -1505,15 +1635,12 @@ public:
                 ss[i]->head_rows_ = head_i;
                 ss[i]->head_pruned_ = (head_mode != 0 && head_i > 0);
                 ss[i]->head_mode_last_ = head_mode;
-                if (head_i <= 0) continue;
-                const int src_row0 = off_of[i] + t_of[i] - head_i;
-                if (!(i == 0 && src_row0 == 0)) {
-                    if (cudaMemcpyAsync(ss[i]->logits_, ss[0]->logits_ + (size_t) src_row0 * g_.n_vocab,
-                                        (size_t) head_i * g_.n_vocab * 4, cudaMemcpyDeviceToDevice,
-                                        ss[0]->stream_) != cudaSuccess) {
-                        return {model::Status::Error, "inkling2: copying batch logits failed"};
-                    }
+                if (head_i <= 0) {
+                    ss[i]->batch_logits_ = nullptr;
+                    continue;
                 }
+                const int src_row0 = off_of[i] + t_of[i] - head_i;
+                ss[i]->batch_logits_ = ss[0]->logits_ + (size_t) src_row0 * g_.n_vocab;
 #if defined(BASALT_HIP)
                 if (head_mode != 0 && !(i == 0 && src_row0 == 0)) {
                     cudaMemcpyAsync(ss[i]->head_xq_,
@@ -1540,7 +1667,7 @@ public:
                 if (!ss[i]->pick(reqs[i], hist_row0, head_i, err, ss[0]->stream_, false))
                     return {model::Status::Error, "inkling2: " + err};
                 if (reqs[i].logits) {
-                    if (cudaMemcpyAsync(reqs[i].logits, ss[i]->logits_ + (size_t) (head_i - 1) * g_.n_vocab,
+                    if (cudaMemcpyAsync(reqs[i].logits, ss[i]->active_logits() + (size_t) (head_i - 1) * g_.n_vocab,
                                         (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost,
                                         ss[0]->stream_) != cudaSuccess) {
                         return {model::Status::Error, "inkling2: reading batch logits failed"};
@@ -1552,6 +1679,7 @@ public:
                 ss[i]->head_rows_ = 0;
                 ss[i]->head_pruned_ = false;
                 ss[i]->head_mode_last_ = 0;
+                ss[i]->batch_logits_ = nullptr;
             }
         }
         const cudaError_t e0 = cudaStreamSynchronize(ss[0]->stream_);
@@ -1581,7 +1709,23 @@ public:
         if (r.pos == 0) restart_positions(r.n_tokens);
         if (std::string e; !ensure_positions(r.pos + r.n_tokens, e)) return {model::Status::Refused, "inkling2: " + e};
         hist_.resize((size_t) r.pos);
-        if (prompt_ && r.n_tokens > 16) return prompt_->read(r, hist_);   // PROMPT HOOK
+        if (shared_ && shared_->prompt && r.n_tokens > 16) {   // PROMPT HOOK
+            std::lock_guard<std::mutex> lk(shared_->mu);
+            struct TapGuard {
+                DsparkHook& ds;
+                float* tap;
+                int rows;
+                ~TapGuard() { ds.use_tap(tap, rows); }
+            } tap_guard{dspark_, own_tap_, own_tap_rows_};
+            if (shared_->tap) dspark_.use_tap(shared_->tap, shared_->tap_rows);
+#if defined(BASALT_HIP)
+            shared_->prompt->rebind(vc_, dspark_, stream_, tp2_ ? &shared_->comm : nullptr,
+                                    tp2_ ? peer_.stream : nullptr, tp2_ ? &peer_.vc : nullptr);
+#else
+            shared_->prompt->rebind(vc_, dspark_, stream_);
+#endif
+            return shared_->prompt->read(r, hist_);
+        }
         std::string err;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxRows) {
             if (r.stop && r.stop()) break;
@@ -1629,7 +1773,23 @@ public:
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
         if (std::string e; !ensure_positions(pos + n_rows, e)) return {model::Status::Refused, "inkling2: " + e};
         hist_.resize((size_t) pos);
-        if (prompt_ && n_rows > 16) return prompt_->read_rows(rows, n_rows, pos, g_.image_token, hist_);
+        if (shared_ && shared_->prompt && n_rows > 16) {
+            std::lock_guard<std::mutex> lk(shared_->mu);
+            struct TapGuard {
+                DsparkHook& ds;
+                float* tap;
+                int rows;
+                ~TapGuard() { ds.use_tap(tap, rows); }
+            } tap_guard{dspark_, own_tap_, own_tap_rows_};
+            if (shared_->tap) dspark_.use_tap(shared_->tap, shared_->tap_rows);
+#if defined(BASALT_HIP)
+            shared_->prompt->rebind(vc_, dspark_, stream_, tp2_ ? &shared_->comm : nullptr,
+                                    tp2_ ? peer_.stream : nullptr, tp2_ ? &peer_.vc : nullptr);
+#else
+            shared_->prompt->rebind(vc_, dspark_, stream_);
+#endif
+            return shared_->prompt->read_rows(rows, n_rows, pos, g_.image_token, hist_);
+        }
         std::string err;
         for (int at = 0; at < n_rows; at += kMaxRows) {
             const int n = std::min(kMaxRows, n_rows - at);
@@ -1673,7 +1833,7 @@ public:
                 }
             } else {
                 q8_0_mmvq_chunked(m_.head(), head_xq_, logits_p0_, E, (int) m_.head_v0(), head_rows_, stream_);
-                comm_.head_store_rank0(logits_p0_, logits_, head_rows_, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
+                comm().head_store_rank0(logits_p0_, logits_, head_rows_, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
                                        stream_);
             }
             cudaSetDevice(dev1_);
@@ -1687,16 +1847,16 @@ public:
                                                       (int) m_.head_v1(), head_rows_, g_.logit_softcap, g_.n_vocab,
                                                       (int) m_.head_v0(), peer_.stream);
                 }
-                comm_.head_signal_rank1(logits_, head_rows_, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
+                comm().head_signal_rank1(logits_, head_rows_, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
                                         peer_.stream);
             } else {
                 q8_0_mmvq_chunked(m_.head_peer(), peer_.head_xq, peer_.logits_p1, E, (int) m_.head_v1(), head_rows_,
                                   peer_.stream);
-                comm_.head_push_rank1(peer_.logits_p1, logits_, head_rows_, (int) m_.head_v0(), (int) m_.head_v1(),
+                comm().head_push_rank1(peer_.logits_p1, logits_, head_rows_, (int) m_.head_v0(), (int) m_.head_v1(),
                                       g_.n_vocab, g_.logit_softcap, peer_.stream);
             }
             cudaSetDevice(dev0_);
-            comm_.head_wait_rank0(stream_);
+            comm().head_wait_rank0(stream_);
         } else {
             if (opt_soa_head_ && m_.head_q8_soa() != nullptr) {
                 q8_soa_head_scatter_decode_hip(m_.head_q8_soa(), head_xq_, logits_, E, g_.n_vocab, head_rows_,
@@ -1723,6 +1883,7 @@ public:
 #endif
         head_pruned_ = false;
         head_mode_last_ = 0;
+        batch_logits_ = nullptr;
         return true;
     }
 
@@ -1735,7 +1896,7 @@ public:
         bk::SamplerParams sp = sampling_;
         sp.logit_bias = d_mask_;
         sp.counter += (uint64_t) row;
-        bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
+        bk::sample_tokens(active_logits() + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 32, stream_);
         int32_t t = 0;
         if (cudaMemcpyAsync(&t, pick_ + 32, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -1762,7 +1923,7 @@ public:
         int32_t* d_dummy = pick_ + 64;
         if (cudaMemcpyAsync(d_query, query_tokens, (size_t) n * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
             return {model::Status::Error, "inkling2: uploading draft_probs tokens failed"};
-        bk::sample_tokens_probe(logits_, n, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
+        bk::sample_tokens_probe(active_logits(), n, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
                                 d_dummy, d_query, n, d_qprob_, stream_);
         if (cudaMemcpyAsync(out_probs, d_qprob_, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -1776,7 +1937,7 @@ public:
         float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
         int32_t* d_pick = pick_ + 16;
         cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
-        bk::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, lp_, stream_);
+        bk::row_logprobs(active_logits() + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, lp_, stream_);
         if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "inkling2: the log probabilities failed"};
@@ -1786,7 +1947,7 @@ public:
     model::Result copy_logits(int row, float* out) override {
         if (row < 0 || row >= head_rows_) return {model::Status::Error, "inkling2: no logits for that row"};
         if (std::string e; !recompute_full_head_if_pruned(e)) return {model::Status::Error, "inkling2: " + e};
-        if (cudaMemcpy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        if (cudaMemcpy(out, active_logits() + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "inkling2: copying the logits failed"};
         return {};
     }
@@ -2877,7 +3038,7 @@ private:
         if (use_fp8_out) {
             Fp8OutDirectPush push;
             if (use_direct_push) {
-                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(bc.rank, total);
+                const Tp2Comm::DirectPushTargets dt = comm().direct_push_targets(bc.rank, total);
                 push.enabled = true;
                 for (int s = 0; s < 4; ++s) push.peer_slots[s] = dt.peer_pa1_in[s];
                 push.seq_d = dt.pa1_seq_d;
@@ -2889,7 +3050,7 @@ private:
         } else if (use_soa_out) {
             Q8SoaOutDirectPush push;
             if (use_direct_push) {
-                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(bc.rank, total);
+                const Tp2Comm::DirectPushTargets dt = comm().direct_push_targets(bc.rank, total);
                 push.enabled = true;
                 for (int s = 0; s < 4; ++s) {
                     push.peer_pa1_in[s] = dt.peer_pa1_in[s];
@@ -2904,7 +3065,7 @@ private:
         } else {
             q8_0_mmvq_chunked(w.out, bc.xo, bc.o, out_w, E, total, bc.stream);
         }
-        if (is_tp2 && total > kDecodeRows) comm_.allreduce_decode(bc.rank, bc.o, bc.o, total * E, bc.stream);
+        if (is_tp2 && total > kDecodeRows) comm().allreduce_decode(bc.rank, bc.o, bc.o, total * E, bc.stream);
         return use_direct_push;
 #else
         q8_0_mmvq_chunked(w.out, bc.xo, bc.o, out_w, E, total, bc.stream);
@@ -2994,7 +3155,7 @@ private:
             pa.q8 = use_fp8_moe ? nullptr : bc.xq[0];
             pa.norm_out = bc.nrm;
             if (msgs) pa.mix_out = bc.mix;
-            comm_.allreduce_post_attn_batch(bc.rank, pa, br, total, bc.stream, out_already_pushed,
+            comm().allreduce_post_attn_batch(bc.rank, pa, br, total, bc.stream, out_already_pushed,
                                             fuse_pa_router ? &rf : nullptr);
         } else
 #endif
@@ -3125,13 +3286,13 @@ private:
                         br.row_in_slot[off + t] = (uint8_t) t;
                     }
                 }
-                comm_.allreduce_moe_postconv_batch(bc.rank, bc.ex_rows, bc.rw, bc.ids, br, total, g_.n_used,
+                comm().allreduce_moe_postconv_batch(bc.rank, bc.ex_rows, bc.rw, bc.ids, br, total, g_.n_used,
                                                    bc.pos_d, w.ffn_post_conv, bc.resid, out,
                                                    (bc.rank == 0) ? tap : nullptr, bc.stream, owner_mask);
                 return;
             }
             moe_combine_ep2(bc.ex_rows, bc.rw, bc.ids, total, g_.n_used, bc.rank, bc.moe_part, bc.stream, owner_mask);
-            comm_.allreduce_decode(bc.rank, bc.moe_part, bc.moe_part, total * E, bc.stream);
+            comm().allreduce_decode(bc.rank, bc.moe_part, bc.moe_part, total * E, bc.stream);
             for (int i = 0; i < n; ++i) {
                 const int off = off_of[i];
                 const VisitCache& ci = (*bc.slot_vc[i])[(size_t) v.slot];
@@ -3287,7 +3448,7 @@ private:
                             ss[i]->dspark_.commit_from(taps, pos_d_ + off_of[i], t_of[i], stream_);
                         }
                     }
-                    if (head > 0) comm_.head_wait_rank0(stream_);
+                    if (head > 0) comm().head_wait_rank0(stream_);
                 }
             } else if (head > 0) {
                 tp2_final_head_rank1(total, head, /*skip_head_mix=*/false, head_mode, head_top_k);
@@ -3486,7 +3647,7 @@ private:
                         cudaSetDevice(dev1_);
                         tp2_final_head_rank1(total, head, /*skip_head_mix=*/false, head_mode, head_top_k);
                         cudaSetDevice(dev0_);
-                        comm_.head_wait_rank0(stream_);
+                        comm().head_wait_rank0(stream_);
                     }
                 }
             };
@@ -3885,7 +4046,7 @@ private:
         if (use_fp8_out) {
             Fp8OutDirectPush push;
             if (use_direct_push) {
-                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(rc.rank, rows);
+                const Tp2Comm::DirectPushTargets dt = comm().direct_push_targets(rc.rank, rows);
                 push.enabled = true;
                 for (int s = 0; s < 4; ++s) push.peer_slots[s] = dt.peer_pa1_in[s];
                 push.seq_d = dt.pa1_seq_d;
@@ -3897,7 +4058,7 @@ private:
         } else if (use_soa_out) {
             Q8SoaOutDirectPush push;
             if (use_direct_push) {
-                const Tp2Comm::DirectPushTargets dt = comm_.direct_push_targets(rc.rank, rows);
+                const Tp2Comm::DirectPushTargets dt = comm().direct_push_targets(rc.rank, rows);
                 push.enabled = true;
                 for (int s = 0; s < 4; ++s) {
                     push.peer_pa1_in[s] = dt.peer_pa1_in[s];
@@ -3912,7 +4073,7 @@ private:
         } else {
             q8_0_mmvq_chunked(w.out, rc.xo, rc.o, kOutH, E, rows, rc.stream);
         }
-        if (rows > kDecodeRows) comm_.allreduce_decode(rc.rank, rc.o, rc.o, rows * E, rc.stream);
+        if (rows > kDecodeRows) comm().allreduce_decode(rc.rank, rc.o, rc.o, rows * E, rc.stream);
         return use_direct_push;
     }
 
@@ -3977,8 +4138,8 @@ private:
         pa.norm_out = rc.nrm;
         if (msgs) pa.mix_out = rc.mix;
         const RouterFuseArgs* pa_rf = fuse_pa_router ? &rf : nullptr;
-        if (rows == 1) comm_.allreduce_post_attn_1row(rc.rank, pa, rc.stream, out_already_pushed, pa_rf);
-        else if (rows <= kDecodeRows) comm_.allreduce_post_attn_mrow(rc.rank, pa, rows, rc.stream, out_already_pushed, pa_rf);
+        if (rows == 1) comm().allreduce_post_attn_1row(rc.rank, pa, rc.stream, out_already_pushed, pa_rf);
+        else if (rows <= kDecodeRows) comm().allreduce_post_attn_mrow(rc.rank, pa, rows, rc.stream, out_already_pushed, pa_rf);
         else post_attn(pa, rows, rc.stream);
         if (msgs) {
             CtrlArgs ca;
@@ -4098,11 +4259,11 @@ private:
         const VisitCache& c = (*rc.vc)[(size_t) v.slot];
         const uint32_t* owner_mask = (m_.tp2_replicated_experts() || m_.tp2_asym_experts()) ? rc.ex_owner : nullptr;
         if (next_mn != nullptr && next_n_out >= 1 && next_n_out <= 3) {
-            comm_.allreduce_moe_postconv_mix_norm_decode(
+            comm().allreduce_moe_postconv_mix_norm_decode(
                 rc.rank, rc.ex_rows, rc.rw, rc.ids, rows, g_.n_used, rc.pos_d, w.ffn_post_conv, c.m_ring, rc.resid,
                 out, tap, *next_mn, next_n_out, rc.stream, owner_mask);
         } else {
-            comm_.allreduce_moe_postconv_decode(rc.rank, rc.ex_rows, rc.rw, rc.ids, rows, g_.n_used, rc.pos_d,
+            comm().allreduce_moe_postconv_decode(rc.rank, rc.ex_rows, rc.rw, rc.ids, rows, g_.n_used, rc.pos_d,
                                                 w.ffn_post_conv, c.m_ring, rc.resid, out, tap, rc.stream,
                                                 owner_mask);
         }
@@ -4150,7 +4311,7 @@ private:
                 }
             } else {
                 q8_0_mmvq_chunked(m_.head(), x_head, logits_p0_, E, (int) m_.head_v0(), head, stream_);
-                comm_.head_store_rank0(logits_p0_, logits_, head, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
+                comm().head_store_rank0(logits_p0_, logits_, head, (int) m_.head_v0(), g_.n_vocab, g_.logit_softcap,
                                        stream_);
             }
         }
@@ -4183,13 +4344,13 @@ private:
                                           (int) m_.head_v1(), head, head_top_k, opt_flash_screen_margin_,
                                           g_.logit_softcap, g_.n_vocab, (int) m_.head_v0(), peer_.head_scr,
                                           peer_.stream);
-            comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
+            comm().head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
         } else if (head_mode == 1 && m_.head_peer_q8_p() != nullptr && m_.head_peer_q8_soa() != nullptr &&
                    peer_.head_scr != nullptr) {
             q8_soa_head_two_stage_decode_hip(m_.head_peer_q8_p(), m_.head_peer_q8_soa(), x_head, logits_, E,
                                              (int) m_.head_v1(), head, head_top_k, g_.logit_softcap, g_.n_vocab,
                                              (int) m_.head_v0(), peer_.head_scr, peer_.stream);
-            comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
+            comm().head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
         } else if (opt_tp2_head_fuse_scatter_) {
             if (opt_soa_head_ && head <= opt_soa_dense_max_t_ && m_.head_peer_q8_soa() != nullptr) {
                 q8_soa_head_scatter_decode_hip(
@@ -4200,10 +4361,10 @@ private:
                     m_.head_peer(), x_head, logits_, E, (int) m_.head_v1(), head, g_.logit_softcap, g_.n_vocab,
                     (int) m_.head_v0(), peer_.stream);
             }
-            comm_.head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
+            comm().head_signal_rank1(logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab, peer_.stream);
         } else {
             q8_0_mmvq_chunked(m_.head_peer(), x_head, peer_.logits_p1, E, (int) m_.head_v1(), head, peer_.stream);
-            comm_.head_push_rank1(peer_.logits_p1, logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
+            comm().head_push_rank1(peer_.logits_p1, logits_, head, (int) m_.head_v0(), (int) m_.head_v1(), g_.n_vocab,
                                   g_.logit_softcap, peer_.stream);
         }
     }
@@ -4305,7 +4466,7 @@ private:
             cudaSetDevice(dev1_);
             tp2_final_head_rank1(rows, head, fused_final_head1, head_mode, head_top_k);
             cudaSetDevice(dev0_);
-            comm_.head_wait_rank0(stream_);
+            comm().head_wait_rank0(stream_);
         }
         cudaSetDevice(dev0_);
     }
@@ -4361,7 +4522,7 @@ private:
             if (head <= 0 && !tapped) return;
             tp2_final_head_rank0_pre(rows, head, tapped, fused_final_head, /*commit_dspark=*/true, head_mode,
                                      head_top_k);
-            if (head > 0) comm_.head_wait_rank0(stream_);
+            if (head > 0) comm().head_wait_rank0(stream_);
         } else {
             tp2_final_head_rank1(rows, head, fused_final_head, head_mode, head_top_k);
         }
@@ -4586,7 +4747,7 @@ private:
             cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
         }
         sampling_ = sp;
-        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+        bk::sample_tokens(active_logits(), rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
         picks_.assign((size_t) rows, 0);
         if (cudaMemcpyAsync(picks_.data(), pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
             (sync && cudaStreamSynchronize(st) != cudaSuccess)) {
@@ -4682,7 +4843,9 @@ private:
     void* head_scr_ = nullptr;
     void* head_xq_ = nullptr;
     ParPeerLaunch par_launch_;
-    Tp2Comm comm_;
+    Tp2Comm local_comm_;
+    bool use_shared_comm_ = false;
+    Tp2Comm& comm() { return use_shared_comm_ ? shared_->comm : local_comm_; }
     PeerState peer_;
     cudaEvent_t draft_ev1_ = nullptr;
     float* xo_f32_ = nullptr;
@@ -4702,7 +4865,9 @@ private:
     int opt_batch_rows_ = kMaxRows;
     float* d_qprob_ = nullptr;
     std::vector<VisitCache> vc_;
-    std::unique_ptr<PromptRunner> prompt_;   // PROMPT HOOK
+    std::shared_ptr<SharedPromptState> shared_;
+    float* own_tap_ = nullptr;
+    int own_tap_rows_ = 0;
     DsparkHook dspark_;                      // DSPARK HOOK
     std::unique_ptr<Dflash2Batch> df2_batch_;
     Walk walk_;
@@ -4760,9 +4925,12 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     bk::SamplerParams sampling_;
+    float* active_logits() const { return batch_logits_ ? batch_logits_ : logits_; }
+
     int head_rows_ = 0;
     bool head_pruned_ = false;
     int head_mode_last_ = 0;
+    float* batch_logits_ = nullptr;
 };
 
 }  // namespace

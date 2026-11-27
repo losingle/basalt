@@ -288,7 +288,7 @@ bool Runtime::batch_round() {
     for (int i = 0; i < n_act; ++i) max_pos = std::max(max_pos, bs[(size_t) act[(size_t) i]].p);
     const int spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
     const int row_cap = std::min(cap, std::max(n_act, spec_cap));
-    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 4 : row_cap;
+    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 3 ? 4 : n_act == 2 ? 8 : row_cap;
     const int per_slot_cap = std::min(row_cap, slot_cap_by_n);
     std::vector<SlotWin> wins(act.size());
     std::vector<int> rows(act.size());

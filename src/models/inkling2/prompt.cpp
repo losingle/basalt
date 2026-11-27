@@ -181,8 +181,8 @@ public:
            cudaStream_t peer_s, const std::vector<VisitCache>* peer_vc)
         : m_(m),
           g_(m.geo()),
-          vc_(vc),
-          ds_(ds),
+          vc_(&vc),
+          ds_(&ds),
           stream_(s),
           tp2_(m.tp2() && comm && peer_s && peer_vc),
           dev0_(m.device()),
@@ -272,7 +272,7 @@ public:
     }
 #else
     Prompt(InklingModel& m, const std::vector<VisitCache>& vc, DsparkHook& ds, cudaStream_t s)
-        : m_(m), g_(m.geo()), vc_(vc), ds_(ds), stream_(s), dev0_(m.device()) {}
+        : m_(m), g_(m.geo()), vc_(&vc), ds_(&ds), stream_(s), dev0_(m.device()) {}
 #endif
     ~Prompt() override {
         cudaSetDevice(dev0_);
@@ -461,6 +461,25 @@ public:
 #endif
     }
 
+    void rebind(const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream,
+                Tp2Comm* comm = nullptr, void* peer_stream = nullptr,
+                const std::vector<VisitCache>* peer_caches = nullptr) override {
+        vc_ = &caches;
+        ds_ = &dspark;
+        stream_ = static_cast<cudaStream_t>(stream);
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            if (comm) comm_ = comm;
+            if (peer_stream) peer_stream_ = static_cast<cudaStream_t>(peer_stream);
+            if (peer_caches) peer_vc_ = peer_caches;
+        }
+#else
+        (void) comm;
+        (void) peer_stream;
+        (void) peer_caches;
+#endif
+    }
+
     model::Result read(const model::PrefillRequest& r, std::vector<int32_t>& hist) override {
         return run(r.tokens, nullptr, r.n_tokens, r.pos, r, hist, 0);
     }
@@ -495,7 +514,7 @@ private:
             if (!chunk(tokens ? tokens + t0 : nullptr, emb ? emb + (size_t) t0 * g_.n_embd : nullptr, rows, pos + t0,
                        pos + n, err))
                 return {model::Status::Error, "inkling2: " + err};
-            ds_.note(pos + t0, rows);
+            ds_->note(pos + t0, rows);
             if (tokens) hist.insert(hist.end(), tokens + t0, tokens + t0 + rows);
             else hist.insert(hist.end(), (size_t) rows, pad);
             cudaEventRecord(done_[k % 2], stream_);
@@ -562,18 +581,18 @@ private:
         }
 #endif
         for (const Step& s : walk_.steps) {
-            if (const int k = ds_.slot_of_visit(s.visit); k >= 0)   // the drafter's features: the visit's input rows
-                cudaMemcpyAsync(ds_.tap(k), buf(s.hid), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+            if (const int k = ds_->slot_of_visit(s.visit); k >= 0)   // the drafter's features: the visit's input rows
+                cudaMemcpyAsync(ds_->tap(k), buf(s.hid), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
             layer(s, rows, pos0);
         }
-        if (ds_.on()) {   // and every row's final normed state, then the rows' context keys and values
+        if (ds_->on()) {   // and every row's final normed state, then the rows' context keys and values
             MixStates st;
             for (int i = 0; i < walk_.n_blocks; ++i) st.s[st.n++] = buf(walk_.blocks[i]);
             st.s[st.n++] = buf(walk_.final_hid);
             attnres_mix(st, m_.output_query(), 1, rows, 1e-6f, b_.mix, (int64_t) rows * E, stream_);
-            bk::rms_norm_rows(b_.mix, m_.output_norm(), rows, E, g_.rms_eps, ds_.tap(kDsTargets - 1), stream_);
+            bk::rms_norm_rows(b_.mix, m_.output_norm(), rows, E, g_.rms_eps, ds_->tap(kDsTargets - 1), stream_);
 #if defined(BASALT_HIP)
-            if (ds_.is_dflash2()) {
+            if (ds_->is_dflash2()) {
                 DsparkHook::PromptScratch ps;
                 ps.mix = b_.mix;
                 ps.kb = b_.yk;
@@ -582,13 +601,13 @@ private:
                 ps.pos3 = reinterpret_cast<int32_t*>(b_.rlog);
                 ps.bounds = b_.dbounds;
                 ps.ident = b_.ident;
-                ds_.commit_prompt(b_.pos, rows, mmq_, ps, stream_, pos0, prompt_end);
+                ds_->commit_prompt(b_.pos, rows, mmq_, ps, stream_, pos0, prompt_end);
             } else {
-                ds_.commit_prompt(b_.pos, pos0, rows, 0, prompt_end, stream_);
+                ds_->commit_prompt(b_.pos, pos0, rows, 0, prompt_end, stream_);
             }
 #else
             (void) prompt_end;
-            ds_.commit(b_.pos, rows, stream_);
+            ds_->commit(b_.pos, rows, stream_);
 #endif
         }
         const cudaError_t e0 = cudaGetLastError();
@@ -656,7 +675,7 @@ private:
         if (tp2_) {
             const LayerWeights& w0 = m_.layer(l);
             const LayerWeights& w1 = m_.peer_layer(l);
-            const VisitCache& c0 = vc_[(size_t) v.slot];
+            const VisitCache& c0 = (*vc_)[(size_t) v.slot];
             const VisitCache& c1 = (*peer_vc_)[(size_t) v.slot];
             const int kvh = kKvHeads / 2;
             cudaSetDevice(dev0_);
@@ -699,7 +718,7 @@ private:
         }
 #endif
         const LayerWeights& w = m_.layer(l);
-        const VisitCache& c = vc_[(size_t) v.slot];
+        const VisitCache& c = (*vc_)[(size_t) v.slot];
         layer_phase_a(b_, mmq_, w, c, s, l, rows, pos0, kKvHeads, stream_);
         layer_phase_b(b_, mmq_, w, c, s, l, rows, -1, stream_);
         post_conv(b_.moe, b_.pos, w.ffn_post_conv, c.m_ring, b_.resid, rows, buf(b_, s.out), stream_);
@@ -752,7 +771,7 @@ private:
         }
 
         // Identify visit slots owned by Stage 0 vs Stage 1 (note: walk slots in Inkling2 are unique per visit!).
-        const int num_slots = (int) vc_.size();
+        const int num_slots = (int) vc_->size();
         pp_slot_stage0_.assign((size_t) num_slots, false);
         pp_slot_stage1_.assign((size_t) num_slots, false);
         pp_s1_slot_last_si_.assign((size_t) num_slots, -1);
@@ -773,9 +792,9 @@ private:
 
         // Record which DSpark tap slots are captured in Stage 1 (plus kDsTargets - 1 which is always Stage 1 output).
         pp_s1_ds_slots_.clear();
-        if (ds_.on()) {
+        if (ds_->on()) {
             for (int si = pp_cut_; si < total_steps; ++si) {
-                const int dk = ds_.slot_of_visit(walk_.steps[(size_t) si].visit);
+                const int dk = ds_->slot_of_visit(walk_.steps[(size_t) si].visit);
                 if (dk >= 0) pp_s1_ds_slots_.push_back(dk);
             }
             pp_s1_ds_slots_.push_back(kDsTargets - 1);
@@ -785,7 +804,7 @@ private:
         const size_t half_kvh = kKvHeads / 2;
         uint64_t need0 = 0, need1 = 0;
         for (int slot = 0; slot < num_slots; ++slot) {
-            const VisitCache& c = vc_[(size_t) slot];
+            const VisitCache& c = (*vc_)[(size_t) slot];
             const uint64_t kv_bytes = (uint64_t) c.cap * half_kvh * kHeadDim * elem;
             const uint64_t ring_bytes = (uint64_t) kConvRing * half_kvh * kHeadDim * sizeof(float);
             const uint64_t tot = 2ull * (kv_bytes + ring_bytes);
@@ -836,7 +855,7 @@ private:
         pp_ds_dbounds_ = static_cast<int32_t*>(alloc0(2u * sizeof(int32_t)));
         for (int slot = 0; slot < num_slots && ok; ++slot) {
             if (!pp_slot_stage0_[(size_t) slot]) continue;
-            const VisitCache& c = vc_[(size_t) slot];
+            const VisitCache& c = (*vc_)[(size_t) slot];
             VisitCache& sc = pp_vc0_[(size_t) slot];
             sc.cap = c.cap;
             sc.ring = c.ring;
@@ -1019,7 +1038,7 @@ private:
         const size_t half_kvh = kKvHeads / 2;
         const size_t cell_bytes = half_kvh * kHeadDim * elem;
         const size_t kv_ring_bytes = (size_t) kConvRing * half_kvh * kHeadDim * sizeof(float);
-        const int num_slots = (int) vc_.size();
+        const int num_slots = (int) vc_->size();
 
         cudaSetDevice(dev0_);
         cudaStreamSynchronize(stream_);
@@ -1047,7 +1066,7 @@ private:
         cudaSetDevice(dev1_);
         for (int slot = 0; slot < num_slots; ++slot) {
             if (!pp_slot_stage1_[(size_t) slot]) continue;
-            const VisitCache& local_c = vc_[(size_t) slot];
+            const VisitCache& local_c = (*vc_)[(size_t) slot];
             const VisitCache& sh = pp_vc1_[(size_t) slot];
             if (local_c.ring) {
                 const int64_t swa_keep = std::min<int64_t>(pos, (int64_t) g_.window + 16);
@@ -1070,13 +1089,13 @@ private:
 
     void pp_push_s1_slots_range(int si_lo, int si_hi, int64_t end_pos, int64_t swa_keep,
                                 size_t cell_bytes, size_t kv_ring_bytes, size_t am_ring_bytes) {
-        const int num_slots = (int) vc_.size();
+        const int num_slots = (int) vc_->size();
         for (int slot = 0; slot < num_slots; ++slot) {
             if (!pp_slot_stage1_[(size_t) slot]) continue;
             const int last_si = pp_s1_slot_last_si_[(size_t) slot];
             if (last_si < si_lo || last_si > si_hi) continue;
             const VisitCache& peer_c = (*peer_vc_)[(size_t) slot];
-            const VisitCache& local_c = vc_[(size_t) slot];
+            const VisitCache& local_c = (*vc_)[(size_t) slot];
             const VisitCache& sh = pp_vc1_[(size_t) slot];
             if (sh.ring) {
                 pp_copy_wrapped_swa(local_c.k, dev0_, sh.k, dev1_, sh.cap, end_pos, swa_keep, cell_bytes, p2p_s1_);
@@ -1098,14 +1117,14 @@ private:
         const size_t kv_ring_bytes = (size_t) kConvRing * half_kvh * kHeadDim * sizeof(float);
         const size_t am_ring_bytes = (size_t) kConvRing * (size_t) g_.n_embd * sizeof(float);
         const int64_t swa_keep = std::min<int64_t>(end_pos, (int64_t) g_.window + kDecodeRows);
-        const int num_slots = (int) vc_.size();
+        const int num_slots = (int) vc_->size();
 
         cudaSetDevice(dev0_);
         if (last_s0) cudaStreamWaitEvent(p2p_s0_, last_s0, 0);
         for (int slot = 0; slot < num_slots; ++slot) {
             if (!pp_slot_stage0_[(size_t) slot]) continue;
             const VisitCache& peer_c = (*peer_vc_)[(size_t) slot];
-            const VisitCache& local_c = vc_[(size_t) slot];
+            const VisitCache& local_c = (*vc_)[(size_t) slot];
             const VisitCache& sh = pp_vc0_[(size_t) slot];
             if (sh.ring) {
                 pp_copy_wrapped_swa(peer_c.k, dev1_, sh.k, dev0_, sh.cap, end_pos, swa_keep, cell_bytes, p2p_s0_);
@@ -1153,7 +1172,7 @@ private:
         for (int i = 0; i < s.n_blocks; ++i) blocks[i] = pp_buf(b, s.blocks[i], slot_idx);
         int32_t* pos_ptr = pp_pos(b, slot_idx);
 
-        const int num_slots = (int) vc_.size();
+        const int num_slots = (int) vc_->size();
         const int prof_idx = prof_chunk;
         const bool rec_buckets = prof_on_ && prof_level_ >= 2 && prof_idx == prof_target_chunk_;
         auto btick = [&](int bkt, double& dst_ms) { (void) bkt; (void) dst_ms; };
@@ -1463,15 +1482,15 @@ private:
             for (int si = 0; si < pp_cut_; ++si) {
                 const Step& stp = walk_.steps[(size_t) si];
                 const Visit& v = g_.visits[(size_t) stp.visit];
-                if (const int dk = ds_.slot_of_visit(stp.visit); dk >= 0) {
-                    if (ds_.on() && ds_armed[(size_t) s] && !ds_waited) {
+                if (const int dk = ds_->slot_of_visit(stp.visit); dk >= 0) {
+                    if (ds_->on() && ds_armed[(size_t) s] && !ds_waited) {
                         cudaStreamWaitEvent(stream_, ev_ds_done_[s], 0);
                         ds_waited = true;
                     }
-                    cudaMemcpyAsync(ds_.tap(dk) + (size_t) s * kPpMaxChunk * E, pp_buf(b_, stp.hid, s),
+                    cudaMemcpyAsync(ds_->tap(dk) + (size_t) s * kPpMaxChunk * E, pp_buf(b_, stp.hid, s),
                                     (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
                 }
-                const VisitCache& c = vc_[(size_t) v.slot];
+                const VisitCache& c = (*vc_)[(size_t) v.slot];
                 layer_pp2_visit(b_, mmq_, m_.layer(v.layer), c, pp_vc0_[(size_t) v.slot], c.a_ring, c.m_ring, stp,
                                 v.layer, rows, pos0, s, stream_, 0, pc);
                 const int out_id = (int) stp.out;
@@ -1502,7 +1521,7 @@ private:
             cudaEventRecord(ev_act_sent_[s], p2p_s0_);
             act_armed[(size_t) s] = true;
             if (pc >= 0) cudaEventRecord(prof_ev0_[pc][3], p2p_s0_);
-            for (int slot = 0; slot < (int) vc_.size(); ++slot) {
+            for (int slot = 0; slot < (int) vc_->size(); ++slot) {
                 if (!pp_slot_stage0_[(size_t) slot]) continue;
                 const VisitCache& peer_c = (*peer_vc_)[(size_t) slot];
                 if (peer_c.ring) continue;
@@ -1529,12 +1548,12 @@ private:
                 bk::rms_norm_rows(b1_.mix, m_.embed_norm_peer(), rows, E, g_.rms_eps, x1, peer_stream_);
             }
             cudaStreamWaitEvent(peer_stream_, ev_act_sent_[s], 0);
-            if (ds_.on() && tap_armed[(size_t) s]) cudaStreamWaitEvent(peer_stream_, ev_tap_sent_[s], 0);
+            if (ds_->on() && tap_armed[(size_t) s]) cudaStreamWaitEvent(peer_stream_, ev_tap_sent_[s], 0);
             if (pc >= 0) cudaEventRecord(prof_ev1_[pc][1], peer_stream_);
             for (int si = pp_cut_; si < total_steps; ++si) {
                 const Step& stp = walk_.steps[(size_t) si];
                 const Visit& v = g_.visits[(size_t) stp.visit];
-                if (const int dk = ds_.slot_of_visit(stp.visit); dk >= 0) {
+                if (const int dk = ds_->slot_of_visit(stp.visit); dk >= 0) {
                     cudaMemcpyAsync(pp_ds_s1_tmp_[s][(size_t) dk], pp_buf(b1_, stp.hid, s), (size_t) rows * E * 4,
                                     cudaMemcpyDeviceToDevice, peer_stream_);
                 }
@@ -1555,7 +1574,7 @@ private:
                     s1_synced_through = si;
                 }
             }
-            if (ds_.on()) {
+            if (ds_->on()) {
                 MixStates st;
                 for (int i = 0; i < walk_.n_blocks; ++i) st.s[st.n++] = pp_buf(b1_, walk_.blocks[i], s);
                 st.s[st.n++] = pp_buf(b1_, walk_.final_hid, s);
@@ -1571,16 +1590,16 @@ private:
 
             // --- GPU 1 P2P push: Stage-1 DSpark taps -> GPU 0 + Stage-1 full KV -> GPU 0 ---
             cudaStreamWaitEvent(p2p_s1_, ev_s1_done_[s], 0);
-            if (ds_.on()) {
+            if (ds_->on()) {
                 if (ds_armed[(size_t) s]) cudaStreamWaitEvent(p2p_s1_, ev_ds_done_[s], 0);
                 for (int dk : pp_s1_ds_slots_) {
-                    hipMemcpyPeerAsync(ds_.tap(dk) + (size_t) s * kPpMaxChunk * E, dev0_, pp_ds_s1_tmp_[s][(size_t) dk],
+                    hipMemcpyPeerAsync(ds_->tap(dk) + (size_t) s * kPpMaxChunk * E, dev0_, pp_ds_s1_tmp_[s][(size_t) dk],
                                        dev1_, (size_t) rows * E * 4, p2p_s1_);
                 }
             }
-            for (int slot = 0; slot < (int) vc_.size(); ++slot) {
+            for (int slot = 0; slot < (int) vc_->size(); ++slot) {
                 if (!pp_slot_stage1_[(size_t) slot]) continue;
-                const VisitCache& local_c = vc_[(size_t) slot];
+                const VisitCache& local_c = (*vc_)[(size_t) slot];
                 if (local_c.ring) continue;
                 const VisitCache& sh = pp_vc1_[(size_t) slot];
                 const size_t off = (size_t) pos0 * cell_half_bytes;
@@ -1590,25 +1609,25 @@ private:
                 hipMemcpyPeerAsync(static_cast<uint8_t*>(local_c.v) + off, dev0_,
                                    static_cast<const uint8_t*>(sh.v) + off, dev1_, bytes, p2p_s1_);
             }
-            if (ds_.on()) {
+            if (ds_->on()) {
                 cudaEventRecord(ev_tap_sent_[s], p2p_s1_);
                 tap_armed[(size_t) s] = true;
             }
 
             // --- GPU 0 DSpark commit (overlaps Stage 0 of chunk k+1!) ---
             cudaSetDevice(dev0_);
-            if (ds_.on()) {
+            if (ds_->on()) {
                 cudaStreamWaitEvent(ds_stream_, ev_s0_done_[s], 0);
                 cudaStreamWaitEvent(ds_stream_, ev_tap_sent_[s], 0);
                 if (pc >= 0) cudaEventRecord(prof_ev0_[pc][4], ds_stream_);
                 prompt_rows(pp_ds_pos_[s], pos0, rows, pp_ds_dbounds_, ds_stream_);
-                ds_.commit_prompt(pp_ds_pos_[s], pos0, rows, s * kPpMaxChunk, pos + n, ds_stream_);
+                ds_->commit_prompt(pp_ds_pos_[s], pos0, rows, s * kPpMaxChunk, pos + n, ds_stream_);
                 if (pc >= 0) cudaEventRecord(prof_ev0_[pc][5], ds_stream_);
                 cudaEventRecord(ev_ds_done_[s], ds_stream_);
                 ds_armed[(size_t) s] = true;
             }
 
-            ds_.note(pos0, rows);
+            ds_->note(pos0, rows);
             if (tokens) hist.insert(hist.end(), tokens + t0, tokens + t0 + rows);
             else hist.insert(hist.end(), (size_t) rows, pad);
             t0 += rows;
@@ -1647,7 +1666,7 @@ private:
                 cudaSetDevice(dev0_);
                 cudaEventElapsedTime(&s0_ms, prof_ev0_[c][0], prof_ev0_[c][1]);
                 cudaEventElapsedTime(&act_ms, prof_ev0_[c][2], prof_ev0_[c][3]);
-                if (ds_.on()) cudaEventElapsedTime(&ds_ms, prof_ev0_[c][4], prof_ev0_[c][5]);
+                if (ds_->on()) cudaEventElapsedTime(&ds_ms, prof_ev0_[c][4], prof_ev0_[c][5]);
                 cudaSetDevice(dev1_);
                 cudaEventElapsedTime(&w1_ms, prof_ev1_[c][0], prof_ev1_[c][1]);
                 cudaEventElapsedTime(&s1_ms, prof_ev1_[c][1], prof_ev1_[c][2]);
@@ -2508,8 +2527,8 @@ private:
 
     InklingModel& m_;
     const Geometry& g_;
-    const std::vector<VisitCache>& vc_;
-    DsparkHook& ds_;
+    const std::vector<VisitCache>* vc_ = nullptr;
+    DsparkHook* ds_ = nullptr;
     cudaStream_t stream_ = nullptr;
     Walk walk_;
     Bufs b_;
@@ -2602,10 +2621,10 @@ std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, const std::vector<Vis
     return p;
 }
 
-uint64_t prompt_bytes(const Geometry& g) {
+uint64_t prompt_bytes(const Geometry& g, int kv_heads) {
     Carve c;
     Bufs b;
-    carve(c, b, g);
+    carve(c, b, g, kv_heads);
     return (uint64_t) c.at + kMmqSpare;
 }
 

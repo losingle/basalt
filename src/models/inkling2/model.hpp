@@ -66,6 +66,8 @@ struct LayerWeights {
     const uint16_t* ctrl_gf[kStreams] = {};     ///< BF16 [2 n_embd][gate_rank]: the gain rows, then the forget rows
 };
 
+struct SharedPromptState;
+
 class InklingModel final : public model::LoadedModel {
 public:
     InklingModel();
@@ -148,6 +150,7 @@ public:
     /// issued; the caller copies them from RAM).
     bool stage_from_card(int l, void* stream) const;
     const SpillPlan& spill() const { return spill_; }
+    std::shared_ptr<SharedPromptState>& shared_prompt_slot() { return shared_prompt_; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
@@ -216,6 +219,7 @@ private:
     std::vector<unsigned long long> host_addr_;
     int64_t n_copy_ = 0;
     std::vector<int> layer_copies_;   ///< [layer] RAM experts with a card copy
+    std::shared_ptr<SharedPromptState> shared_prompt_;
 };
 
 /// A session over `model`; null with `err` set.
@@ -223,5 +227,23 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 
 /// The device bytes a session takes for `context` positions (fp8: one byte a cached value).
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads = 8);
+
+/// The device bytes a single slot's KV caches and per-slot decode state take (excluding shared prompt/session-0 state).
+uint64_t session_slot_bytes(const Geometry& g, const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
+                            int gpu);
+
+/// The device bytes allocated once for shared prompt / Session-0 buffers (not multiplied by session count).
+uint64_t session_shared_bytes(const Geometry& g, const Pack& pack, bool fp8, bool tp2, bool has_dspark, int gpu);
+
+/// Total device bytes reserved on `gpu` for `n_sessions` sessions at `context`.
+uint64_t session_total_bytes(const Geometry& g, const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
+                             size_t n_sessions, int gpu);
+
+/// Residual GPU memory reserved during attach() shadow allocations for subsequent Session::prepare().
+uint64_t post_attach_reserve_bytes(const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
+                                   size_t n_sessions, int gpu);
+
+/// Estimated split-KV shadow headroom required per card for PP2 full-width prefill.
+uint64_t pp2_kv_headroom_bytes(const Geometry& g, int64_t context, bool fp8, bool tp2);
 
 }  // namespace basalt::models::inkling2
