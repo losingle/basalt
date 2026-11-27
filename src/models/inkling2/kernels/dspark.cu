@@ -70,6 +70,14 @@ __device__ __forceinline__ void lds_barrier() {
 #endif
 }
 
+__device__ __forceinline__ void ds_spin_backoff() {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    asm volatile("s_sleep 1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__)
+    __builtin_amdgcn_s_sleep(1);
+#endif
+}
+
 // The sum of one value per thread over a block of kThreads, in a fixed order; every thread gets it.
 __device__ __forceinline__ float block_sum(float v, float* red) {
     v = warp_sum(v);
@@ -266,7 +274,9 @@ __global__ void __launch_bounds__(256) dspark_tp2_attn_wait_gather_kernel(
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
         const uint32_t s = ++(*seq_d);
-        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            ds_spin_backoff();
+        }
     }
     __syncthreads();
     constexpr int kHalfRow4 = (kHeads / 2) * kHeadDim / 4;
@@ -1035,7 +1045,9 @@ __global__ void __launch_bounds__(64) dspark_p2p_wait_kernel(uint32_t* __restric
                                                              const uint32_t* __restrict__ my_flag) {
     if (threadIdx.x == 0) {
         const uint32_t s = ++(*seq_d);
-        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            ds_spin_backoff();
+        }
         __threadfence();
     }
 }
@@ -1047,7 +1059,9 @@ __global__ void __launch_bounds__(128) dspark_p2p_wait_copy_kernel(uint32_t* __r
     const int tid = threadIdx.x;
     if (tid == 0) {
         const uint32_t s = ++(*seq_d);
-        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            ds_spin_backoff();
+        }
     }
     __syncthreads();
     const size_t n4 = bytes / 16;
@@ -1384,7 +1398,9 @@ __global__ void __launch_bounds__(512) head_step_peer_fused_kernel(
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if (tid == 0) {
         const uint32_t s = *seq_1_wait + 1u;
-        while (__hip_atomic_load(flag_0to1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(flag_0to1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            ds_spin_backoff();
+        }
         sh_s = s;
         sh_stop = __hip_atomic_load(flag_0to1 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         const uint32_t cseq = __hip_atomic_load(lat_cached_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
@@ -1627,7 +1643,9 @@ __global__ void __launch_bounds__(512) head_final_peer_fused_kernel(
     if (stop_flag && *stop_flag) {
         if (tid == 0) {
             const uint32_t s1 = ++(*seq_0_wait);
-            while (__hip_atomic_load(flag_1to0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {}
+            while (__hip_atomic_load(flag_1to0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {
+                ds_spin_backoff();
+            }
         }
         return;
     }
@@ -1649,7 +1667,9 @@ __global__ void __launch_bounds__(512) head_final_peer_fused_kernel(
 
     if (tid == 0) {
         const uint32_t s1 = ++(*seq_0_wait);
-        while (__hip_atomic_load(flag_1to0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {}
+        while (__hip_atomic_load(flag_1to0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {
+            ds_spin_backoff();
+        }
         sh_p1 = peer_top64->part;
         sh_cnt1 = peer_top64->cnt;
     }
@@ -1809,7 +1829,9 @@ __device__ __forceinline__ void grid_barrier_agent(uint32_t* bar, uint32_t& gen,
             __hip_atomic_store(bar_g, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(bar_g + 1, gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
-            while ((int32_t) (__hip_atomic_load(bar_g + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - gen) < 0) {}
+            while ((int32_t) (__hip_atomic_load(bar_g + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - gen) < 0) {
+                ds_spin_backoff();
+            }
         }
     }
     lds_barrier();
@@ -2263,7 +2285,9 @@ dspark_draft_loop_fused_kernel(const DsDraftLoopArgs a) {
                 const DsPeerTop64Pod* const pt = sa.peer_top64 + i;
                 if (tid == 0) {
                     const uint32_t s1 = ++(*as_gptr(sa.seq_0_wait));
-                    while (__hip_atomic_load(as_gptr(sa.flag_1to0), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {}
+                    while (__hip_atomic_load(as_gptr(sa.flag_1to0), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {
+                        ds_spin_backoff();
+                    }
                     sh_p1 = make_float2(*as_gptr(&pt->part.x), *as_gptr(&pt->part.y));
                     sh_cnt1 = *as_gptr(&pt->cnt);
                 }
@@ -2422,7 +2446,9 @@ dspark_draft_loop_fused_kernel(const DsDraftLoopArgs a) {
                             const uint32_t s = ++(*as_gptr(sa.seq_0_sig));
                             __hip_atomic_store(as_gptr(sa.flag_0to1), s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                             const uint32_t s1 = ++(*as_gptr(sa.seq_0_wait));
-                            while (__hip_atomic_load(as_gptr(sa.flag_1to0), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {}
+                            while (__hip_atomic_load(as_gptr(sa.flag_1to0), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {
+                                ds_spin_backoff();
+                            }
                         }
                     }
                 }
@@ -2478,7 +2504,9 @@ dspark_draft_loop_peer_fused_kernel(
         if (b == 0) {
             if (tid == 0) {
                 const uint32_t s = ++(*seq_1_wait);
-                while (__hip_atomic_load(flag_0to1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+                while (__hip_atomic_load(flag_0to1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+                    ds_spin_backoff();
+                }
                 sh_stop = __hip_atomic_load(flag_0to1 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 store_u32_agent(persist_bar_peer + 2, sh_stop);
             }
@@ -3359,15 +3387,48 @@ head_step_reduce_hip_kernel(const uint4* __restrict__ wq, const uint32_t* __rest
                                        sh_tile_cand, sh_wpart, f, head_soa_dst);
 }
 
+// 1-CTA wait + copy kernel on DEV1: polls SCOPE_SYS flag_0to1 with 1 CU (and s_sleep backoff) and stages DsFoldActPod into GL2.
+__global__ void __launch_bounds__(128)
+head_step_peer_wait_copy_hip_kernel(const DsFoldActPod* __restrict__ lat_act_peer,
+                                     DsFoldActPod* __restrict__ lat_act_cached,
+                                     uint32_t* __restrict__ lat_cached_seq,
+                                     uint32_t* __restrict__ seq_1_wait,
+                                     const uint32_t* __restrict__ flag_0to1,
+                                     uint32_t* __restrict__ seq_1_sig,
+                                     uint32_t* __restrict__ flag_1to0) {
+    __shared__ uint32_t sh_stop;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
+        const uint32_t s = *as_gptr(seq_1_wait) + 1u;
+        while (__hip_atomic_load(as_gptr(flag_0to1), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            ds_spin_backoff();
+        }
+        const uint32_t stop = __hip_atomic_load(as_gptr(flag_0to1 + 1), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        *as_gptr(seq_1_wait) = s;
+        __hip_atomic_store(as_gptr(lat_cached_seq + 1), stop, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        sh_stop = stop;
+        if (stop != 0u) {
+            const uint32_t s1 = ++(*as_gptr(seq_1_sig));
+            __hip_atomic_store(as_gptr(flag_1to0), s1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+    lds_barrier();
+    if (sh_stop != 0u) return;
+    constexpr int kActWords = (int) (sizeof(DsFoldActPod) / sizeof(uint32_t));   // 80 words
+    if (tid < kActWords) {
+        store_u32_agent(reinterpret_cast<uint32_t*>(lat_act_cached) + tid,
+                        *as_gptr(reinterpret_cast<const uint32_t*>(lat_act_peer) + tid));
+    }
+}
+
 // Kernel 6: DEV1 128-CTA SoA local top-64 + last-CTA 8-group parallel merge -> 528B peer_top64_dst (0 local ginv!).
 __global__ void __launch_bounds__(512, 2)
 head_step_peer_reduce_hip_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
-                                 const DsFoldActPod* __restrict__ lat_act_peer, DsFoldActPod* __restrict__ lat_act_cached,
-                                 uint32_t* __restrict__ lat_cached_seq, const float* __restrict__ approx_shard,
+                                 const DsFoldActPod* __restrict__ lat_act_cached,
+                                 const uint32_t* __restrict__ lat_cached_seq, const float* __restrict__ approx_shard,
                                  const float* __restrict__ fold_bp_shard, float cap, int64_t n_rows, int n_tiles_total,
                                  int tile_offset, int n_local_tiles, DsHeadSoaPod* __restrict__ head_soa_local,
                                  DsPeerTop64Pod* __restrict__ peer_top64_dst, int32_t* __restrict__ ticket_1,
-                                 uint32_t* __restrict__ seq_1_wait, const uint32_t* __restrict__ flag_0to1,
                                  uint32_t* __restrict__ seq_1_sig, uint32_t* __restrict__ flag_1to0) {
     __shared__ __align__(16) union {
         float2 tile_cand[512];   // 4096 B
@@ -3379,7 +3440,7 @@ head_step_peer_reduce_hip_kernel(const uint4* __restrict__ wq, const uint32_t* _
     __shared__ __align__(16) DsFoldActPod sh_act;
     __shared__ float2 sh_wpart[16];
     __shared__ px::Final f;
-    __shared__ uint32_t sh_s, sh_stop, sh_use_cached;
+    __shared__ uint32_t sh_stop;
     __shared__ int sh_last;
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -3388,44 +3449,17 @@ head_step_peer_reduce_hip_kernel(const uint4* __restrict__ wq, const uint32_t* _
     const float ninf = __int_as_float(0xff800000);
 
     if (tid == 0) {
-        const uint32_t s = *as_gptr(seq_1_wait) + 1u;
-        while (__hip_atomic_load(as_gptr(flag_0to1), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
-        sh_s = s;
-        sh_stop = __hip_atomic_load(as_gptr(flag_0to1 + 1), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        const uint32_t cseq = __hip_atomic_load(as_gptr(lat_cached_seq), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-        sh_use_cached = ((int32_t) (cseq - s) >= 0) ? 1u : 0u;
+        sh_stop = __hip_atomic_load(as_gptr(lat_cached_seq + 1), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
     }
     lds_barrier();
-
-    if (sh_stop != 0u) {
-        if (tid == 0 && __hip_atomic_fetch_add(as_gptr(ticket_1), 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == G - 1) {
-            *as_gptr(ticket_1) = 0;
-            *as_gptr(seq_1_wait) = sh_s;
-            const uint32_t s1 = ++(*as_gptr(seq_1_sig));
-            __hip_atomic_store(as_gptr(flag_1to0), s1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
-        return;
-    }
+    if (sh_stop != 0u) return;
 
     constexpr int kActWords = (int) (sizeof(DsFoldActPod) / sizeof(uint32_t));   // 80 words
     if (tid < kActWords) {
-        const uint32_t w_act = sh_use_cached
-            ? load_u32_agent(reinterpret_cast<const uint32_t*>(lat_act_cached) + tid)
-            : *as_gptr(reinterpret_cast<const uint32_t*>(lat_act_peer) + tid);
-        reinterpret_cast<uint32_t*>(&sh_act)[tid] = w_act;
-        if (b == 0 && !sh_use_cached) {
-            store_u32_agent(reinterpret_cast<uint32_t*>(lat_act_cached) + tid, w_act);
-        }
+        reinterpret_cast<uint32_t*>(&sh_act)[tid] =
+            load_u32_agent(reinterpret_cast<const uint32_t*>(lat_act_cached) + tid);
     }
-    if (b == 0 && !sh_use_cached) {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-        asm volatile("s_wait_storecnt 0x0" ::: "memory");
-#endif
-        lds_barrier();
-        if (tid == 0) __hip_atomic_store(as_gptr(lat_cached_seq), sh_s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    } else {
-        lds_barrier();
-    }
+    lds_barrier();
 
     head_step_soa_cta_hip<false, true>(wq, sc, &sh_act, approx_shard, fold_bp_shard, cap, n_rows, n_tiles_total,
                                        tile_offset, n_local_tiles, b, G, u.tile_cand, sh_wpart, f, head_soa_local);
@@ -3440,7 +3474,6 @@ head_step_peer_reduce_hip_kernel(const uint4* __restrict__ wq, const uint32_t* _
 
     if (tid == 0) {
         *as_gptr(ticket_1) = 0;
-        *as_gptr(seq_1_wait) = sh_s;
         f.cnt = 0;
     }
     if (tid < G) {
@@ -3623,7 +3656,7 @@ __device__ __forceinline__ void head_final_early_stop_hip(const DsHeadFinalReduc
         if (use_peer) {
             const uint32_t s1 = ++(*as_gptr(a.seq_0_wait));
             while (__hip_atomic_load(as_gptr(a.flag_1to0), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {
-                asm volatile("" ::: "memory");
+                ds_spin_backoff();
             }
         }
         if constexpr (FUSE_NEXT_MARKOV) {
@@ -3669,7 +3702,7 @@ __device__ __forceinline__ bool head_final_cta0_hip(
         if (tid == 0) {
             const uint32_t s1 = ++(*as_gptr(a.seq_0_wait));
             while (__hip_atomic_load(as_gptr(a.flag_1to0), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < s1) {
-                asm volatile("" ::: "memory");
+                ds_spin_backoff();
             }
             sh_p1 = load_f2_g(&a.peer_top64->part);
             sh_cnt1 = *as_gptr(&a.peer_top64->cnt);
@@ -3884,7 +3917,7 @@ __device__ __forceinline__ void head_final_markov_tail_hip(
         if (tid == 0) {
             uint32_t st;
             while ((st = __hip_atomic_load(as_gptr(a.pick_bar), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) == 0u) {
-                asm volatile("" ::: "memory");
+                ds_spin_backoff();
             }
             sh_state = st;
         }
@@ -3983,7 +4016,7 @@ head_step_final_reduce_hip_kernel(const DsHeadStepFinalArgs a) {
             __hip_atomic_store(sync_g + 1, next_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
             while ((int32_t) (__hip_atomic_load(sync_g + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - next_gen) < 0) {
-                asm volatile("" ::: "memory");
+                ds_spin_backoff();
             }
         }
     }
@@ -4611,12 +4644,15 @@ void dspark_head_step_peer_reduce_hip(const void* fold_sc, int64_t layout_n_rows
         throw std::runtime_error("inkling2 dspark head step peer reduce hip: invalid tile count");
     const int n_tiles_total = (int) px::tiles(n_vocab);
     const int g = (n_local_tiles + 15) / 16 < kHeadReduceMaxG ? (n_local_tiles + 15) / 16 : kHeadReduceMaxG;
-    head_step_peer_reduce_hip_kernel<<<dim3((unsigned) g), dim3(512), 0, (cudaStream_t) stream>>>(
-        (const uint4*) fold_sc, (const uint32_t*) px::scales(const_cast<void*>(fold_sc), layout_n_rows, kDsRank),
+    const cudaStream_t s = (cudaStream_t) stream;
+    head_step_peer_wait_copy_hip_kernel<<<dim3(1), dim3(128), 0, s>>>(
         static_cast<const DsFoldActPod*>(lat_act_peer), static_cast<DsFoldActPod*>(lat_act_cached), lat_cached_seq,
-        approx_shard, fold_bp_shard, cap, n_vocab, n_tiles_total, tile_offset, n_local_tiles,
-        static_cast<DsHeadSoaPod*>(head_soa_local), static_cast<DsPeerTop64Pod*>(peer_top64_dst), ticket_1,
         seq_1_wait, flag_0to1, seq_1_sig, flag_1to0);
+    head_step_peer_reduce_hip_kernel<<<dim3((unsigned) g), dim3(512), 0, s>>>(
+        (const uint4*) fold_sc, (const uint32_t*) px::scales(const_cast<void*>(fold_sc), layout_n_rows, kDsRank),
+        static_cast<const DsFoldActPod*>(lat_act_cached), lat_cached_seq, approx_shard, fold_bp_shard, cap, n_vocab,
+        n_tiles_total, tile_offset, n_local_tiles, static_cast<DsHeadSoaPod*>(head_soa_local),
+        static_cast<DsPeerTop64Pod*>(peer_top64_dst), ticket_1, seq_1_sig, flag_1to0);
     check("head step peer reduce hip");
 }
 

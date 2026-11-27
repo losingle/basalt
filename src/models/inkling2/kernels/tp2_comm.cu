@@ -37,6 +37,12 @@ __device__ __forceinline__ void tp2_lds_barrier() {
 #endif
 }
 
+__device__ __forceinline__ void tp2_spin_backoff() {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    asm volatile("s_sleep 1" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ void sys_wb_fence(bool sys_wb) {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
     if (sys_wb) {
@@ -115,7 +121,9 @@ void tp2_allreduce_push9_kernel(const float* __restrict__ src,
             asm volatile("" : : "r"(ack) : "memory");
         }
         __hip_atomic_store(peer_flag_base + b * 16, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        while (__hip_atomic_load(my_flag_base + b * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag_base + b * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -213,7 +221,9 @@ __global__ __launch_bounds__(64)
 void head_wait_kernel(uint32_t* __restrict__ seq_d, const uint32_t* __restrict__ head_flag) {
     if (threadIdx.x == 0) {
         const uint32_t s = ++(*seq_d);
-        while (__hip_atomic_load(head_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(head_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            tp2_spin_backoff();
+        }
     }
 }
 
@@ -349,7 +359,9 @@ void tp2_allreduce_push9_fp16_kernel(const float* __restrict__ src,
             asm volatile("" : : "r"(ack) : "memory");
         }
         __hip_atomic_store(peer_flag_base + b * 16, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        while (__hip_atomic_load(my_flag_base + b * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag_base + b * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -542,7 +554,9 @@ void tp2_allreduce_moe_postconv_vec_kernel(const float* __restrict__ ex_rows,
                                   : make_float4(resid[c0], resid[c0 + 1], resid[c0 + 2], resid[c0 + 3]);
 
     if (tid == 0) {
-        while (__hip_atomic_load(my_flag_base + b * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag_base + b * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -825,8 +839,12 @@ void tp2_allreduce_moe_postconv_mrow_kernel(const float* __restrict__ ex_rows,
     }
 
     if (tid == 0) {
-        while (__hip_atomic_load(seq_d, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < s) {}
-        while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(seq_d, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < s) {
+            tp2_spin_backoff();
+        }
+        while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -1174,7 +1192,9 @@ void tp2_allreduce_moe_postconv_mix_norm_kernel(const float* __restrict__ ex_row
     if constexpr (!SINGLE_ROW) {
         if (n_tap > 1) {
             if (tid == 0) {
-                while (__hip_atomic_load(seq_d, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < s) {}
+                while (__hip_atomic_load(seq_d, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < s) {
+                    tp2_spin_backoff();
+                }
             }
             __syncthreads();
 
@@ -1219,7 +1239,9 @@ void tp2_allreduce_moe_postconv_mix_norm_kernel(const float* __restrict__ ex_row
     }
 
     if (tid == 0) {
-        while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {}
+        while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -1939,7 +1961,9 @@ tp2_allreduce_post_attn_1row_kernel(PostAttn a,
     }
 
     if (tid == 0) {
-        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {}
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -2181,7 +2205,9 @@ tp2_allreduce_post_attn_mrow_kernel(PostAttn a,
 
     // All row blocks wait on the single peer release flag.
     if (tid == 0) {
-        while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {}
+        while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {
+            tp2_spin_backoff();
+        }
     }
     __syncthreads();
 
@@ -2363,7 +2389,9 @@ tp2_allreduce_post_attn_1row_router_kernel(PostAttn a,
         }
 
         if (tid == 0) {
-            while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {}
+            while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {
+                tp2_spin_backoff();
+            }
         }
         __syncthreads();
 
@@ -2567,7 +2595,9 @@ tp2_allreduce_post_attn_mrow_router_kernel(PostAttn a,
         }
 
         if (tid == 0) {
-            while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {}
+            while (__hip_atomic_load(my_flag_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < s_wait) {
+                tp2_spin_backoff();
+            }
         }
         __syncthreads();
 

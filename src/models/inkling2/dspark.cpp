@@ -161,8 +161,9 @@ bool dspark_fuse_markov_enabled() {
 
 bool dspark_fuse_step_final_enabled() {
     static const bool v = [] {
+        // Default off: avoids non-cooperative software grid barrier + process-global g_ds_step_final_sync deadlock hazard.
         const char* e = std::getenv("BASALT_DSPARK_FUSE_STEP_FINAL");
-        return !(e && e[0] == '0' && e[1] == '\0');
+        return e && e[0] == '1' && e[1] == '\0';
     }();
     return v;
 }
