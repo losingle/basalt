@@ -135,6 +135,14 @@ bool df2_graphs_enabled() {
     }();
     return v;
 }
+
+bool df2_tp2_layers_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("BASALT_DF2_TP2_LAYERS");
+        return e && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
 #endif
 
 }  // namespace
@@ -379,6 +387,13 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
     }
 
     namespace wg = bk::wgemm;
+    const bool want_tp2_layers = df2_tp2_layers_enabled();
+    constexpr int kQ2 = kDf2Q / 2;
+    constexpr int kKv2 = kDf2KV / 2;
+    const int ff2 = geo.n_ff / 2;
+    constexpr int64_t kConvPadRows = ((kDf2Dyn + 127) / 128) * 128;
+    const int64_t cells = ring_cells(geo);
+
     wg::Call hc;
     hc.fmt = wg::Format::Nvfp4;
     hc.K = kE;
@@ -386,12 +401,68 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
     hc.m[0].rows = rows1;
     size_t pf = 0, tk = 0;
     wg::workspace_need(hc, pf, tk);
+    if (want_tp2_layers) {
+        auto need_l = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
+            wg::Call c;
+            c.fmt = fmt;
+            c.K = K;
+            c.epi = epi;
+            c.n = 0;
+            for (int64_t r : rows) c.m[c.n++].rows = r;
+            size_t p = 0, t = 0;
+            wg::workspace_need(c, p, t);
+            pf = std::max(pf, p);
+            tk = std::max(tk, t);
+        };
+        need_l(wg::Format::Q8, kE, {kDf2Dyn}, wg::Epilogue::Store);
+        need_l(wg::Format::Nvfp4, kE, {kQ2, kKv2, kKv2}, wg::Epilogue::Store);
+        need_l(wg::Format::Nvfp4, kQ2, {kE}, wg::Epilogue::Store);
+        need_l(wg::Format::Nvfp4, kE, {ff2, ff2}, wg::Epilogue::SwiGLU);
+        need_l(wg::Format::Nvfp4, ff2, {kE}, wg::Epilogue::Store);
+        pf = std::max<size_t>(pf, (size_t) 9 * 4 * 6 * 32 * 16);
+        tk = std::max<size_t>(tk, 9);
+    }
 
-    std::vector<void*> p_allocs, p_unc;
+    std::vector<void*> p_allocs, p_unc, d0_allocs;
+    std::vector<void*> d0_wo_tp2, d0_down_tp2;
+    void* tmp_hi = nullptr;
     bool ok = true;
-    if (cudaSetDevice(dev1) != cudaSuccess) {
+    if (want_tp2_layers) {
+        if (cudaSetDevice(dev0) != cudaSuccess) {
+            (void) cudaSetDevice(prev);
+            return {model::Status::Error, "inkling2: dflash2: failed to select primary GPU"};
+        }
+        auto d0_alloc = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+                ok = false;
+                return nullptr;
+            }
+            d0_allocs.push_back(p);
+            return p;
+        };
+        const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
+        const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
+        if (cudaMalloc(&tmp_hi, std::max(wo_b, dn_b)) != cudaSuccess) ok = false;
+        d0_wo_tp2.resize(layer.size(), nullptr);
+        d0_down_tp2.resize(layer.size(), nullptr);
+        for (size_t l = 0; ok && l < layer.size(); ++l) {
+            d0_wo_tp2[l] = d0_alloc(wo_b);
+            d0_down_tp2[l] = d0_alloc(dn_b);
+        }
+    }
+
+    if (!ok || cudaSetDevice(dev1) != cudaSuccess) {
+        if (tmp_hi) {
+            (void) cudaSetDevice(dev0);
+            (void) cudaFree(tmp_hi);
+        }
+        if (!d0_allocs.empty()) {
+            (void) cudaSetDevice(dev0);
+            for (void* p : d0_allocs) (void) cudaFree(p);
+        }
         (void) cudaSetDevice(prev);
-        return {model::Status::Error, "inkling2: dflash2: failed to select peer GPU"};
+        return {model::Status::Error, "inkling2: dflash2: failed to prepare TP2 primary/peer buffers"};
     }
     auto pdev = [&](size_t bytes) -> void* {
         void* p = nullptr;
@@ -424,6 +495,57 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
     if (pws_p) (void) cudaMemset(pws_p, 0, std::max<size_t>(pf, 1) * 4);
     if (pws_t) (void) cudaMemset(pws_t, 0, std::max<size_t>(tk, 1) * 4);
 
+    std::vector<Dflash2Layer> p_layers;
+    float *pmask = nullptr, *penorm = nullptr, *pnorm = nullptr;
+    PeerScratch pscr_layers{};
+    if (want_tp2_layers && ok) {
+        auto pz = [&](size_t bytes) -> void* {
+            void* p = pdev(bytes);
+            if (p) (void) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+            return p;
+        };
+        auto pf32 = [&](size_t n) { return static_cast<float*>(pz(n * 4)); };
+        const size_t R = kDf2Block;
+        pscr_layers.att_cells = cells;
+        pscr_layers.x = pf32(R * kE);
+        pscr_layers.xn = pf32(R * kE);
+        pscr_layers.z = pf32(R * kE);
+        pscr_layers.dyn = pf32(R * kDf2Dyn);
+        pscr_layers.q = pf32(R * kQ2);
+        pscr_layers.kb = pf32(R * kKv2);
+        pscr_layers.vb = pf32(R * kKv2);
+        pscr_layers.qr = pf32(R * kQ2);
+        pscr_layers.act_a = pz(wg::act_bytes(kE));
+        pscr_layers.act_conv = pz(wg::act_bytes(kE));
+        pscr_layers.act_q = pz(wg::act_bytes(kQ2));
+        pscr_layers.act_h = pz(wg::act_bytes(ff2));
+        pscr_layers.att_scr = pf32(bk::gqa_decode_scratch_floats(cells, kDf2Block, kDf2Heads / 2, kDf2HeadDim));
+        pmask = pf32(kE);
+        penorm = pf32(kE);
+        pnorm = pf32(kE);
+        p_layers.resize(layer.size());
+        const size_t conv_b = conv_fp4 ? bk::nvfp4p::bytes(kConvPadRows, kE) : q8_bytes(kDf2Dyn, kE);
+        for (size_t l = 0; ok && l < layer.size(); ++l) {
+            Dflash2Layer& pL = p_layers[l];
+            pL.wq = pdev(bk::nvfp4p::bytes(kQ2, kE));
+            pL.wk = pdev(bk::nvfp4p::bytes(kKv2, kE));
+            pL.wv = pdev(bk::nvfp4p::bytes(kKv2, kE));
+            pL.wo = pdev(bk::nvfp4p::bytes(kE, kQ2));
+            pL.gate = pdev(bk::nvfp4p::bytes(ff2, kE));
+            pL.up = pdev(bk::nvfp4p::bytes(ff2, kE));
+            pL.down = pdev(bk::nvfp4p::bytes(kE, ff2));
+            pL.fp4_scale = static_cast<float*>(pdev(kFp4Mats * 4));
+            pL.conv_a = pdev(conv_b);
+            pL.conv_f = pdev(conv_b);
+            pL.base_a = static_cast<float*>(pdev(4 * kE * 4));
+            pL.base_f = static_cast<float*>(pdev(4 * kE * 4));
+            pL.attn_norm = static_cast<float*>(pdev(kE * 4));
+            pL.post_norm = static_cast<float*>(pdev(kE * 4));
+            pL.q_norm = static_cast<float*>(pdev(kDf2HeadDim * 4));
+            pL.k_norm = static_cast<float*>(pdev(kDf2HeadDim * 4));
+        }
+    }
+
     if (ok) {
         const size_t full_sc_off = bk::nvfp4p::scale_offset(head_fp4_rows, kE);
         const size_t codes0_b = (size_t) split * kE / 2;
@@ -435,16 +557,83 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
         auto* dst = static_cast<char*>(ph);
         ok = cudaMemcpyPeerAsync(dst, dev1, src + codes0_b, dev0, codes1_b, nullptr) == cudaSuccess &&
              cudaMemcpyPeerAsync(dst + dst_sc_off, dev1, src + full_sc_off + sc0_b, dev0, sc1_b, nullptr) == cudaSuccess &&
-             cudaMemcpyPeerAsync(psc, dev1, head_fp4_scale, dev0, sizeof(float), nullptr) == cudaSuccess &&
-             cudaDeviceSynchronize() == cudaSuccess;
+             cudaMemcpyPeerAsync(psc, dev1, head_fp4_scale, dev0, sizeof(float), nullptr) == cudaSuccess;
+        if (want_tp2_layers && ok) {
+            auto copy_row_hi = [&](const void* src0, void* dst1, int64_t full_rows, int64_t K) {
+                if (!ok) return;
+                const int64_t half_rows = full_rows / 2;
+                const size_t half_codes = (size_t) half_rows * (size_t) K / 2;
+                const size_t full_sc = bk::nvfp4p::scale_offset(full_rows, K);
+                const size_t half_sc = bk::nvfp4p::scale_offset(half_rows, K);
+                const size_t half_scales = (size_t) half_rows * (size_t) K / 16;
+                const auto* s0 = static_cast<const char*>(src0);
+                auto* d1 = static_cast<char*>(dst1);
+                ok = cudaMemcpyPeerAsync(d1, dev1, s0 + half_codes, dev0, half_codes, nullptr) == cudaSuccess &&
+                     cudaMemcpyPeerAsync(d1 + half_sc, dev1, s0 + full_sc + half_scales, dev0, half_scales, nullptr) ==
+                         cudaSuccess;
+            };
+            auto copy_p = [&](const void* src0, void* dst1, size_t b) {
+                if (!ok) return;
+                ok = cudaMemcpyPeerAsync(dst1, dev1, src0, dev0, b, nullptr) == cudaSuccess;
+            };
+            copy_p(mask, pmask, kE * 4);
+            copy_p(embed_norm, penorm, kE * 4);
+            copy_p(norm, pnorm, kE * 4);
+            const size_t conv_b = conv_fp4 ? bk::nvfp4p::bytes(kConvPadRows, kE) : q8_bytes(kDf2Dyn, kE);
+            const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
+            const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
+            for (size_t l = 0; ok && l < layer.size(); ++l) {
+                const Dflash2Layer& L = layer[l];
+                const Dflash2Layer& pL = p_layers[l];
+                copy_row_hi(L.wq, pL.wq, kDf2Q, kE);
+                copy_row_hi(L.wk, pL.wk, kDf2KV, kE);
+                copy_row_hi(L.wv, pL.wv, kDf2KV, kE);
+                copy_row_hi(L.gate, pL.gate, geo.n_ff, kE);
+                copy_row_hi(L.up, pL.up, geo.n_ff, kE);
+                copy_p(L.fp4_scale, pL.fp4_scale, kFp4Mats * 4);
+                copy_p(L.conv_a, pL.conv_a, conv_b);
+                copy_p(L.conv_f, pL.conv_f, conv_b);
+                copy_p(L.base_a, pL.base_a, 4 * kE * 4);
+                copy_p(L.base_f, pL.base_f, 4 * kE * 4);
+                copy_p(L.attn_norm, pL.attn_norm, kE * 4);
+                copy_p(L.post_norm, pL.post_norm, kE * 4);
+                copy_p(L.q_norm, pL.q_norm, kDf2HeadDim * 4);
+                copy_p(L.k_norm, pL.k_norm, kDf2HeadDim * 4);
+                if (ok && cudaSetDevice(dev0) == cudaSuccess) {
+                    dflash2_nvfp4p_split_k(L.wo, kE, kDf2Q, d0_wo_tp2[l], tmp_hi, nullptr);
+                    ok = cudaSetDevice(dev1) == cudaSuccess;
+                    copy_p(tmp_hi, pL.wo, wo_b);
+                    if (ok && cudaSetDevice(dev0) == cudaSuccess) {
+                        dflash2_nvfp4p_split_k(L.down, kE, geo.n_ff, d0_down_tp2[l], tmp_hi, nullptr);
+                        ok = cudaSetDevice(dev1) == cudaSuccess;
+                        copy_p(tmp_hi, pL.down, dn_b);
+                        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
     }
 
+    if (tmp_hi) {
+        (void) cudaSetDevice(dev0);
+        (void) cudaFree(tmp_hi);
+        (void) cudaSetDevice(dev1);
+    }
     if (!ok) {
         (void) cudaGetLastError();
         for (void* p : p_allocs) (void) cudaFree(p);
         for (void* p : p_unc) tp2_free_dev(p);
+        if (!d0_allocs.empty()) {
+            (void) cudaSetDevice(dev0);
+            for (void* p : d0_allocs) (void) cudaFree(p);
+        }
         (void) cudaSetDevice(prev);
-        return {model::Status::Error, "inkling2: dflash2: out of peer memory or P2P copy failed for head"};
+        return {model::Status::Error, "inkling2: dflash2: out of peer memory or P2P copy failed for head/layers"};
     }
     (void) cudaSetDevice(prev);
 
@@ -463,9 +652,38 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
     peer_scr_.ws.tickets = pws_t;
     peer_scr_.ws.partial_floats = pf;
     peer_scr_.ws.tickets_n = tk;
+    if (want_tp2_layers) {
+        for (size_t l = 0; l < layer.size(); ++l) {
+            layer[l].wo_tp2 = d0_wo_tp2[l];
+            layer[l].down_tp2 = d0_down_tp2[l];
+        }
+        allocs_.insert(allocs_.end(), d0_allocs.begin(), d0_allocs.end());
+        tp2_layers_ = true;
+        peer_layer_ = std::move(p_layers);
+        peer_mask_ = pmask;
+        peer_embed_norm_ = penorm;
+        peer_norm_ = pnorm;
+        peer_scr_.att_cells = pscr_layers.att_cells;
+        peer_scr_.x = pscr_layers.x;
+        peer_scr_.xn = pscr_layers.xn;
+        peer_scr_.z = pscr_layers.z;
+        peer_scr_.dyn = pscr_layers.dyn;
+        peer_scr_.q = pscr_layers.q;
+        peer_scr_.kb = pscr_layers.kb;
+        peer_scr_.vb = pscr_layers.vb;
+        peer_scr_.qr = pscr_layers.qr;
+        peer_scr_.act_a = pscr_layers.act_a;
+        peer_scr_.act_conv = pscr_layers.act_conv;
+        peer_scr_.act_q = pscr_layers.act_q;
+        peer_scr_.act_h = pscr_layers.act_h;
+        peer_scr_.att_scr = pscr_layers.att_scr;
+    }
     peer_allocs_ = std::move(p_allocs);
     peer_unc_allocs_ = std::move(p_unc);
-    basalt::log::info("basalt inkling2", "dflash2: vocab-parallel NVFP4 head ready (dev%d=%d, dev%d=%d+%d rows)",
+    basalt::log::info("basalt inkling2",
+                      want_tp2_layers
+                          ? "dflash2: TP2 5-layer (16Q/4KV + split MLP) + vocab-parallel NVFP4 head ready (dev%d=%d, dev%d=%d+%d rows)"
+                          : "dflash2: vocab-parallel NVFP4 head ready (dev%d=%d, dev%d=%d+%d rows)",
                       dev0, split, dev1, vocab1, rows1 - vocab1);
     return {};
 }
@@ -567,8 +785,17 @@ Dflash2Hook::~Dflash2Hook() {
         if (peer_stream_) (void) cudaStreamSynchronize((cudaStream_t) peer_stream_);
         for (cudaGraphExec_t g : g_peer_head_)
             if (g) (void) cudaGraphExecDestroy(g);
+        for (cudaGraphExec_t g : g_peer_full_)
+            if (g) (void) cudaGraphExecDestroy(g);
         for (void* p : peer_allocs_) (void) cudaFree(p);
         for (void* p : peer_unc_allocs_) tp2_free_dev(p);
+        (void) cudaSetDevice(prev);
+    }
+    if (kv_evt_) {
+        int prev = 0;
+        (void) cudaGetDevice(&prev);
+        (void) cudaSetDevice(dev0_);
+        (void) cudaEventDestroy(static_cast<cudaEvent_t>(kv_evt_));
         (void) cudaSetDevice(prev);
     }
     for (void* p : unc_allocs_) tp2_free_dev(p);
@@ -655,6 +882,27 @@ bool Dflash2Hook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::st
     uint32_t* s0s = a0(16);
     uint32_t* s0w = a0(16);
 
+    const bool want_tp2 = w_->tp2_layers_ready();
+    const Dflash2Geometry& d = w_->geo;
+    const int64_t cap = cache_[0].cap;
+    const size_t ring_b_half = (size_t) cap * (kDf2KV / 2) * 2;
+    uint32_t *ar_f10 = nullptr, *ar_s0s = nullptr, *ar_s0w = nullptr;
+    float* ar_z0[4] = {};
+    void* slab0 = nullptr;
+    cudaEvent_t kv_ev = nullptr;
+    if (want_tp2) {
+        ar_f10 = u0(64);
+        ar_s0s = a0(16);
+        ar_s0w = a0(16);
+        for (int i = 0; i < 4; ++i)
+            ar_z0[i] = reinterpret_cast<float*>(u0((size_t) kDf2Block * kE * sizeof(float)));
+        slab0 = a0((size_t) d.n_layers * 2 * ring_b_half);
+        if (ok && cudaEventCreateWithFlags(&kv_ev, cudaEventDisableTiming) != cudaSuccess) {
+            ok = false;
+            kv_ev = nullptr;
+        }
+    }
+
     if (cudaSetDevice(peer_dev) != cudaSuccess) ok = false;
     auto a1 = [&](size_t b) -> uint32_t* {
         void* p = nullptr;
@@ -674,11 +922,26 @@ bool Dflash2Hook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::st
     uint32_t* s1s = a1(16);
     uint32_t* s1w = a1(16);
 
+    uint32_t *ar_f01 = nullptr, *ar_s1s = nullptr, *ar_s1w = nullptr;
+    float* ar_z1[4] = {};
+    int32_t* pmeta = nullptr;
+    void* pslab = nullptr;
+    if (want_tp2) {
+        ar_f01 = u1(64);
+        ar_s1s = a1(16);
+        ar_s1w = a1(16);
+        for (int i = 0; i < 4; ++i)
+            ar_z1[i] = reinterpret_cast<float*>(u1((size_t) kDf2Block * kE * sizeof(float)));
+        pmeta = reinterpret_cast<int32_t*>(a1(2 * sizeof(int32_t)));
+        pslab = u1((size_t) d.n_layers * 2 * ring_b_half);
+    }
+
     if (!ok) {
         (void) cudaGetLastError();
         for (void* p : new_dev1) (void) cudaFree(p);
         for (void* p : new_unc1) tp2_free_dev(p);
         (void) cudaSetDevice(dev0);
+        if (kv_ev) (void) cudaEventDestroy(kv_ev);
         for (void* p : new_dev0) (void) cudaFree(p);
         for (void* p : new_unc0) tp2_free_dev(p);
         (void) cudaSetDevice(prev);
@@ -696,6 +959,32 @@ bool Dflash2Hook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::st
     flag_0to1_ = f01;
     seq_1_sig_ = s1s;
     seq_1_wait_ = s1w;
+    if (want_tp2) {
+        tp2_layers_ = true;
+        peer_kv_dirty_ = (hi_ > lo_);
+        kv_evt_ = kv_ev;
+        peer_meta_d_ = pmeta;
+        ar_flag_1to0_ = ar_f10;
+        ar_seq_0_sig_ = ar_s0s;
+        ar_seq_0_wait_ = ar_s0w;
+        ar_flag_0to1_ = ar_f01;
+        ar_seq_1_sig_ = ar_s1s;
+        ar_seq_1_wait_ = ar_s1w;
+        for (int i = 0; i < 4; ++i) {
+            ar_z_unc_0_[i] = ar_z0[i];
+            ar_z_unc_1_[i] = ar_z1[i];
+        }
+        dev0_tp2_cache_.assign((size_t) d.n_layers, Cache{});
+        peer_cache_.assign((size_t) d.n_layers, Cache{});
+        for (int l = 0; l < d.n_layers; ++l) {
+            auto* b0 = static_cast<uint8_t*>(slab0) + (size_t) l * 2 * ring_b_half;
+            dev0_tp2_cache_[(size_t) l] = {reinterpret_cast<uint16_t*>(b0),
+                                           reinterpret_cast<uint16_t*>(b0 + ring_b_half), cap};
+            auto* b1 = static_cast<uint8_t*>(pslab) + (size_t) l * 2 * ring_b_half;
+            peer_cache_[(size_t) l] = {reinterpret_cast<uint16_t*>(b1),
+                                       reinterpret_cast<uint16_t*>(b1 + ring_b_half), cap};
+        }
+    }
     allocs_.insert(allocs_.end(), new_dev0.begin(), new_dev0.end());
     unc_allocs_.insert(unc_allocs_.end(), new_unc0.begin(), new_unc0.end());
     peer_allocs_.insert(peer_allocs_.end(), new_dev1.begin(), new_dev1.end());
@@ -742,7 +1031,20 @@ void Dflash2Hook::commit(const int32_t* pos_d, int rows, void* stream, int row0)
             DsCommitSegs segs;
             segs.k[0] = c.k;
             segs.v[0] = c.v;
-            dspark_kv_commit_batch(s.kb, s.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, n, segs, c.cap, stream);
+#if defined(BASALT_HIP)
+            if (tp2_layers_) {
+                DsCommitSegs segs0, segs1;
+                segs0.k[0] = dev0_tp2_cache_[(size_t) l].k;
+                segs0.v[0] = dev0_tp2_cache_[(size_t) l].v;
+                segs1.k[0] = peer_cache_[(size_t) l].k;
+                segs1.v[0] = peer_cache_[(size_t) l].v;
+                dflash2_kv_commit_tp2_batch(s.kb, s.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, n, segs, segs0,
+                                            segs1, c.cap, stream);
+            } else
+#endif
+            {
+                dspark_kv_commit_batch(s.kb, s.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, n, segs, c.cap, stream);
+            }
         }
     }
 }
@@ -841,7 +1143,20 @@ void Dflash2Hook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill:
         DsCommitSegs segs;
         segs.k[0] = c.k;
         segs.v[0] = c.v;
-        dspark_kv_commit_batch(ps.kb, ps.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, keep, segs, c.cap, stream);
+#if defined(BASALT_HIP)
+        if (tp2_layers_) {
+            DsCommitSegs segs0, segs1;
+            segs0.k[0] = dev0_tp2_cache_[(size_t) l].k;
+            segs0.v[0] = dev0_tp2_cache_[(size_t) l].v;
+            segs1.k[0] = peer_cache_[(size_t) l].k;
+            segs1.v[0] = peer_cache_[(size_t) l].v;
+            dflash2_kv_commit_tp2_batch(ps.kb, ps.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, keep, segs, segs0,
+                                        segs1, c.cap, stream);
+        } else
+#endif
+        {
+            dspark_kv_commit_batch(ps.kb, ps.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, keep, segs, c.cap, stream);
+        }
     }
 }
 
@@ -855,7 +1170,7 @@ void Dflash2Hook::note(int64_t pos0, int rows) {
     hi_ = end;
 }
 
-void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer) {
+void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer, bool use_tp2) {
     bk::PdlScope pdl(true);
     const Dflash2Weights& w = *w_;
     const Dflash2Geometry& d = w.geo;
@@ -864,6 +1179,11 @@ void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer) {
     const auto mat = [](const void* p, int64_t rows, const float* scale, float* y, int64_t ld_y) {
         return wg::Matrix{(const uint8_t*) p, rows, scale, y, ld_y};
     };
+    const int n_q = use_tp2 ? kDf2Heads / 2 : kDf2Heads;
+    const int n_kv = use_tp2 ? kDf2KvHeads / 2 : kDf2KvHeads;
+    const int q_dim = n_q * kDf2HeadDim;
+    const int kv_dim = n_kv * kDf2HeadDim;
+    const int ff_cur = use_tp2 ? d.n_ff / 2 : d.n_ff;
 
     if (k == 0) {
         dflash2_block_inputs_batch(w.embedding, meta_d_, w.embed_norm, w.target_eps, w.mask, kDf2Block, 1, s.x, stream);
@@ -874,11 +1194,21 @@ void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer) {
         const float* sc = L.fp4_scale;
         wg::Call o;
         o.fmt = wg::Format::Nvfp4;
-        o.K = kDf2Q;
-        o.m[0] = mat(L.wo, kE, sc + 3, s.z, kE);
+        o.K = q_dim;
+        o.m[0] = mat(use_tp2 ? L.wo_tp2 : L.wo, kE, sc + 3, s.z, kE);
         wg::gemm(o, s.act_q, kDf2Block, s.ws, stream);
-        dflash2_conv2_add_norm_pack(s.z, s.dyn, kDf2Dyn, L.base_a, kDf2Block, 1, s.x, L.post_norm, d.rms_eps, s.act_a,
-                                    s.xn, stream);
+#if defined(BASALT_HIP)
+        if (use_tp2) {
+            dflash2_tp2_push_z(s.z, ar_z_unc_1_, kDf2Block, ar_seq_0_sig_, ar_flag_0to1_, df2_sys_wb_enabled(), stream);
+            dflash2_tp2_ar_conv2_add_norm_pack(s.z, ar_z_unc_0_, ar_seq_0_wait_, ar_flag_1to0_, s.dyn, kDf2Dyn,
+                                               L.base_a, kDf2Block, 1, s.x, L.post_norm, d.rms_eps, s.act_a, s.xn,
+                                               stream);
+        } else
+#endif
+        {
+            dflash2_conv2_add_norm_pack(s.z, s.dyn, kDf2Dyn, L.base_a, kDf2Block, 1, s.x, L.post_norm, d.rms_eps, s.act_a,
+                                        s.xn, stream);
+        }
 
         const void* gu_act = s.act_a;
 #if defined(BASALT_HIP)
@@ -899,26 +1229,49 @@ void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer) {
         gu.K = kE;
         gu.n = 2;
         gu.epi = wg::Epilogue::SwiGLU;
-        gu.m[0] = mat(L.gate, d.n_ff, sc + 4, nullptr, d.n_ff);
-        gu.m[1] = mat(L.up, d.n_ff, sc + 5, nullptr, d.n_ff);
+        if (use_tp2) {
+            const size_t gu_sc = bk::nvfp4p::scale_offset(d.n_ff, kE);
+            gu.m[0] = wg::Matrix{static_cast<const uint8_t*>(L.gate), ff_cur, sc + 4, nullptr, ff_cur,
+                                 static_cast<const uint8_t*>(L.gate) + gu_sc};
+            gu.m[1] = wg::Matrix{static_cast<const uint8_t*>(L.up), ff_cur, sc + 5, nullptr, ff_cur,
+                                 static_cast<const uint8_t*>(L.up) + gu_sc};
+        } else {
+            gu.m[0] = mat(L.gate, d.n_ff, sc + 4, nullptr, d.n_ff);
+            gu.m[1] = mat(L.up, d.n_ff, sc + 5, nullptr, d.n_ff);
+        }
         gu.act_out = s.act_h;
         wg::gemm(gu, gu_act, kDf2Block, s.ws, stream);
 
         wg::Call dn;
         dn.fmt = wg::Format::Nvfp4;
-        dn.K = d.n_ff;
-        dn.m[0] = mat(L.down, kE, sc + 6, s.z, kE);
+        dn.K = ff_cur;
+        dn.m[0] = mat(use_tp2 ? L.down_tp2 : L.down, kE, sc + 6, s.z, kE);
         wg::gemm(dn, s.act_h, kDf2Block, s.ws, stream);
-        if (k < d.n_layers) {
-            dflash2_conv2_add_norm_pack(s.z, s.dyn, kDf2Dyn, L.base_f, kDf2Block, 1, s.x,
-                                        w.layer[(size_t) k].attn_norm, d.rms_eps, s.act_a, s.xn, stream);
-        } else {
-            dflash2_conv2_add(s.z, s.dyn, kDf2Dyn, L.base_f, kDf2Block, 1, s.x, stream);
+#if defined(BASALT_HIP)
+        if (use_tp2) {
+            dflash2_tp2_push_z(s.z, ar_z_unc_1_, kDf2Block, ar_seq_0_sig_, ar_flag_0to1_, df2_sys_wb_enabled(), stream);
+            if (k < d.n_layers) {
+                dflash2_tp2_ar_conv2_add_norm_pack(s.z, ar_z_unc_0_, ar_seq_0_wait_, ar_flag_1to0_, s.dyn, kDf2Dyn,
+                                                   L.base_f, kDf2Block, 1, s.x, w.layer[(size_t) k].attn_norm,
+                                                   d.rms_eps, s.act_a, s.xn, stream);
+            } else {
+                dflash2_tp2_ar_conv2_add(s.z, ar_z_unc_0_, ar_seq_0_wait_, ar_flag_1to0_, s.dyn, kDf2Dyn, L.base_f,
+                                         kDf2Block, 1, s.x, stream);
+            }
+        } else
+#endif
+        {
+            if (k < d.n_layers) {
+                dflash2_conv2_add_norm_pack(s.z, s.dyn, kDf2Dyn, L.base_f, kDf2Block, 1, s.x,
+                                            w.layer[(size_t) k].attn_norm, d.rms_eps, s.act_a, s.xn, stream);
+            } else {
+                dflash2_conv2_add(s.z, s.dyn, kDf2Dyn, L.base_f, kDf2Block, 1, s.x, stream);
+            }
         }
     }
     if (k < d.n_layers) {
         const Dflash2Layer& L = w.layer[(size_t) k];
-        const Cache& c = cache_[(size_t) k];
+        const Cache& c = use_tp2 ? dev0_tp2_cache_[(size_t) k] : cache_[(size_t) k];
         const float* sc = L.fp4_scale;
         const void* qkv_act = s.act_a;
 #if defined(BASALT_HIP)
@@ -938,23 +1291,37 @@ void Dflash2Hook::stage(int k, int n, void* stream, bool use_peer) {
         qkv.fmt = wg::Format::Nvfp4;
         qkv.K = kE;
         qkv.n = 3;
-        qkv.m[0] = mat(L.wq, kDf2Q, sc + 0, s.q, kDf2Q);
-        qkv.m[1] = mat(L.wk, kDf2KV, sc + 1, s.kb, kDf2KV);
-        qkv.m[2] = mat(L.wv, kDf2KV, sc + 2, s.vb, kDf2KV);
+        if (use_tp2) {
+            qkv.m[0] = wg::Matrix{static_cast<const uint8_t*>(L.wq), q_dim, sc + 0, s.q, q_dim,
+                                  static_cast<const uint8_t*>(L.wq) + bk::nvfp4p::scale_offset(kDf2Q, kE)};
+            qkv.m[1] = wg::Matrix{static_cast<const uint8_t*>(L.wk), kv_dim, sc + 1, s.kb, kv_dim,
+                                  static_cast<const uint8_t*>(L.wk) + bk::nvfp4p::scale_offset(kDf2KV, kE)};
+            qkv.m[2] = wg::Matrix{static_cast<const uint8_t*>(L.wv), kv_dim, sc + 2, s.vb, kv_dim,
+                                  static_cast<const uint8_t*>(L.wv) + bk::nvfp4p::scale_offset(kDf2KV, kE)};
+        } else {
+            qkv.m[0] = mat(L.wq, kDf2Q, sc + 0, s.q, kDf2Q);
+            qkv.m[1] = mat(L.wk, kDf2KV, sc + 1, s.kb, kDf2KV);
+            qkv.m[2] = mat(L.wv, kDf2KV, sc + 2, s.vb, kDf2KV);
+        }
         wg::gemm(qkv, qkv_act, kDf2Block, s.ws, stream);
 
         DsBatchKv kv;
         kv.k[0] = c.k;
         kv.v[0] = c.v;
         dflash2_block_qk_prep_batch(s.q, s.kb, s.vb, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_, kDf2Block, 1,
-                                    s.qr, kv, c.cap, stream);
+                                    s.qr, kv, c.cap, stream, n_q, n_kv);
         return;
     }
 
 #if defined(BASALT_HIP)
     if (use_peer && w.peer_ready()) {
-        dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream,
-                                w.peer_scr_.act_unc, seq_0_sig_, seq_0_sig_ + 1, flag_0to1_, df2_sys_wb_enabled());
+        if (use_tp2) {
+            dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream);
+        } else {
+            dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream,
+                                    w.peer_scr_.act_unc, seq_0_sig_, seq_0_sig_ + 1, flag_0to1_,
+                                    df2_sys_wb_enabled());
+        }
         {
             wg::Call hc;
             hc.fmt = wg::Format::Nvfp4;
@@ -1031,6 +1398,124 @@ void Dflash2Hook::stage_peer_head(int n, void* peer_stream) {
                                ((size_t) n * w.head_total_chunks_ - 1) * sizeof(float2);
     dspark_p2p_signal_done(peer_tail, seq_1_sig_, flag_1to0_, peer_stream);
 }
+
+void Dflash2Hook::stage_peer_tp2(int n, void* peer_stream, bool block_win, int64_t pos, int64_t win) {
+    bk::PdlScope pdl(true);
+    const Dflash2Weights& w = *w_;
+    const Dflash2Geometry& d = w.geo;
+    const auto& ps = w.peer_scr_;
+    namespace wg = bk::wgemm;
+    const auto mat = [](const void* p, int64_t rows, const float* scale, float* y, int64_t ld_y) {
+        return wg::Matrix{(const uint8_t*) p, rows, scale, y, ld_y};
+    };
+    constexpr int kQ2 = kDf2Q / 2;
+    constexpr int kKv2 = kDf2KV / 2;
+    const int ff2 = d.n_ff / 2;
+    const bool sys_wb = df2_sys_wb_enabled();
+
+    dflash2_block_inputs_batch(w.embedding, peer_meta_d_, w.peer_embed_norm_, w.target_eps, w.peer_mask_, kDf2Block, 1,
+                               ps.x, peer_stream);
+    wg::norm_pack(ps.x, w.peer_layer_[0].attn_norm, d.rms_eps, kE, kDf2Block, ps.act_a, ps.xn, peer_stream);
+
+    for (int l = 0; l < d.n_layers; ++l) {
+        const Dflash2Layer& L = w.peer_layer_[(size_t) l];
+        const Cache& pc = peer_cache_[(size_t) l];
+        const float* sc = L.fp4_scale;
+
+        dflash2_conv_gemm_pack(L.conv_a, sc + 7, w.conv_fp4, ps.act_a, ps.xn, L.base_a, kDf2Block, 1, ps.dyn, kDf2Dyn,
+                               ps.act_conv, ps.ws.partial, ps.ws.tickets, peer_stream);
+
+        wg::Call qkv;
+        qkv.fmt = wg::Format::Nvfp4;
+        qkv.K = kE;
+        qkv.n = 3;
+        qkv.m[0] = mat(L.wq, kQ2, sc + 0, ps.q, kQ2);
+        qkv.m[1] = mat(L.wk, kKv2, sc + 1, ps.kb, kKv2);
+        qkv.m[2] = mat(L.wv, kKv2, sc + 2, ps.vb, kKv2);
+        wg::gemm(qkv, ps.act_conv, kDf2Block, ps.ws, peer_stream);
+
+        DsBatchKv kv;
+        kv.k[0] = pc.k;
+        kv.v[0] = pc.v;
+        dflash2_block_qk_prep_batch(ps.q, ps.kb, ps.vb, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, peer_meta_d_,
+                                    kDf2Block, 1, ps.qr, kv, pc.cap, peer_stream, kDf2Heads / 2, kDf2KvHeads / 2);
+
+        if (!block_win) {
+            bk::gqa_window_attn_dev(ps.qr, pc.k, pc.v, kDf2Heads / 2, kDf2KvHeads / 2, kDf2HeadDim, peer_meta_d_ + 1,
+                                    kDf2Block, d.window, pc.cap, ps.att_scr, ps.att_cells, df2_attn_splits(), nullptr,
+                                    nullptr, peer_stream, false, nullptr, nullptr, static_cast<uint16_t*>(ps.act_q));
+        } else {
+            const int64_t cells = pos + kDf2Block - std::max<int64_t>(0, pos - win + 1) + 64;
+            bk::gqa_window_attn(ps.qr, pc.k, pc.v, kDf2Heads / 2, kDf2KvHeads / 2, kDf2HeadDim, pos, kDf2Block,
+                                pos + kDf2Block, win, pc.cap, ps.att_scr, std::min(ps.att_cells, cells), nullptr,
+                                peer_stream, true, static_cast<uint16_t*>(ps.act_q));
+        }
+
+        wg::Call o;
+        o.fmt = wg::Format::Nvfp4;
+        o.K = kQ2;
+        o.m[0] = mat(L.wo, kE, sc + 3, ps.z, kE);
+        wg::gemm(o, ps.act_q, kDf2Block, ps.ws, peer_stream);
+        dflash2_tp2_push_z(ps.z, ar_z_unc_0_, kDf2Block, ar_seq_1_sig_, ar_flag_1to0_, sys_wb, peer_stream);
+        dflash2_tp2_ar_conv2_add_norm_pack(ps.z, ar_z_unc_1_, ar_seq_1_wait_, ar_flag_0to1_, ps.dyn, kDf2Dyn, L.base_a,
+                                           kDf2Block, 1, ps.x, L.post_norm, d.rms_eps, ps.act_a, ps.xn, peer_stream);
+
+        dflash2_conv_gemm_pack(L.conv_f, sc + 8, w.conv_fp4, ps.act_a, ps.xn, L.base_f, kDf2Block, 1, ps.dyn, kDf2Dyn,
+                               ps.act_conv, ps.ws.partial, ps.ws.tickets, peer_stream);
+
+        wg::Call gu;
+        gu.fmt = wg::Format::Nvfp4;
+        gu.K = kE;
+        gu.n = 2;
+        gu.epi = wg::Epilogue::SwiGLU;
+        gu.m[0] = mat(L.gate, ff2, sc + 4, nullptr, ff2);
+        gu.m[1] = mat(L.up, ff2, sc + 5, nullptr, ff2);
+        gu.act_out = ps.act_h;
+        wg::gemm(gu, ps.act_conv, kDf2Block, ps.ws, peer_stream);
+
+        wg::Call dn;
+        dn.fmt = wg::Format::Nvfp4;
+        dn.K = ff2;
+        dn.m[0] = mat(L.down, kE, sc + 6, ps.z, kE);
+        wg::gemm(dn, ps.act_h, kDf2Block, ps.ws, peer_stream);
+        dflash2_tp2_push_z(ps.z, ar_z_unc_0_, kDf2Block, ar_seq_1_sig_, ar_flag_1to0_, sys_wb, peer_stream);
+        if (l + 1 < d.n_layers) {
+            dflash2_tp2_ar_conv2_add_norm_pack(ps.z, ar_z_unc_1_, ar_seq_1_wait_, ar_flag_0to1_, ps.dyn, kDf2Dyn,
+                                               L.base_f, kDf2Block, 1, ps.x, w.peer_layer_[(size_t) l + 1].attn_norm,
+                                               d.rms_eps, ps.act_a, ps.xn, peer_stream);
+        } else {
+            dflash2_tp2_ar_conv2_add(ps.z, ar_z_unc_1_, ar_seq_1_wait_, ar_flag_0to1_, ps.dyn, kDf2Dyn, L.base_f,
+                                     kDf2Block, 1, ps.x, peer_stream);
+        }
+    }
+
+    dflash2_norm_draft_pack(ps.x, w.peer_norm_, d.rms_eps, kDf2Block, 1, n, ps.act_cached, nullptr, nullptr, peer_stream);
+    {
+        wg::Call hc;
+        hc.fmt = wg::Format::Nvfp4;
+        hc.K = kE;
+        hc.m[0] = wg::Matrix{static_cast<const uint8_t*>(w.peer_head_fp4_), w.head_fp4_rows1_, w.peer_head_fp4_scale_,
+                             ps.logits, w.head_fp4_rows1_};
+        wg::gemm(hc, ps.act_cached, n, ps.ws, peer_stream);
+    }
+    dflash2_top16_part(ps.logits, n, w.head_vocab1_, w.head_split_, w.head_total_chunks_, w.head_chunks0_,
+                       d.logit_softcap, w.shared_scr_.top_scr, true, peer_stream, w.head_fp4_rows1_);
+    const uint8_t* peer_tail = static_cast<const uint8_t*>(w.shared_scr_.top_scr) +
+                               (size_t) n * w.head_total_chunks_ * kDf2TopK * sizeof(float2) +
+                               ((size_t) n * w.head_total_chunks_ - 1) * sizeof(float2);
+    dspark_p2p_signal_done(peer_tail, seq_1_sig_, flag_1to0_, peer_stream);
+}
+
+void Dflash2Hook::sync_peer_kv(void* stream) {
+    if (!peer_kv_dirty_ || !tp2_layers_) return;
+    const Dflash2Geometry& d = w_->geo;
+    for (int l = 0; l < d.n_layers; ++l) {
+        const Cache& c = cache_[(size_t) l];
+        dflash2_kv_extract_tp2(c.k, c.v, dev0_tp2_cache_[(size_t) l].k, dev0_tp2_cache_[(size_t) l].v,
+                               peer_cache_[(size_t) l].k, peer_cache_[(size_t) l].v, lo_, hi_, c.cap, stream);
+    }
+    peer_kv_dirty_ = false;
+}
 #endif
 
 bool Dflash2Hook::full_graph(int n, void* stream) {
@@ -1038,8 +1523,10 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
 #if defined(BASALT_HIP)
     const bool use_peer = peer_ready();
+    const bool use_tp2 = tp2_layers_ready();
 #else
     constexpr bool use_peer = false;
+    constexpr bool use_tp2 = false;
 #endif
     if (!g) {
         cudaGraph_t graph = nullptr;
@@ -1049,13 +1536,14 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
         }
         const Dflash2Geometry& d = w_->geo;
         const auto& s = w_->shared_scr_;
-        stage(0, n, stream, use_peer);
+        stage(0, n, stream, use_peer, use_tp2);
         for (int k = 1; k <= d.n_layers; ++k) {
-            const Cache& c = cache_[(size_t) k - 1];
-            bk::gqa_window_attn_dev(s.qr, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, meta_d_ + 1, kDf2Block,
+            const Cache& c = use_tp2 ? dev0_tp2_cache_[(size_t) k - 1] : cache_[(size_t) k - 1];
+            bk::gqa_window_attn_dev(s.qr, c.k, c.v, use_tp2 ? kDf2Heads / 2 : kDf2Heads,
+                                    use_tp2 ? kDf2KvHeads / 2 : kDf2KvHeads, kDf2HeadDim, meta_d_ + 1, kDf2Block,
                                     d.window, c.cap, s.att_scr, s.att_cells, df2_attn_splits(), nullptr, nullptr,
                                     stream, false, nullptr, nullptr, static_cast<uint16_t*>(s.act_q));
-            stage(k, n, stream, use_peer);
+            stage(k, n, stream, use_peer, use_tp2);
         }
         const cudaError_t ce = cudaStreamEndCapture(st, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
@@ -1069,14 +1557,16 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
         }
     }
 #if defined(BASALT_HIP)
-    if (use_peer && !g_peer_head_[n]) {
+    cudaGraphExec_t& pg_exec = use_tp2 ? g_peer_full_[n] : g_peer_head_[n];
+    if (use_peer && !pg_exec) {
         (void) cudaSetDevice(peer_dev_);
         cudaGraph_t pg = nullptr;
         const cudaStream_t pst = (cudaStream_t) peer_stream_;
         cudaError_t pci = cudaStreamBeginCapture(pst, cudaStreamCaptureModeThreadLocal);
         if (pci == cudaSuccess) {
             try {
-                stage_peer_head(n, peer_stream_);
+                if (use_tp2) stage_peer_tp2(n, peer_stream_);
+                else stage_peer_head(n, peer_stream_);
             } catch (...) {
                 cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(pst, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -1090,7 +1580,7 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
                 throw;
             }
             const cudaError_t pce = cudaStreamEndCapture(pst, &pg);
-            pci = pce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g_peer_head_[n], pg, 0) : pce;
+            pci = pce == cudaSuccess ? cudaGraphInstantiateWithFlags(&pg_exec, pg, 0) : pce;
             if (pg) (void) cudaGraphDestroy(pg);
         }
         if (pci != cudaSuccess) {
@@ -1104,17 +1594,17 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
         (void) cudaSetDevice(dev0_);
         if (pci != cudaSuccess) {
             (void) cudaGetLastError();
-            g_peer_head_[n] = nullptr;
+            pg_exec = nullptr;
             (void) cudaGraphExecDestroy(g);
             g = nullptr;
-            basalt::log::warn("basalt inkling2", "dflash2: peer head graph failed (%s); falling back to stage graphs",
+            basalt::log::warn("basalt inkling2", "dflash2: peer graph failed (%s); falling back to non-graph",
                               cudaGetErrorString(pci));
             return false;
         }
     }
     bool peer_launched_async = false;
     if (use_peer && peer_launcher_) {
-        peer_launched_async = peer_launcher_(peer_launcher_ctx_, peer_dev_, peer_stream_, g_peer_head_[n]);
+        peer_launched_async = peer_launcher_(peer_launcher_ctx_, peer_dev_, peer_stream_, pg_exec);
     }
 #endif
     if (cudaGraphLaunch(g, st) != cudaSuccess) {
@@ -1124,7 +1614,7 @@ bool Dflash2Hook::full_graph(int n, void* stream) {
 #if defined(BASALT_HIP)
     if (use_peer && !peer_launched_async) {
         (void) cudaSetDevice(peer_dev_);
-        const cudaError_t le1 = cudaGraphLaunch(g_peer_head_[n], (cudaStream_t) peer_stream_);
+        const cudaError_t le1 = cudaGraphLaunch(pg_exec, (cudaStream_t) peer_stream_);
         (void) cudaSetDevice(dev0_);
         if (le1 != cudaSuccess) {
             (void) cudaGetLastError();
@@ -1175,6 +1665,20 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     if (!stream) graphs_ = false;
 #if defined(BASALT_HIP)
     if (!df2_graphs_enabled()) graphs_ = false;
+    const bool use_tp2 = tp2_layers_ready();
+    if (use_tp2) {
+        sync_peer_kv(stream);
+        (void) cudaEventRecord(static_cast<cudaEvent_t>(kv_evt_), (cudaStream_t) stream);
+        int prev = 0;
+        (void) cudaGetDevice(&prev);
+        (void) cudaSetDevice(peer_dev_);
+        (void) cudaStreamWaitEvent((cudaStream_t) peer_stream_, static_cast<cudaEvent_t>(kv_evt_), 0);
+        (void) cudaMemcpyAsync(peer_meta_d_, meta_h_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice,
+                               (cudaStream_t) peer_stream_);
+        (void) cudaSetDevice(prev);
+    }
+#else
+    constexpr bool use_tp2 = false;
 #endif
     try {
         int64_t win = d.window;
@@ -1184,17 +1688,27 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
             pending_ = n;
             return {};
         }
+#if defined(BASALT_HIP)
+        if (use_tp2) {
+            int prev = 0;
+            (void) cudaGetDevice(&prev);
+            (void) cudaSetDevice(peer_dev_);
+            stage_peer_tp2(n, peer_stream_, block_win, pos, win);
+            (void) cudaSetDevice(prev);
+        }
+#endif
         for (int k = 0; k <= d.n_layers; ++k) {
             if (k > 0) {
-                const Cache& c = cache_[(size_t) k - 1];
+                const Cache& c = use_tp2 ? dev0_tp2_cache_[(size_t) k - 1] : cache_[(size_t) k - 1];
                 const int64_t cells = pos + kDf2Block - std::max<int64_t>(0, pos - win + 1) + 64;
-                bk::gqa_window_attn(s.qr, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, pos, kDf2Block,
+                bk::gqa_window_attn(s.qr, c.k, c.v, use_tp2 ? kDf2Heads / 2 : kDf2Heads,
+                                    use_tp2 ? kDf2KvHeads / 2 : kDf2KvHeads, kDf2HeadDim, pos, kDf2Block,
                                     pos + kDf2Block, win, c.cap, s.att_scr, std::min(s.att_cells, cells), nullptr,
                                     stream, block_win, static_cast<uint16_t*>(s.act_q));
             }
-            if (!graphs_ || !stage_graph(k, n, stream)) {
-                graphs_ = false;
-                stage(k, n, stream);
+            if (use_tp2 || !graphs_ || !stage_graph(k, n, stream)) {
+                if (!use_tp2) graphs_ = false;
+                stage(k, n, stream, use_tp2, use_tp2);
             }
         }
     } catch (const std::exception& e) {
@@ -1274,6 +1788,9 @@ bool Dflash2Hook::running_restored(int64_t pos, const uint8_t* head) {
     }
     lo_ = pos - h[1];
     hi_ = pos;
+#if defined(BASALT_HIP)
+    peer_kv_dirty_ = tp2_layers_;
+#endif
     return true;
 }
 
@@ -1292,6 +1809,9 @@ bool Dflash2Hook::restore_cells(size_t kv_size, size_t at, int64_t positions, vo
     batch_owner_ = nullptr;
     batch_slot_ = -1;
     lo_ = hi_ = positions;   // empty until running_restored mounts the matching ring window
+#if defined(BASALT_HIP)
+    peer_kv_dirty_ = tp2_layers_;
+#endif
     return true;
 }
 
@@ -1434,14 +1954,30 @@ void Dflash2Batch::commit(Dflash2Hook* const* hooks, int n_seg, const bk::Window
                       nullptr, stream);
     }
 
-    DsCommitSegs segs;
+    DsCommitSegs segs, segs0, segs1;
     segs.at_d = at_d;
+    segs0.at_d = at_d;
+    segs1.at_d = at_d;
     const int64_t cap = hooks[0]->cache_[0].cap;
+    bool any_tp2 = false;
+#if defined(BASALT_HIP)
+    for (int i = 0; i < n_seg; ++i) any_tp2 = any_tp2 || hooks[i]->tp2_layers_;
+#endif
     for (int l = 0; l < d.n_layers; ++l) {
         const Dflash2Layer& L = w_->layer[(size_t) l];
         for (int i = 0; i < n_seg; ++i) {
             segs.k[i] = hooks[i]->cache_[(size_t) l].k;
             segs.v[i] = hooks[i]->cache_[(size_t) l].v;
+#if defined(BASALT_HIP)
+            if (hooks[i]->tp2_layers_) {
+                segs0.k[i] = hooks[i]->dev0_tp2_cache_[(size_t) l].k;
+                segs0.v[i] = hooks[i]->dev0_tp2_cache_[(size_t) l].v;
+                segs1.k[i] = hooks[i]->peer_cache_[(size_t) l].k;
+                segs1.v[i] = hooks[i]->peer_cache_[(size_t) l].v;
+            } else {
+                segs0.k[i] = segs0.v[i] = segs1.k[i] = segs1.v[i] = nullptr;
+            }
+#endif
         }
         for (int r0 = 0; r0 < rows; r0 += wg::kRows) {
             const int n = std::min(wg::kRows, rows - r0);
@@ -1453,7 +1989,15 @@ void Dflash2Batch::commit(Dflash2Hook* const* hooks, int n_seg, const bk::Window
             kv.m[1] = mat(L.wv, kDf2KV, L.fp4_scale + 2, c_vb_ + (size_t) r0 * kDf2KV, kDf2KV);
             wg::gemm(kv, static_cast<const uint16_t*>(c_act_) + (size_t) r0 * kE, n, ws_, stream);
         }
-        dspark_kv_commit_batch(c_kb_, c_vb_, L.k_norm, d.rms_eps, d.rope_base, pos_d, rows, segs, cap, stream);
+#if defined(BASALT_HIP)
+        if (any_tp2) {
+            dflash2_kv_commit_tp2_batch(c_kb_, c_vb_, L.k_norm, d.rms_eps, d.rope_base, pos_d, rows, segs, segs0,
+                                        segs1, cap, stream);
+        } else
+#endif
+        {
+            dspark_kv_commit_batch(c_kb_, c_vb_, L.k_norm, d.rms_eps, d.rope_base, pos_d, rows, segs, cap, stream);
+        }
     }
 }
 

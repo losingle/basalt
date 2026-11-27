@@ -68,11 +68,41 @@ void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dy
                                  int count, float* x, const float* norm_w, float eps, void* act_bf16, float* xn_out,
                                  void* stream);
 
-/// Per-head RMSNorm + plain NeoX RoPE (32 query heads, 8 KV heads, dim 128) for `count` blocks of `block` rows, reading
-/// each slot's start position from `meta[2 * s + 1]` and writing K, V into each slot's ring at (pos0 + t) % cap.
+/// Per-head RMSNorm + plain NeoX RoPE (`n_q` query heads, `n_kv` KV heads, dim 128) for `count` blocks of `block` rows,
+/// reading each slot's start position from `meta[2 * s + 1]` and writing K, V into each slot's ring at (pos0 + t) % cap.
 void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* vb, const float* q_norm, const float* k_norm,
                                  float eps, float rope_base, const int32_t* meta, int block, int count, float* q_out,
-                                 const DsBatchKv& kv, int64_t cap, void* stream);
+                                 const DsBatchKv& kv, int64_t cap, void* stream,
+                                 int n_q = kDf2Heads, int n_kv = kDf2KvHeads);
+
+/// Splits an NVFP4 plane matrix `[rows][K]` (`rows % 128 == 0`, `(K/2) % 64 == 0`) along K into `[rows][K/2]` halves.
+void dflash2_nvfp4p_split_k(const void* src, int64_t rows, int64_t K, void* dst_lo, void* dst_hi, void* stream);
+
+/// Context K/V commit with optional TP2 peer splits: writes all 8 heads into `segs` (`[cap][8][128]`), heads `[0..3]`
+/// into `segs0` (`[cap][4][128]`, optional), and heads `[4..7]` into `segs1` (`[cap][4][128]`, optional).
+void dflash2_kv_commit_tp2_batch(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
+                                 const int32_t* pos, int rows, const DsCommitSegs& segs, const DsCommitSegs& segs0,
+                                 const DsCommitSegs& segs1, int64_t cap, void* stream);
+
+/// Copies KV heads `[0..3]` and `[4..7]` of `[lo, hi)` ring cells from DEV0 `[cap][8][128]` into `[cap][4][128]`
+/// rings after snapshot restore.
+void dflash2_kv_extract_tp2(const uint16_t* k0, const uint16_t* v0, uint16_t* k_lo, uint16_t* v_lo, uint16_t* k_hi,
+                            uint16_t* v_hi, int64_t lo, int64_t hi, int64_t cap, void* stream);
+
+/// Pushes local partial `z_loc` (`[rows][kWidth]`) over P2P into `peer_z_unc[seq & 3]` and signals `peer_flag`.
+void dflash2_tp2_push_z(const float* z_loc, float* const peer_z_unc[4], int rows, uint32_t* seq_d, uint32_t* peer_flag,
+                        bool sys_wb, void* stream);
+
+/// Waits for `my_flag`, sums `z = z_loc + my_z_unc[seq & 3]`, runs fused `conv2_add_norm_pack` into `x`/`act_bf16`/`xn_out`.
+void dflash2_tp2_ar_conv2_add_norm_pack(const float* z_loc, float* const my_z_unc[4], uint32_t* wait_seq_d,
+                                        const uint32_t* my_flag, const float* dyn, int64_t ld_dyn, const float* base,
+                                        int block, int count, float* x, const float* norm_w, float eps, void* act_bf16,
+                                        float* xn_out, void* stream);
+
+/// Waits for `my_flag`, sums `z = z_loc + my_z_unc[seq & 3]`, runs `conv2_add` into `x`.
+void dflash2_tp2_ar_conv2_add(const float* z_loc, float* const my_z_unc[4], uint32_t* wait_seq_d, const uint32_t* my_flag,
+                              const float* dyn, int64_t ld_dyn, const float* base, int block, int count, float* x,
+                              void* stream);
 
 /// RMSNorm of draft rows t = 1..n_drafts (skipping row 0, the anchor) of `count` blocks in `x` ([count][block][kWidth]),
 /// packed in a single pass to BF16 `act_bf16` and Q8_1 `hq_q8_1`, with optional fp32 output `hd_opt`. When `peer_act_unc`

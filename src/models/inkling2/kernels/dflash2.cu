@@ -2,8 +2,10 @@
 // (include/basalt/models/inkling2/dflash2_kernels.hpp).
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "basalt/kernels/hip_wmma.cuh"
@@ -261,7 +263,8 @@ __global__ void __launch_bounds__(kThreads) conv2_add_kernel(const float* __rest
     }
 }
 
-// Fused post-conv residual add (x += conv_post(z)) + next sublayer's 16-warp RMSNorm + BF16 pack (z distinct from xn_out).
+// ---- fused post-conv residual add + RMSNorm + BF16 pack -------------------------------------------------------------
+
 __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* __restrict__ z,
                                                                   const float* __restrict__ dyn, int64_t ld_dyn,
                                                                   const float* __restrict__ base, int block,
@@ -317,6 +320,246 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
     }
 }
 
+__global__ void __launch_bounds__(256) nvfp4p_split_k_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K,
+                                                             uint8_t* __restrict__ dst_lo,
+                                                             uint8_t* __restrict__ dst_hi) {
+    const int64_t r = (int64_t) blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t K2 = K / 2;
+    const int vec_per_half = (int) (K2 / 32);
+    const uint8_t* s_row = src + (size_t) r * (size_t) (K / 2);
+    const auto* s_lo = reinterpret_cast<const uint4*>(s_row);
+    const auto* s_hi = reinterpret_cast<const uint4*>(s_row + (size_t) (K2 / 2));
+    auto* d_lo = reinterpret_cast<uint4*>(dst_lo + (size_t) r * (size_t) (K2 / 2));
+    auto* d_hi = reinterpret_cast<uint4*>(dst_hi + (size_t) r * (size_t) (K2 / 2));
+    for (int i = tid; i < vec_per_half; i += 256) {
+        d_lo[i] = s_lo[i];
+        d_hi[i] = s_hi[i];
+    }
+    if ((r & 127) == 0 && tid < 32) {
+        const int rb = (int) (r >> 7);
+        const int k64_half = (int) (K2 / 64);
+        const int k64_full = k64_half * 2;
+        const uint8_t* src_sc = src + basalt::kernels::nvfp4p::scale_offset(rows, K);
+        uint8_t* lo_sc = dst_lo + basalt::kernels::nvfp4p::scale_offset(rows, K2);
+        uint8_t* hi_sc = dst_hi + basalt::kernels::nvfp4p::scale_offset(rows, K2);
+        for (int t = 0; t < k64_half; ++t) {
+            reinterpret_cast<uint4*>(lo_sc + ((size_t) rb * k64_half + t) * 512)[tid] =
+                reinterpret_cast<const uint4*>(src_sc + ((size_t) rb * k64_full + t) * 512)[tid];
+            reinterpret_cast<uint4*>(hi_sc + ((size_t) rb * k64_half + t) * 512)[tid] =
+                reinterpret_cast<const uint4*>(src_sc + ((size_t) rb * k64_full + k64_half + t) * 512)[tid];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kDf2HeadDim) kv_extract_tp2_kernel(const uint16_t* __restrict__ k0,
+                                                                     const uint16_t* __restrict__ v0,
+                                                                     uint16_t* __restrict__ k_lo,
+                                                                     uint16_t* __restrict__ v_lo,
+                                                                     uint16_t* __restrict__ k_hi,
+                                                                     uint16_t* __restrict__ v_hi, int64_t p0,
+                                                                     int64_t cap) {
+    const int64_t p = p0 + (int64_t) blockIdx.x;
+    const int64_t cell = cap > 0 ? p % cap : p;
+    const int h = (int) blockIdx.y;
+    const int d = threadIdx.x;
+    const int64_t src_off = (cell * kDf2KvHeads + h) * kDf2HeadDim + d;
+    const uint16_t kv = k0[src_off];
+    const uint16_t vv = v0[src_off];
+    constexpr int kHalfKv = kDf2KvHeads / 2;
+    if (h < kHalfKv) {
+        if (k_lo) {
+            const int64_t dst_off = (cell * kHalfKv + h) * kDf2HeadDim + d;
+            k_lo[dst_off] = kv;
+            v_lo[dst_off] = vv;
+        }
+    } else if (k_hi) {
+        const int64_t dst_off = (cell * kHalfKv + (h - kHalfKv)) * kDf2HeadDim + d;
+        k_hi[dst_off] = kv;
+        v_hi[dst_off] = vv;
+    }
+}
+
+__global__ void __launch_bounds__(256) tp2_push_z_kernel(const float* __restrict__ z_loc, float* __restrict__ pz0,
+                                                          float* __restrict__ pz1, float* __restrict__ pz2,
+                                                          float* __restrict__ pz3, uint32_t* __restrict__ seq_d,
+                                                          uint32_t* __restrict__ peer_flag, bool sys_wb) {
+    pdl_wait();
+    __shared__ uint32_t sh_seq;
+    const int r = (int) blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tid == 0) sh_seq = seq_d[0] + 1u;
+    __syncthreads();
+    const uint32_t seq = sh_seq;
+    const uint32_t slot = seq & 3u;
+    float* dst = slot == 0u ? pz0 : (slot == 1u ? pz1 : (slot == 2u ? pz2 : pz3));
+    const auto* s4 = reinterpret_cast<const float4*>(z_loc + (int64_t) r * kWidth);
+    auto* d4 = reinterpret_cast<float4*>(dst + (int64_t) r * kWidth);
+#pragma unroll
+    for (int i = tid; i < kWidth / 4; i += 256) d4[i] = s4[i];
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    if (sys_wb) {
+        asm volatile("global_wb scope:SCOPE_SYS\n\ts_wait_storecnt 0x0" ::: "memory");
+    } else {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    }
+#else
+    (void) sys_wb;
+    __threadfence_system();
+#endif
+    __syncthreads();
+    if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t arrived = __hip_atomic_fetch_add(seq_d + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (arrived == gridDim.x - 1u) {
+            seq_d[1] = 0u;
+            seq_d[0] = seq;
+            const uint32_t* tail = reinterpret_cast<const uint32_t*>(dst + (int64_t) gridDim.x * kWidth - 1);
+            const uint32_t ack = __hip_atomic_load(tail, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            asm volatile("" : : "r"(ack) : "memory");
+            __hip_atomic_store(peer_flag, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+#else
+        if (atomicAdd(seq_d + 1, 1u) == gridDim.x - 1u) {
+            seq_d[1] = 0u;
+            seq_d[0] = seq;
+            __threadfence_system();
+            *peer_flag = seq;
+        }
+#endif
+    }
+}
+
+__global__ void __launch_bounds__(512) tp2_ar_conv2_add_norm_pack_kernel(
+    const float* __restrict__ z_loc, const float* __restrict__ mz0, const float* __restrict__ mz1,
+    const float* __restrict__ mz2, const float* __restrict__ mz3, uint32_t* __restrict__ wait_seq_d,
+    const uint32_t* __restrict__ my_flag, const float* __restrict__ dyn, int64_t ld_dyn, const float* __restrict__ base,
+    int block, float* __restrict__ x, const float* __restrict__ norm_w, float eps, uint16_t* __restrict__ act_bf16,
+    float* __restrict__ xn_out) {
+    __shared__ float red[16];
+    __shared__ uint32_t sh_seq;
+    pdl_launch_dependents();
+    const int tid = threadIdx.x;
+    const float* b2 = base + 2 * kWidth;
+    float wv[5], b0v[5], b1v[5];
+#pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const int c = tid + j * 512;
+        wv[j] = c < kWidth ? norm_w[c] : 0.f;
+        b0v[j] = c < kWidth ? b2[c] : 0.f;
+        b1v[j] = c < kWidth ? b2[kWidth + c] : 0.f;
+    }
+    pdl_wait();
+    if (tid == 0) {
+        const uint32_t seq = wait_seq_d[0] + 1u;
+        sh_seq = seq;
+#if defined(__HIP_PLATFORM_AMD__)
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {}
+        if (__hip_atomic_fetch_add(wait_seq_d + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+            gridDim.x - 1u) {
+            wait_seq_d[1] = 0u;
+            wait_seq_d[0] = seq;
+        }
+#else
+        while (*reinterpret_cast<const volatile uint32_t*>(my_flag) < seq) {}
+        __threadfence();
+        if (atomicAdd(wait_seq_d + 1, 1u) == gridDim.x - 1u) {
+            wait_seq_d[1] = 0u;
+            wait_seq_d[0] = seq;
+        }
+#endif
+    }
+    __syncthreads();
+    const uint32_t slot = sh_seq & 3u;
+    const float* pz = slot == 0u ? mz0 : (slot == 1u ? mz1 : (slot == 2u ? mz2 : mz3));
+    const int r = (int) blockIdx.x;
+    const int t = r % block;
+    const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kDf2ConvGroups;
+    const float* zr = z_loc + (int64_t) r * kWidth;
+    const float* zp = zr - kWidth;
+    const float* pr = pz + (int64_t) r * kWidth;
+    const float* pp = pr - kWidth;
+    float* xr = x + (int64_t) r * kWidth;
+    float xv[5];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const int c = tid + j * 512;
+        if (c < kWidth) {
+            const int g = c / kDf2ConvGroup;
+            float acc = (b0v[j] + dr[g]) * (zr[c] + pr[c]);
+            if (t > 0) acc += (b1v[j] + dr[kDf2ConvGroups + g]) * (zp[c] + pp[c]);
+            xv[j] = xr[c] + acc;
+            xr[c] = xv[j];
+            ss = fmaf(xv[j], xv[j], ss);
+        } else {
+            xv[j] = 0.f;
+        }
+    }
+    const float inv = rsqrtf(block_sum512(ss, red) / (float) kWidth + eps);
+    uint16_t* ar = act_bf16 + (int64_t) r * kWidth;
+    float* yr = xn_out ? xn_out + (int64_t) r * kWidth : nullptr;
+#pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const int c = tid + j * 512;
+        if (c < kWidth) {
+            const float v = xv[j] * inv * wv[j];
+            if (yr) yr[c] = v;
+            ar[c] = f2bf16(v);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) tp2_ar_conv2_add_kernel(
+    const float* __restrict__ z_loc, const float* __restrict__ mz0, const float* __restrict__ mz1,
+    const float* __restrict__ mz2, const float* __restrict__ mz3, uint32_t* __restrict__ wait_seq_d,
+    const uint32_t* __restrict__ my_flag, const float* __restrict__ dyn, int64_t ld_dyn, const float* __restrict__ base,
+    int block, float* __restrict__ x) {
+    __shared__ uint32_t sh_seq;
+    pdl_launch_dependents();
+    pdl_wait();
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        const uint32_t seq = wait_seq_d[0] + 1u;
+        sh_seq = seq;
+#if defined(__HIP_PLATFORM_AMD__)
+        while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {}
+        if (__hip_atomic_fetch_add(wait_seq_d + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+            gridDim.x - 1u) {
+            wait_seq_d[1] = 0u;
+            wait_seq_d[0] = seq;
+        }
+#else
+        while (*reinterpret_cast<const volatile uint32_t*>(my_flag) < seq) {}
+        __threadfence();
+        if (atomicAdd(wait_seq_d + 1, 1u) == gridDim.x - 1u) {
+            wait_seq_d[1] = 0u;
+            wait_seq_d[0] = seq;
+        }
+#endif
+    }
+    __syncthreads();
+    const uint32_t slot = sh_seq & 3u;
+    const float* pz = slot == 0u ? mz0 : (slot == 1u ? mz1 : (slot == 2u ? mz2 : mz3));
+    const int r = (int) blockIdx.x;
+    const int t = r % block;
+    const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kDf2ConvGroups;
+    const float* b2 = base + 2 * kWidth;
+    const float* zr = z_loc + (int64_t) r * kWidth;
+    const float* zp = zr - kWidth;
+    const float* pr = pz + (int64_t) r * kWidth;
+    const float* pp = pr - kWidth;
+    float* xr = x + (int64_t) r * kWidth;
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+        const int c = tid + i * kThreads;
+        const int g = c / kDf2ConvGroup;
+        float acc = (b2[c] + dr[g]) * (zr[c] + pr[c]);
+        if (t > 0) acc += (b2[kWidth + c] + dr[kDf2ConvGroups + g]) * (zp[c] + pp[c]);
+        xr[c] += acc;
+    }
+}
+
 // ---- block QK RMSNorm + NeoX RoPE + ring KV write (32 Q heads, 8 KV heads, dim 128) ---------------------------------
 
 struct Df2RopeFreq {
@@ -334,7 +577,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
     const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm, float eps,
     const __grid_constant__ Df2RopeFreq rope, const int32_t* __restrict__ meta, int block, float* __restrict__ q_out,
-    const __grid_constant__ DsBatchKv kv, int64_t cap) {
+    const __grid_constant__ DsBatchKv kv, int64_t cap, int n_q, int n_kv) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[4];
@@ -345,10 +588,10 @@ __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
     const int h = (int) blockIdx.y;
     const int d = threadIdx.x;
     const int lane = d & 31, warp = d >> 5;
-    const bool is_q = h < kDf2Heads;
-    const int head = is_q ? h : h - kDf2Heads;
-    const float xv = is_q ? q[((int64_t) r * kDf2Heads + head) * kDf2HeadDim + d]
-                          : kb[((int64_t) r * kDf2KvHeads + head) * kDf2HeadDim + d];
+    const bool is_q = h < n_q;
+    const int head = is_q ? h : h - n_q;
+    const float xv = is_q ? q[((int64_t) r * n_q + head) * kDf2HeadDim + d]
+                          : kb[((int64_t) r * n_kv + head) * kDf2HeadDim + d];
     const float ws = warp_sum(xv * xv);
     if (lane == 0) red[warp] = ws;
     __syncthreads();
@@ -362,13 +605,59 @@ __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
     __sincosf((float) p * rope.inv[pair], &sn, &cs);
     const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn) : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
     if (is_q) {
-        q_out[((int64_t) r * kDf2Heads + head) * kDf2HeadDim + d] = rot;
+        q_out[((int64_t) r * n_q + head) * kDf2HeadDim + d] = rot;
         return;
     }
     const int64_t cell = (int64_t) p % cap;
-    const int64_t dst_off = (cell * kDf2KvHeads + head) * kDf2HeadDim + d;
+    const int64_t dst_off = (cell * n_kv + head) * kDf2HeadDim + d;
     kv.k[s][dst_off] = __half_as_ushort(__float2half_rn(rot));
-    kv.v[s][dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t) r * kDf2KvHeads + head) * kDf2HeadDim + d]));
+    kv.v[s][dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t) r * n_kv + head) * kDf2HeadDim + d]));
+}
+
+__global__ void __launch_bounds__(kDf2HeadDim) kv_commit_tp2_batch_kernel(
+    const float* __restrict__ kb, const float* __restrict__ vb, const float* __restrict__ k_norm, float eps,
+    const __grid_constant__ Df2RopeFreq rope, const int32_t* __restrict__ pos,
+    const __grid_constant__ DsCommitSegs segs, const __grid_constant__ DsCommitSegs segs0,
+    const __grid_constant__ DsCommitSegs segs1, int64_t cap) {
+    pdl_wait();
+    __shared__ float red[4];
+    __shared__ float y_sh[kDf2HeadDim];
+    const int t = (int) blockIdx.x;
+    const int head = (int) blockIdx.y;
+    const int d = threadIdx.x;
+    const int lane = d & 31, warp = d >> 5;
+    const float xv = kb[((int64_t) t * kDf2KvHeads + head) * kDf2HeadDim + d];
+    const float ws = warp_sum(xv * xv);
+    if (lane == 0) red[warp] = ws;
+    __syncthreads();
+    const float inv = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.f / (float) kDf2HeadDim) + eps);
+    const float y = xv * inv * k_norm[d];
+    y_sh[d] = y;
+    __syncthreads();
+    const int pair = d & 63;
+    const int32_t p = pos[t];
+    float sn = 0.f, cs = 1.f;
+    __sincosf((float) p * rope.inv[pair], &sn, &cs);
+    const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn) : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
+    const uint16_t kh = __half_as_ushort(__float2half_rn(rot));
+    const uint16_t vh = __half_as_ushort(__float2half_rn(vb[((int64_t) t * kDf2KvHeads + head) * kDf2HeadDim + d]));
+    const int sk = segs.at_d ? basalt::kernels::seg_of(*segs.at_d, t) : 0;
+    const int64_t cell = cap > 0 ? (int64_t) p % cap : (int64_t) p;
+    const int64_t at = (cell * kDf2KvHeads + head) * kDf2HeadDim + d;
+    segs.k[sk][at] = kh;
+    segs.v[sk][at] = vh;
+    constexpr int kHalfKv = kDf2KvHeads / 2;
+    if (head < kHalfKv) {
+        if (segs0.k[sk]) {
+            const int64_t at0 = (cell * kHalfKv + head) * kDf2HeadDim + d;
+            segs0.k[sk][at0] = kh;
+            segs0.v[sk][at0] = vh;
+        }
+    } else if (segs1.k[sk]) {
+        const int64_t at1 = (cell * kHalfKv + (head - kHalfKv)) * kDf2HeadDim + d;
+        segs1.k[sk][at1] = kh;
+        segs1.v[sk][at1] = vh;
+    }
 }
 
 // ---- fused conv_a/f GEMM + conv2_pack (HIP gfx1201) -------------------------------------------------------------------
@@ -1377,13 +1666,79 @@ void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dy
 
 void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* vb, const float* q_norm, const float* k_norm,
                                  float eps, float rope_base, const int32_t* meta, int block, int count, float* q_out,
-                                 const DsBatchKv& kv, int64_t cap, void* stream) {
+                                 const DsBatchKv& kv, int64_t cap, void* stream, int n_q, int n_kv) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(block_qk_prep_batch_kernel, dim3((unsigned) rows, (unsigned) (kDf2Heads + kDf2KvHeads)), dim3(kDf2HeadDim), 0,
-               (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta, block, q_out, kv, cap);
+    launch_pdl(block_qk_prep_batch_kernel, dim3((unsigned) rows, (unsigned) (n_q + n_kv)), dim3(kDf2HeadDim), 0,
+               (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta, block, q_out, kv,
+               cap, n_q, n_kv);
     if (!stream) cudaDeviceSynchronize();
     check("block_qk_prep_batch");
+}
+
+void dflash2_nvfp4p_split_k(const void* src, int64_t rows, int64_t K, void* dst_lo, void* dst_hi, void* stream) {
+    if (rows <= 0 || K <= 0) return;
+    if (rows % 128 != 0 || (K / 2) % 64 != 0)
+        throw std::runtime_error("inkling2 dflash2 nvfp4p_split_k: unaligned dimensions");
+    nvfp4p_split_k_kernel<<<dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(src), rows, K, static_cast<uint8_t*>(dst_lo), static_cast<uint8_t*>(dst_hi));
+    if (!stream) cudaDeviceSynchronize();
+    check("nvfp4p_split_k");
+}
+
+void dflash2_kv_commit_tp2_batch(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
+                                 const int32_t* pos, int rows, const DsCommitSegs& segs, const DsCommitSegs& segs0,
+                                 const DsCommitSegs& segs1, int64_t cap, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(kv_commit_tp2_batch_kernel, dim3((unsigned) rows, kDf2KvHeads), dim3(kDf2HeadDim), 0,
+               (cudaStream_t) stream, kb, vb, k_norm, eps, make_df2_rope(rope_base), pos, segs, segs0, segs1, cap);
+    if (!stream) cudaDeviceSynchronize();
+    check("kv_commit_tp2_batch");
+}
+
+void dflash2_kv_extract_tp2(const uint16_t* k0, const uint16_t* v0, uint16_t* k_lo, uint16_t* v_lo, uint16_t* k_hi,
+                            uint16_t* v_hi, int64_t lo, int64_t hi, int64_t cap, void* stream) {
+    if (hi <= lo) return;
+    const int64_t span = cap > 0 ? std::min<int64_t>(hi - lo, cap) : (hi - lo);
+    const int64_t p0 = hi - span;
+    if (span <= 0) return;
+    kv_extract_tp2_kernel<<<dim3((unsigned) span, kDf2KvHeads), dim3(kDf2HeadDim), 0, (cudaStream_t) stream>>>(
+        k0, v0, k_lo, v_lo, k_hi, v_hi, p0, cap);
+    if (!stream) cudaDeviceSynchronize();
+    check("kv_extract_tp2");
+}
+
+void dflash2_tp2_push_z(const float* z_loc, float* const peer_z_unc[4], int rows, uint32_t* seq_d, uint32_t* peer_flag,
+                        bool sys_wb, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(tp2_push_z_kernel, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, z_loc, peer_z_unc[0],
+               peer_z_unc[1], peer_z_unc[2], peer_z_unc[3], seq_d, peer_flag, sys_wb);
+    if (!stream) cudaDeviceSynchronize();
+    check("tp2_push_z");
+}
+
+void dflash2_tp2_ar_conv2_add_norm_pack(const float* z_loc, float* const my_z_unc[4], uint32_t* wait_seq_d,
+                                        const uint32_t* my_flag, const float* dyn, int64_t ld_dyn, const float* base,
+                                        int block, int count, float* x, const float* norm_w, float eps, void* act_bf16,
+                                        float* xn_out, void* stream) {
+    const int rows = count * block;
+    if (rows <= 0) return;
+    launch_pdl(tp2_ar_conv2_add_norm_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z_loc,
+               my_z_unc[0], my_z_unc[1], my_z_unc[2], my_z_unc[3], wait_seq_d, my_flag, dyn, ld_dyn, base, block, x,
+               norm_w, eps, static_cast<uint16_t*>(act_bf16), xn_out);
+    if (!stream) cudaDeviceSynchronize();
+    check("tp2_ar_conv2_add_norm_pack");
+}
+
+void dflash2_tp2_ar_conv2_add(const float* z_loc, float* const my_z_unc[4], uint32_t* wait_seq_d, const uint32_t* my_flag,
+                              const float* dyn, int64_t ld_dyn, const float* base, int block, int count, float* x,
+                              void* stream) {
+    const int rows = count * block;
+    if (rows <= 0) return;
+    launch_pdl(tp2_ar_conv2_add_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z_loc,
+               my_z_unc[0], my_z_unc[1], my_z_unc[2], my_z_unc[3], wait_seq_d, my_flag, dyn, ld_dyn, base, block, x);
+    if (!stream) cudaDeviceSynchronize();
+    check("tp2_ar_conv2_add");
 }
 
 void dflash2_norm_draft_pack(const float* x, const float* norm_w, float eps, int block, int count, int n_drafts,
