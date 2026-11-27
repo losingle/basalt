@@ -259,10 +259,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         peer_dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };
-    if (!req.peer_devices.empty() && req.peer_devices[0] != device_ && req.expert_cache <= 0 &&
-        (g.n_expert % 2) == 0 && (kHeads % 2) == 0 && (kKvHeads % 2) == 0 &&
+    if (req.gpus.mode == program::GpuMode::Split || req.gpus.mode == program::GpuMode::Peer) {
+        return {model::Status::Refused,
+                "inkling2: HIP backend supports single-card or --gpu-mode tensor (split/peer modes are CUDA-only)"};
+    }
+    const std::vector<int> req_peers = req.gpus.peers();
+    if (req.gpus.mode == program::GpuMode::Tensor && !req_peers.empty() && req_peers[0] != device_ &&
+        req.expert_cache <= 0 && (g.n_expert % 2) == 0 && (kHeads % 2) == 0 && (kKvHeads % 2) == 0 &&
         (g.n_embd % 64) == 0 && (g.n_ff_exp % 64) == 0) {
-        const int pdev = req.peer_devices[0];
+        const int pdev = req_peers[0];
         int c01 = 0, c10 = 0;
         if (cudaDeviceCanAccessPeer(&c01, device_, pdev) == cudaSuccess &&
             cudaDeviceCanAccessPeer(&c10, pdev, device_) == cudaSuccess && c01 && c10) {
@@ -1315,7 +1320,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     }
 #endif
     if (dspark_) {   // DSPARK HOOK: the drafter's head folds, once the reads have landed
-        if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
+        if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr, pack_.geo.rms_eps); !r.ok()) return r;
 #if defined(BASALT_HIP)
         if (tp2_)
             if (model::Result r = dspark_->init_peer(device_, peer_device_); !r.ok()) return r;
@@ -1952,6 +1957,21 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                           "to RAM, the least routed first, as a conversation's caches grow",
                           (long long) n_copy_, (long long) spill_.spilled, (double) moved / (double) kGiB);
     }
+    return {};
+}
+
+std::string InklingModel::gpu_report(int card) const {
+    if (card < 0) return {};
+#if defined(BASALT_HIP)
+    if (tp2_) {
+        if (card == 0)
+            return "tensor card 0: " + std::to_string(pack_.geo.n_layers) + " layers, head rows 0.." +
+                   std::to_string(head_v0_);
+        if (card == 1)
+            return "tensor card 1: " + std::to_string(pack_.geo.n_layers) + " layers, head rows " +
+                   std::to_string(head_v0_) + ".." + std::to_string(pack_.geo.n_vocab);
+    }
+#endif
     return {};
 }
 

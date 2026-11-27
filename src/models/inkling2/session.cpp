@@ -896,7 +896,14 @@ public:
         if (m_.spill().any() && ex_tally_) {   // how decode's lookups fell between the card and RAM
             std::vector<uint32_t> t((size_t) expert_pairs());
             if (cudaMemcpy(t.data(), ex_tally_, t.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
-                const CardShare sh = card_share(t, g_.n_expert, [&](int l, int e) { return m_.on_card(l, e); });
+                const CardShare sh = card_share(
+                    t, g_.n_expert, [&](int l, int e) { return m_.on_card(l, e); },
+#if defined(BASALT_HIP)
+                    [&](int, int e) { return m_.tp2() && m_.tp2_expert_owner(e) == 1; }
+#else
+                    [](int, int) { return false; }
+#endif
+                );
                 const uint64_t all = sh.all, card = sh.card;
                 basalt::log::info("basalt inkling2", "experts: %llu decode lookups, %.2f%% on the card, %llu read from RAM",
                                   (unsigned long long) all, all ? 100.0 * (double) card / (double) all : 100.0,
@@ -1858,6 +1865,9 @@ public:
         if (save && (int64_t) hist_.size() - pos > kMaxRows)
             return {model::Status::Error, "inkling2: the rings have moved on more than " + std::to_string(kMaxRows) + " positions past the checkpoint"};
         if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "inkling2: a checkpoint past the session's position"};
+        st.head.clear();
+        st.regions.clear();
+        st.peer_regions.clear();
         const size_t kv_ring = (size_t) kConvRing * (size_t) kv_heads() * kHeadDim * 4, e_ring = (size_t) kConvRing * g_.n_embd * 4;
         for (VisitCache& c : vc_) {
             if (c.ring) {
@@ -1885,12 +1895,14 @@ public:
             st.peer_device = dev1_;
         }
 #endif
-        dspark_.running_regions(st);   // DSPARK HOOK
+        dspark_.running_state(pos, save, st);   // DSPARK HOOK
         st.stream = stream_;
         return {};
     }
 
-    model::Result running_restored(int64_t pos, const uint8_t*) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
+        if (!dspark_.running_restored(pos, head))
+            return {model::Status::Error, "inkling2: restoring the drafter's state failed"};
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         return {};
     }
@@ -2081,7 +2093,14 @@ public:
         if (cudaMemcpyAsync(t.data(), ex_tally_, t.size() * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {lookups_, lookups_, 0, 0};
-        const CardShare sh = card_share(t, g_.n_expert, [&](int l, int e) { return m_.on_card(l, e); });
+        const CardShare sh = card_share(
+            t, g_.n_expert, [&](int l, int e) { return m_.on_card(l, e); },
+#if defined(BASALT_HIP)
+            [&](int, int e) { return m_.tp2() && m_.tp2_expert_owner(e) == 1; }
+#else
+            [](int, int) { return false; }
+#endif
+        );
         return {(int64_t) sh.card, (int64_t) sh.all, 0, 0};
     }
     std::vector<CardExperts> experts_by_card() const override {

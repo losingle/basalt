@@ -38,6 +38,7 @@
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/options.hpp"
 #include "models/inkling2/pack.hpp"
 
@@ -50,6 +51,9 @@
 #include <vector>
 
 namespace basalt::models::inkling2 {
+
+class Dflash2Weights;
+class Dflash2Hook;
 
 constexpr int kDsMaxLayers = 4;
 
@@ -92,10 +96,12 @@ struct alignas(16) DsFoldAct {
 /// The drafter's weights on the main card, and what it shares with the target.
 class DsparkWeights {
 public:
+    DsparkWeights();
     ~DsparkWeights();
     /// After the start's reads have landed: the recurrence's projection split, the head folds made from the target's
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
-    model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
+    model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream,
+                         float target_eps = 1e-6f);
     const void* head_screen() const { return head_sc; }
 #if defined(BASALT_HIP)
     model::Result init_peer(int dev0, int dev1);
@@ -107,8 +113,9 @@ public:
     const void* fold_sc_peer() const { return fold_sc_peer_; }
     const float* fold_bp_peer() const { return fold_bp_peer_; }
 #endif
-    uint64_t bytes() const { return bytes_; }
+    uint64_t bytes() const;
     DsHead head_args() const;
+    std::unique_ptr<Dflash2Weights> df2;
 
     DsparkGeometry geo;
     int n_vocab = 0;
@@ -150,12 +157,13 @@ private:
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out);
 
 /// The device bytes a session's drafter takes for `context` positions with a tap of `tap_rows` rows (0 without a drafter).
-uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows, bool target_kv_fp8 = false);
+uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows = 8, bool target_kv_fp8 = false);
 
 /// What a session holds of the drafter: the tap the target fills, the drafter's caches and scratch, and the calls the session
 /// forwards. Without a drafter every call does nothing and draft_begin says the model has none.
 class DsparkHook {
 public:
+    DsparkHook();
     ~DsparkHook();
     /// `w` null: no drafter. `context` the session's positions; `tap_rows` the most rows one forward fills the tap with.
     /// `dump` (--diag-dump's directory, may be empty): every committed run's features and the first blocks' outputs (their
@@ -170,14 +178,29 @@ public:
         peer_launcher_ctx_ = ctx;
     }
 #endif
-    bool on() const { return w_ != nullptr; }
+    bool on() const { return w_ != nullptr || df2_ != nullptr; }
+    bool is_dflash2() const { return df2_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
     int slot_of_visit(int visit) const;
     /// Slot k's rows (fp32, kWidth each, contiguous): slots 0..2 the visits' inputs, slot 3 the final normed state.
     float* tap(int slot) const { return tap_ + (size_t) slot * tap_rows_ * kWidth; }
+    float* tap_base() const { return tap_; }
+    int tap_rows() const { return tap_rows_; }
+    void use_tap(float* tap, int rows);
+    struct PromptScratch {
+        float* mix = nullptr;         ///< [3][rows][kWidth]
+        float* kb = nullptr;          ///< [rows][kKvHeads * kHeadDim]
+        float* vb = nullptr;          ///< [rows][kKvHeads * kHeadDim]
+        void* xq = nullptr;           ///< MMQ q8_1 rows for [rows][kWidth]
+        int32_t* pos3 = nullptr;      ///< [rows][3]
+        const int32_t* bounds = nullptr;  ///< {0, rows}
+        const int32_t* ident = nullptr;   ///< 0..rows-1
+    };
     /// Enqueues the context keys and values of the forward's `rows` rows (positions pos_d[0..rows), contiguous, on the
     /// device) from the tap. Only fixed addresses: a captured forward may hold it.
-    void commit(const int32_t* pos_d, int rows, void* stream);
+    void commit(const int32_t* pos_d, int rows, void* stream, int row0 = 0);
+    /// Batched commit for DFlash 2 prompt chunks: projects through MMQ using caller scratch.
+    void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s, void* stream);
     /// Enqueues the context keys and values of `rows` rows from external per-target tap pointers `taps[kDsTargets]`
     /// (each pointing to `rows * kWidth` contiguous fp32 values on dev0). Used by batched decode (`decode_batch`).
     void commit_from(const float* const* taps, const int32_t* pos_d, int rows, void* stream);
@@ -194,6 +217,8 @@ public:
     /// Conversations: the sliding-window layers' rings are running state, the full layers' cells go with the target's.
     size_t running_bytes() const;
     void running_regions(core::RunningState& st) const;
+    void running_state(int64_t pos, bool save, core::RunningState& st) const;
+    bool running_restored(int64_t pos, const uint8_t* head);
     size_t cells_bytes(int64_t positions) const;
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
@@ -223,6 +248,7 @@ private:
     void stage_peer_full(int n, int bucket, void* peer_stream);
 #endif
     const DsparkWeights* w_ = nullptr;
+    std::unique_ptr<Dflash2Hook> df2_;
     std::vector<void*> allocs_, pinned_;
     std::vector<Cache> cache_;
     std::vector<int> slot_;                 ///< by visit

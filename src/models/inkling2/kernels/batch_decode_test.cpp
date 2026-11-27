@@ -65,7 +65,12 @@ void run_arm(const model::ModelAdapter& adapter, const std::string& pack, bool t
     req.sessions = want_sessions;
     req.draft = true;
     req.spec = 8;
-    if (tp2) req.peer_devices = {1};
+    if (tp2) {
+        req.gpus.mode = program::GpuMode::Tensor;
+        req.gpus.cards.resize(2);
+        req.gpus.cards[0].device = 0;
+        req.gpus.cards[1].device = 1;
+    }
 
     model::Started started;
     if (const model::Result r = adapter.start(req, started); !r.ok()) {

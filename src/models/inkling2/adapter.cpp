@@ -10,6 +10,8 @@
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::inkling2 {
 namespace {
 
@@ -32,33 +34,47 @@ public:
         f.trigger_pattern = "<\\|message_model\\|>[^<]";
         return f;
     }
-    PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2}; }
-    int max_expert_cards() const override { return 0; }
+    // A reply is a list of blocks, each opened by <|message_model|> and ended by <|end_message|>: thinking blocks
+    // (<|content_thinking|>), then the answer (<|content_text|>, or text right after the header).
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.header = "<|message_model|>";
+        f.think_open = "<|content_thinking|>";
+        f.think_close = "<|end_message|>";
+        f.answer_open = "<|content_text|>";
+        return f;
+    }
+    PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, kIgnoreMerges}; }
+    // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
+#if defined(BASALT_HIP)
+    program::GpuModes gpu_modes() const override { return {0, 0, 2}; }
+#else
+    program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
+#endif
     const char* model_name() const override { return "Inkling-2-Mini"; }
     const char* community_quant() const override { return "NVFP4"; }   // NVFP4 experts, Q8_0 dense
 
-    // --kv: the attention caches as fp16 (the default) or fp8; --spec, --spec-oracle, --diag-teacher, --draft-log
+    // --kv: attention caches as fp16 (default), fp8 or scaled int8; --spec, --draft-log: drafter windows
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--kv") {
             o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--spec-oracle") {
-            o.spec_oracle = args.next("--spec-oracle");
-            return true;
-        }
-        if (a == "--diag-teacher") {
-            o.diag_teacher = true;
             return true;
         }
         return dspark_parse_flag(a, args, o);   // DSPARK HOOK
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+#if defined(BASALT_HIP)
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
-            basalt::log::error("basalt inkling2", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());
+            basalt::log::error("basalt inkling2", "--kv %s: HIP backend supports fp16 (the default) or fp8; int8 KV cache is CUDA-only", o.kv.c_str());
             return 2;
         }
+#else
+        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8") {
+            basalt::log::error("basalt inkling2", "--kv %s: the attention caches are fp16 (the default), fp8 or int8", o.kv.c_str());
+            return 2;
+        }
+#endif
         dspark_finish_flags(o);   // DSPARK HOOK
         return std::nullopt;
     }

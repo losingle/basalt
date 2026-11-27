@@ -374,7 +374,11 @@ void gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void*
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) p.ks * kRows * pr > ws.partial_floats || (size_t) p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
+#if defined(__HIP_PLATFORM_AMD__)
     const int nt = T > 16 ? 4 : T > 8 ? 2 : 1;
+#else
+    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;
+#endif
     const bool fuse_norm = (norm_w != nullptr && norm_act_out != nullptr && norm_ss != nullptr && norm_done != nullptr &&
                             c.fmt == Format::Nvfp4 && c.epi == Epilogue::Add && c.n == 1 && nt == 1 && act_mode >= 1);
     const bool use_splitk = (c.fmt == Format::Nvfp4 && p.ks > 1 && c.epi != Epilogue::SwiGLU && act_mode >= 1);

@@ -67,6 +67,11 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrReservedSharedMemoryPerBlock hipDeviceAttributeReservedSharedMemPerBlock
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrWarpSize hipDeviceAttributeWarpSize
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+
+#ifndef __grid_constant__
+#define __grid_constant__
+#endif
 
 // Runtime API mappings
 #define cudaMalloc hipMalloc

@@ -6,6 +6,7 @@
 // The forward follows vLLM's Inkling 2 DSpark draft (vllm/models/inkling2/nvidia/dspark.py, Apache-2.0, Copyright
 // contributors to the vLLM project).
 #include "models/inkling2/dspark.hpp"
+#include "models/inkling2/dflash2.hpp"
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
@@ -437,6 +438,8 @@ uint64_t dspark_ws_bytes(const DsparkGeometry& d) {
 
 // ---- weights --------------------------------------------------------------------------------------------------------------
 
+DsparkWeights::DsparkWeights() = default;
+
 DsparkWeights::~DsparkWeights() {
 #if defined(BASALT_HIP)
     if (peer_dev_ >= 0 && !peer_allocs_.empty()) {
@@ -477,8 +480,17 @@ void* DsparkWeights::dev(size_t bytes, bool& ok) {
     return p;
 }
 
+uint64_t DsparkWeights::bytes() const { return df2 ? df2->bytes() : bytes_; }
+
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out) {
     out.reset();
+    if (pack.dflash2.present) {
+        std::unique_ptr<Dflash2Weights> df2;
+        if (model::Result r = dflash2_plan(pack, reads, file, device, df2); !r.ok()) return r;
+        out = std::make_unique<DsparkWeights>();
+        out->df2 = std::move(df2);
+        return {};
+    }
     const DsparkGeometry& d = pack.dspark;
     if (!d.present) return {};
     const Geometry& g = pack.geo;
@@ -617,7 +629,9 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     return {};
 }
 
-model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, const float* en, void* stream) {
+model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, const float* en, void* stream,
+                                    float target_eps) {
+    if (df2) return df2->finish(head_q8, emb, en, target_eps, stream);
     head = head_q8;
     embedding = emb;
     embed_norm = en;
@@ -670,6 +684,7 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
 
 #if defined(BASALT_HIP)
 model::Result DsparkWeights::init_peer(int dev0, int dev1) {
+    if (df2) return {};
     if (!finished_ || peer_ready() || dev1 < 0 || dev1 == dev0) return {};
     const int n_tiles = (int) ((n_vocab + 31) / 32);
     if (n_tiles < 2) return {};
@@ -754,6 +769,7 @@ DsHead DsparkWeights::head_args() const {
 }
 
 uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows, bool target_kv_fp8) {
+    if (pack.dflash2.present) return dflash2_session_bytes(pack);
     const DsparkGeometry& d = pack.dspark;
     if (!d.present) return 0;
     const uint64_t E = kE, V = (uint64_t) pack.geo.n_vocab, ff = (uint64_t) d.n_ff, R = kDsBlock;
@@ -810,6 +826,8 @@ void DsparkHook::destroy_graphs() {
         }
 }
 
+DsparkHook::DsparkHook() = default;
+
 DsparkHook::~DsparkHook() {
     destroy_graphs();
     dspark_kv_staging_free(this);
@@ -847,12 +865,23 @@ void* DsparkHook::dev(size_t bytes, bool& ok) {
 bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, const std::string& dump,
                       std::string& err, int dev0, int peer_dev, void* peer_stream, bool target_kv_fp8) {
     if (!w) return true;
-    const DsparkGeometry& d = w->geo;
-    const size_t E = kE, V = (size_t) w->n_vocab, ff = (size_t) d.n_ff, R = kDsBlock;
+    const size_t E = kE;
     bool ok = true;
     auto f = [&](size_t n) { return (float*) dev(n * 4, ok); };
     tap_rows_ = std::max(tap_rows, kSlice);
     context_ = context;
+    if (w->df2) {
+        tap_ = f(4 * (size_t) tap_rows_ * E);
+        if (!ok) {
+            err = "out of device memory for the drafter";
+            return false;
+        }
+        w_ = w;
+        df2_ = std::make_unique<Dflash2Hook>();
+        return df2_->init(w->df2.get(), g, context, tap_rows_, tap_, err);
+    }
+    const DsparkGeometry& d = w->geo;
+    const size_t V = (size_t) w->n_vocab, ff = (size_t) d.n_ff, R = kDsBlock;
     kv_fp8_ = dspark_kv_fp8_enabled(target_kv_fp8, context);
 #if defined(BASALT_HIP)
     // init_peer() runs in Model::prepare() AFTER Session::init(), so do not gate on w->peer_ready() here;
@@ -992,7 +1021,7 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
 
 #if defined(BASALT_HIP)
 bool DsparkHook::attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err) {
-    if (!w_ || dump_ || peer_dev < 0 || !peer_stream || peer_ready()) return true;
+    if (df2_ || !w_ || dump_ || peer_dev < 0 || !peer_stream || peer_ready()) return true;
     dev0_ = dev0;
     destroy_graphs();
     int prev = 0;
@@ -1204,6 +1233,7 @@ bool DsparkHook::use_peer_for(int n) const {
 #endif
 
 int DsparkHook::slot_of_visit(int visit) const {
+    if (df2_) return df2_->slot_of_visit(visit);
     return w_ && visit >= 0 && visit < (int) slot_.size() ? slot_[(size_t) visit] : -1;
 }
 
@@ -1279,15 +1309,47 @@ void DsparkHook::commit_taps(const DsTapPtrs& taps, const int32_t* pos_d, int ro
     }
 }
 
-void DsparkHook::commit(const int32_t* pos_d, int rows, void* stream) {
+void DsparkHook::use_tap(float* tap, int rows) {
+    tap_ = tap;
+    tap_rows_ = rows;
+    if (df2_) df2_->use_tap(tap, rows);
+}
+
+void DsparkHook::commit(const int32_t* pos_d, int rows, void* stream, int row0) {
+    if (df2_) {
+        df2_->commit(pos_d, rows, stream, row0);
+        return;
+    }
+    (void) row0;
     if (!w_ || rows <= 0) return;
     DsTapPtrs taps;
     for (int k = 0; k < kDsTargets; ++k) taps.p[k] = tap(k);
     commit_taps(taps, pos_d, rows, stream);
 }
 
+void DsparkHook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s,
+                               void* stream) {
+    if (df2_) {
+        df2_->commit_prompt(pos_d, rows, mmq, s, stream);
+        return;
+    }
+    (void) pos_d;
+    (void) rows;
+    (void) mmq;
+    (void) s;
+    (void) stream;
+}
+
 void DsparkHook::commit_from(const float* const* taps, const int32_t* pos_d, int rows, void* stream) {
     if (!w_ || rows <= 0 || !taps) return;
+    if (df2_) {
+        for (int k = 0; k < kDsTargets; ++k) {
+            if (taps[k] != tap(k))
+                cudaMemcpyAsync(tap(k), taps[k], (size_t) rows * kE * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+        }
+        df2_->commit(pos_d, rows, stream, 0);
+        return;
+    }
     DsTapPtrs tp;
     for (int k = 0; k < kDsTargets; ++k) tp.p[k] = taps[k];
     commit_taps(tp, pos_d, rows, stream);
@@ -1419,6 +1481,10 @@ void DsparkHook::commit_prompt(const int32_t* pos_d, int64_t pos0, int rows, int
 #endif
 
 void DsparkHook::note(int64_t pos0, int rows) {
+    if (df2_) {
+        df2_->note(pos0, rows);
+        return;
+    }
     if (!w_ || rows <= 0) return;
     if (pos0 > hi_ || pos0 + rows < lo_) lo_ = pos0;   // a gap or a jump back: the record starts again at this run
     else lo_ = std::min(lo_, pos0);
@@ -1968,6 +2034,7 @@ model::Result DsparkHook::run_block_once(int32_t anchor, int64_t pos, int n, boo
 }
 
 model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream) {
+    if (df2_) return df2_->draft_begin(anchor, pos, n, stream);
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     pending_ = 0;
     chain_want_ = 0;
@@ -1990,6 +2057,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
 
 model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, const model::ModelSession::DraftNeed& need,
                                     void* stream) {
+    if (df2_) return df2_->draft_end(ids, conf, max_n, n, stream);
     n = 0;
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     if (pending_ == 0) return {};
@@ -2108,6 +2176,7 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
 }
 
 size_t DsparkHook::running_bytes() const {
+    if (df2_) return df2_->running_bytes();
     size_t n = 0;
     for (const Cache& c : cache_)
         if (c.ring) n += 2 * (size_t) c.cap * kKV * 2;
@@ -2122,7 +2191,25 @@ void DsparkHook::running_regions(core::RunningState& st) const {
     }
 }
 
+void DsparkHook::running_state(int64_t pos, bool save, core::RunningState& st) const {
+    if (df2_) {
+        df2_->running_state(pos, save, st);
+        return;
+    }
+    (void) pos;
+    (void) save;
+    running_regions(st);
+}
+
+bool DsparkHook::running_restored(int64_t pos, const uint8_t* head) {
+    if (df2_) return df2_->running_restored(pos, head);
+    (void) pos;
+    (void) head;
+    return true;
+}
+
 size_t DsparkHook::cells_bytes(int64_t positions) const {
+    if (df2_) return 0;
     size_t n = 0;
     for (const Cache& c : cache_) {
         if (c.ring) continue;
@@ -2482,6 +2569,7 @@ bool ds_restore_scales(int dev0, int dev1, cudaStream_t s0, cudaStream_t s1,
 }  // namespace
 
 bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const {
+    if (df2_) return df2_->save_cells(positions, stream);
     if (positions < 0) return false;
     const cudaStream_t cu_st = (cudaStream_t) stream;
     (void) cudaStreamSynchronize(cu_st);
@@ -2590,6 +2678,7 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
 }
 
 bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream) {
+    if (df2_) return df2_->restore_cells(kv.size(), at, positions, stream);
     if (positions < 0) return false;
     const cudaStream_t cu_st = (cudaStream_t) stream;
     (void) cudaStreamSynchronize(cu_st);
@@ -2706,7 +2795,8 @@ void dspark_finish_flags(program::CommonOptions& o) {
     core::ModelFile file;
     std::string err;
     const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-    const bool present = kv != nullptr && kv->get("inkling2.dspark.block_count") != nullptr;
+    const bool present = kv != nullptr &&
+                         (kv->get("inkling2.dspark.block_count") != nullptr || kv->get("inkling2.dflash2.block_count") != nullptr);
     // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it
     if (!o.spec_given) o.spec = present ? kDsBlock : 0;
     if (o.spec >= 2 && !present) {

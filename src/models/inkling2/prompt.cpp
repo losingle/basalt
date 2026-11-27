@@ -573,7 +573,19 @@ private:
             attnres_mix(st, m_.output_query(), 1, rows, 1e-6f, b_.mix, (int64_t) rows * E, stream_);
             bk::rms_norm_rows(b_.mix, m_.output_norm(), rows, E, g_.rms_eps, ds_.tap(kDsTargets - 1), stream_);
 #if defined(BASALT_HIP)
-            ds_.commit_prompt(b_.pos, pos0, rows, 0, prompt_end, stream_);
+            if (ds_.is_dflash2()) {
+                DsparkHook::PromptScratch ps;
+                ps.mix = b_.mix;
+                ps.kb = b_.yk;
+                ps.vb = b_.yv;
+                ps.xq = b_.xqd;
+                ps.pos3 = reinterpret_cast<int32_t*>(b_.rlog);
+                ps.bounds = b_.dbounds;
+                ps.ident = b_.ident;
+                ds_.commit_prompt(b_.pos, rows, mmq_, ps, stream_);
+            } else {
+                ds_.commit_prompt(b_.pos, pos0, rows, 0, prompt_end, stream_);
+            }
 #else
             (void) prompt_end;
             ds_.commit(b_.pos, rows, stream_);
@@ -1590,7 +1602,8 @@ private:
                 cudaStreamWaitEvent(ds_stream_, ev_tap_sent_[s], 0);
                 if (pc >= 0) cudaEventRecord(prof_ev0_[pc][4], ds_stream_);
                 prompt_rows(pp_ds_pos_[s], pos0, rows, pp_ds_dbounds_, ds_stream_);
-                ds_.commit_prompt(pp_ds_pos_[s], pos0, rows, s * kPpMaxChunk, pos + n, ds_stream_);
+                if (ds_.is_dflash2()) ds_.commit(pp_ds_pos_[s], rows, ds_stream_, s * kPpMaxChunk);
+                else ds_.commit_prompt(pp_ds_pos_[s], pos0, rows, s * kPpMaxChunk, pos + n, ds_stream_);
                 if (pc >= 0) cudaEventRecord(prof_ev0_[pc][5], ds_stream_);
                 cudaEventRecord(ev_ds_done_[s], ds_stream_);
                 ds_armed[(size_t) s] = true;
