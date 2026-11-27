@@ -56,12 +56,10 @@ public:
     void* fc_p = nullptr;                ///< [2304][9216] Q8 planes (Tensor Core wgemm decode/batch commit)
     float *hidden_norm = nullptr, *norm = nullptr, *mask = nullptr;
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
-    void* head_fp4 = nullptr;            ///< NVFP4 planes [n_vocab][2304] (when n_vocab % 128 == 0; else Q8 head wgemm)
+    void* head_fp4 = nullptr;            ///< NVFP4 planes [head_fp4_rows][2304] (aligned to 128 on HIP for padded FP4 head)
     float* head_fp4_scale = nullptr;
-#if defined(BASALT_HIP)
-    void* head_q8_soa = nullptr;         ///< lossless SoA Q8_0 full-vocab copy when !head_fp4
-#endif
-    const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
+    int head_fp4_rows = 0;               ///< padded row count >= n_vocab when head_fp4 != nullptr
+    const void* head = nullptr;          ///< target's Q8 head (exact rescoring of top candidates)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
 
@@ -110,7 +108,9 @@ public:
     }
     void commit(const int32_t* pos_d, int rows, void* stream, int row0 = 0);
     void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq,
-                       const DsparkHook::PromptScratch& s, void* stream);
+                       const DsparkHook::PromptScratch& s, void* stream, int64_t pos0 = 0, int64_t prompt_end = 0);
+    void commit_prompt_window(const int32_t* pos_d, int64_t pos0, int rows, int row0, int64_t prompt_end, void* stream);
+    int64_t ring_capacity() const { return w_ ? cache_[0].cap : 0; }
     void note(int64_t pos0, int rows);
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
@@ -132,6 +132,7 @@ private:
     void* dev(size_t bytes, bool& ok);
     void stage(int k, int n, void* stream);
     bool stage_graph(int k, int n, void* stream);
+    bool full_graph(int n, void* stream);
 
     const Dflash2Weights* w_ = nullptr;
     std::vector<void*> allocs_, pinned_;
@@ -146,6 +147,7 @@ private:
     float *conf_h_ = nullptr, *conf_d_ = nullptr;
     cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
     cudaGraphExec_t g_head_[kDf2Block] = {};
+    cudaGraphExec_t g_full_[kDf2Block] = {};
     bool graphs_ = true;
 
     int64_t lo_ = 0, hi_ = 0;

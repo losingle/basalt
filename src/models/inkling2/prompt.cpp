@@ -582,7 +582,7 @@ private:
                 ps.pos3 = reinterpret_cast<int32_t*>(b_.rlog);
                 ps.bounds = b_.dbounds;
                 ps.ident = b_.ident;
-                ds_.commit_prompt(b_.pos, rows, mmq_, ps, stream_);
+                ds_.commit_prompt(b_.pos, rows, mmq_, ps, stream_, pos0, prompt_end);
             } else {
                 ds_.commit_prompt(b_.pos, pos0, rows, 0, prompt_end, stream_);
             }
@@ -1602,8 +1602,7 @@ private:
                 cudaStreamWaitEvent(ds_stream_, ev_tap_sent_[s], 0);
                 if (pc >= 0) cudaEventRecord(prof_ev0_[pc][4], ds_stream_);
                 prompt_rows(pp_ds_pos_[s], pos0, rows, pp_ds_dbounds_, ds_stream_);
-                if (ds_.is_dflash2()) ds_.commit(pp_ds_pos_[s], rows, ds_stream_, s * kPpMaxChunk);
-                else ds_.commit_prompt(pp_ds_pos_[s], pos0, rows, s * kPpMaxChunk, pos + n, ds_stream_);
+                ds_.commit_prompt(pp_ds_pos_[s], pos0, rows, s * kPpMaxChunk, pos + n, ds_stream_);
                 if (pc >= 0) cudaEventRecord(prof_ev0_[pc][5], ds_stream_);
                 cudaEventRecord(ev_ds_done_[s], ds_stream_);
                 ds_armed[(size_t) s] = true;

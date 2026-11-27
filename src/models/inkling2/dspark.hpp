@@ -199,8 +199,9 @@ public:
     /// Enqueues the context keys and values of the forward's `rows` rows (positions pos_d[0..rows), contiguous, on the
     /// device) from the tap. Only fixed addresses: a captured forward may hold it.
     void commit(const int32_t* pos_d, int rows, void* stream, int row0 = 0);
-    /// Batched commit for DFlash 2 prompt chunks: projects through MMQ using caller scratch.
-    void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s, void* stream);
+    /// Batched commit for DFlash 2 prompt chunks: projects through MMQ using caller scratch, skipping rows evicted from the ring.
+    void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s, void* stream,
+                       int64_t pos0 = 0, int64_t prompt_end = 0);
     /// Enqueues the context keys and values of `rows` rows from external per-target tap pointers `taps[kDsTargets]`
     /// (each pointing to `rows * kWidth` contiguous fp32 values on dev0). Used by batched decode (`decode_batch`).
     void commit_from(const float* const* taps, const int32_t* pos_d, int rows, void* stream);

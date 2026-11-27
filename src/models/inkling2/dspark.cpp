@@ -1328,9 +1328,9 @@ void DsparkHook::commit(const int32_t* pos_d, int rows, void* stream, int row0) 
 }
 
 void DsparkHook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s,
-                               void* stream) {
+                               void* stream, int64_t pos0, int64_t prompt_end) {
     if (df2_) {
-        df2_->commit_prompt(pos_d, rows, mmq, s, stream);
+        df2_->commit_prompt(pos_d, rows, mmq, s, stream, pos0, prompt_end);
         return;
     }
     (void) pos_d;
@@ -1338,6 +1338,8 @@ void DsparkHook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::
     (void) mmq;
     (void) s;
     (void) stream;
+    (void) pos0;
+    (void) prompt_end;
 }
 
 void DsparkHook::commit_from(const float* const* taps, const int32_t* pos_d, int rows, void* stream) {
@@ -1358,6 +1360,11 @@ void DsparkHook::commit_from(const float* const* taps, const int32_t* pos_d, int
 #if defined(BASALT_HIP)
 void DsparkHook::commit_prompt(const int32_t* pos_d, int64_t pos0, int rows, int tap_row_off, int64_t prompt_end,
                                void* stream, const float* const* ext_taps) {
+    if (df2_) {
+        (void) ext_taps;
+        df2_->commit_prompt_window(pos_d, pos0, rows, tap_row_off, prompt_end, stream);
+        return;
+    }
     if (!w_ || rows <= 0) return;
     if (commit_batch_ <= kSlice || (!tp2_attn_ && rows <= kSlice && tap_row_off == 0)) {
         if (ext_taps) commit_from(ext_taps, pos_d, rows, stream);

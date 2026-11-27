@@ -44,8 +44,10 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
 /// A Q8_0 matrix (ggml's 34-byte blocks, rows x K) rounded to NVFP4 planes in `planes` (distinct, `bytes` long): a global
 /// scale gs = the matrix's largest |value| / (6 * 448) written to *scale (device FP32, the product's multiplier), per 16
 /// values the UE4M3 scale of their largest |value| / (6 gs), codes value / (scale gs) rounded to E2M1.  For a block
-/// drafter, whose products only shape drafts (every draft is verified exactly).
-void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
+/// drafter, whose products only shape drafts (every draft is verified exactly). When `src_rows > 0 && src_rows < rows`,
+/// only `src_rows` rows are read from `q8_blocks` and rows `[src_rows, rows)` are zero-padded in `planes`.
+void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream,
+             int64_t src_rows = -1);
 
 /// The ggml NVFP4 blocks of a plane matrix, for products that read blocks (distinct buffers, `bytes` each).
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream);

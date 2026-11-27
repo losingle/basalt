@@ -774,9 +774,9 @@ __device__ __forceinline__ void gqa_unpack_fp8_16_to_lds(
 }
 
 template <int MTILES, bool FP8_KV = false>
-__global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
-    const float* q_all, int n_head, int n_kv, const FastDec1 seg, int n_chunks, float scale, float* part_all,
-    float* out_all) {
+__device__ __forceinline__ void decode_wmma_fast_hd128_body(
+    const float* q, int n_head, int n_kv, const void* kc, const void* vc, const uint16_t* ksc, const uint16_t* vsc,
+    const Range r, int T, bool nt_load_cfg, int n_chunks, float scale, float* part, float* out_all) {
     constexpr int kHD = 128;
     constexpr int kM = MTILES * 16;
     using f16x8_v = _Float16 __attribute__((__vector_size__(8 * sizeof(_Float16))));
@@ -801,14 +801,6 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int m_lane = lane & 15, k_half = lane >> 4;
     const int kvh = (int) blockIdx.y, gx = (int) gridDim.x, G = n_head / n_kv;
-    const int T = seg.T;
-    const Range r = seg.r;
-    const void* kc = seg.kc;
-    const void* vc = seg.vc;
-    const uint16_t* ksc = seg.ks;
-    const uint16_t* vsc = seg.vs;
-    const float* q = q_all;
-    float* part = part_all;
     const int M = T * G;
     const int r_base = range_base(r);
 
@@ -863,7 +855,7 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
     const int m_loop_end = (M + 7) & ~7;
     const u32x4_v zero4 = u32x4_v{0u, 0u, 0u, 0u};
     const bool linear_kv = (r.window == 0) && (hi_max <= r.cap);
-    const bool nt_load = linear_kv && seg.nt_load;
+    const bool nt_load = linear_kv && nt_load_cfg;
 
     const auto load_kv16 = [&](const void* ptr, const uint16_t* sc_ptr, int64_t t0,
                                u32x4_v& out0, u32x4_v& out1, float& out_sc) {
@@ -1081,6 +1073,28 @@ __global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
         }
     }
 }
+
+template <int MTILES, bool FP8_KV = false>
+__global__ void __launch_bounds__(128) decode_wmma_fast_hd128_hip_kernel(
+    const float* q_all, int n_head, int n_kv, const FastDec1 seg, int n_chunks, float scale, float* part_all,
+    float* out_all) {
+    decode_wmma_fast_hd128_body<MTILES, FP8_KV>(q_all, n_head, n_kv, seg.kc, seg.vc, seg.ks, seg.vs, seg.r, seg.T,
+                                                seg.nt_load, n_chunks, scale, part_all, out_all);
+}
+
+template <int MTILES, bool FP8_KV = false>
+__global__ void __launch_bounds__(128) decode_wmma_fast_hd128_segs_hip_kernel(
+    const float* q_all, int n_head, int n_kv, const DecSegs segs, bool nt_load_cfg, int n_chunks, float scale,
+    float* part_all, float* out_all) {
+    const int k = (int) blockIdx.z;
+    const int row0 = segs.row0[k];
+    const int T = segs.row0[k + 1] - row0;
+    const int gx = (int) gridDim.x;
+    decode_wmma_fast_hd128_body<MTILES, FP8_KV>(
+        q_all + (int64_t) row0 * n_head * 128, n_head, n_kv, segs.kc[k], segs.vc[k], segs.ks[k], segs.vs[k],
+        segs.r[k], T, nt_load_cfg, n_chunks, scale, part_all + (int64_t) row0 * n_head * gx * (128 + 2),
+        out_all ? out_all + (int64_t) row0 * n_head * 128 : nullptr);
+}
 #endif
 
 // segs.n and segs.row0 set: the blocks' tiles from the rows, then both kernels over every segment.  At head width 128 a
@@ -1129,6 +1143,52 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                 if (!direct_out) {
                     launch_pdl(decode_merge_single_kernel<HD>, dim3((unsigned) n_head, (unsigned) seg1.T), dim3(HD), 0,
                                s, (const float*) scratch, n_head, gx, out, gate_q, gated16, seg1.r);
+                    check("gqa decode attention/merge");
+                }
+                return;
+            }
+        }
+        if (segs.n > 1 && !gated16) {
+            bool all_fast = true, same_fp8 = true, fp8_sc = false;
+            int max_m = 0;
+            for (int k = 0; k < segs.n; ++k) {
+                const int mk = (segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv);
+                const bool fp8_k = (segs.ks[k] != nullptr && segs.vs[k] != nullptr);
+                if (k == 0) fp8_sc = fp8_k;
+                else if (fp8_k != fp8_sc) same_fp8 = false;
+                if (segs.q8[k].k || segs.far_kv[k].k || segs.far_kv[k].q8.k || mk <= 0 || mk > 32) {
+                    all_fast = false;
+                    break;
+                }
+                max_m = std::max(max_m, mk);
+            }
+            if (all_fast && same_fp8) {
+                const bool nt_load = gqa_nt_load_enabled();
+                const dim3 grid_f((unsigned) gx, (unsigned) n_kv, (unsigned) segs.n);
+                const bool direct_out = (gx == 1);
+                if (fp8_sc) {
+                    if (max_m <= 16)
+                        launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<1, true>, grid_f, dim3(128), 0, s, q, n_head,
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                    else
+                        launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<2, true>, grid_f, dim3(128), 0, s, q, n_head,
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                } else {
+                    if (max_m <= 16)
+                        launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<1, false>, grid_f, dim3(128), 0, s, q, n_head,
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                    else
+                        launch_pdl(decode_wmma_fast_hd128_segs_hip_kernel<2, false>, grid_f, dim3(128), 0, s, q, n_head,
+                                   n_kv, segs, nt_load, n_chunks, scale, scratch, direct_out ? out : nullptr);
+                }
+                check("gqa decode attention");
+                if (!direct_out) {
+                    MergeSegs mseg;
+                    mseg.n = segs.n;
+                    for (int k = 0; k <= segs.n; ++k) mseg.row0[k] = segs.row0[k];
+                    for (int k = 0; k < segs.n; ++k) mseg.r[k] = segs.r[k];
+                    launch_pdl(decode_merge_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD),
+                               0, s, (const float*) scratch, n_head, gx, out, gate_q, gated16, mseg);
                     check("gqa decode attention/merge");
                 }
                 return;
