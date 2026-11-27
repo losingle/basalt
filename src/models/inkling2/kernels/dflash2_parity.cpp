@@ -6,6 +6,9 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#if !defined(BASALT_HIP)
+#include "basalt/prefill/fp4_dense.hpp"
+#endif
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/tp2_comm.hpp"
@@ -18,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <random>
 #include <vector>
 
@@ -281,7 +285,7 @@ void test_top16_and_selector() {
     uint8_t* scr_d = zeros<uint8_t>(dflash2_top16_scratch_bytes(rows, kVocab));
     int32_t* cand_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
     float* tail_lse_d = zeros<float>((size_t) rows * 2);
-    dflash2_top16(logits_d, nullptr, false, nullptr, rows, kVocab, cap, scr_d, cand_d, tail_lse_d, nullptr);
+    dflash2_top16(logits_d, nullptr, false, nullptr, rows, kVocab, cap, scr_d, cand_d, tail_lse_d, nullptr, kVocab);
     const auto cand_h = host(cand_d, (size_t) rows * 2 * kDf2TopK);
     const auto tail_h = host(tail_lse_d, (size_t) rows * 2);
 
@@ -1108,7 +1112,172 @@ void test_tp2_layers_parity() {
 
 }  // namespace
 
-int main() {
+#if defined(BASALT_HIP)
+void test_conv_gemm_dynamic_block() {
+    namespace wg = basalt::kernels::wgemm;
+    namespace nv = basalt::kernels::nvfp4p;
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    constexpr int64_t kConvPadRows = ((kDf2Dyn + 127) / 128) * 128;
+    const int block = 5, count = 10, T = block * count;   // 50 rows (>32, non-8 block)
+    auto w_f = randn((size_t) kDf2Dyn * E, 0.25f);
+    auto w_q8_h = make_q8_0(w_f, kDf2Dyn, E);
+    uint8_t* w_q8_d = dev(w_q8_h);
+    uint8_t* w_fp4p_d = zeros<uint8_t>(nv::bytes(kConvPadRows, E));
+    float* w_fp4_sc_d = zeros<float>(1);
+    nv::from_q8(w_q8_d, kConvPadRows, E, w_fp4p_d, w_fp4_sc_d, st, kDf2Dyn);
+
+    auto base_h = randn(4 * E, 0.4f);
+    auto xn_h = randn((size_t) T * E, 0.8f);
+    auto act_in_h = bf16s(xn_h);
+    float* base_d = dev(base_h);
+    float* xn_d = dev(xn_h);
+    uint16_t* act_in_d = dev(act_in_h);
+    float* partial_d = zeros<float>((size_t) 9 * 4 * 6 * 32 * 16);
+    int32_t* tickets_d = zeros<int32_t>(9);
+
+    wg::Call ref_fp4;
+    ref_fp4.fmt = wg::Format::Nvfp4;
+    ref_fp4.K = E;
+    ref_fp4.m[0] = {w_fp4p_d, kConvPadRows, w_fp4_sc_d, nullptr, 0};
+    size_t pf = 0, tk = 0;
+    wg::workspace_need(ref_fp4, pf, tk);
+    float* ws_p = zeros<float>(std::max<size_t>(pf, 1));
+    int32_t* ws_t = zeros<int32_t>(std::max<size_t>(tk, 1));
+    wg::Workspace ws{ws_p, ws_t, pf, tk};
+
+    float* dyn_ref_d = zeros<float>((size_t) T * kConvPadRows);
+    float* dyn_got_d = zeros<float>((size_t) T * kDf2Dyn);
+    uint16_t* act_ref_d = zeros<uint16_t>((size_t) T * E);
+    uint16_t* act_got_d = zeros<uint16_t>((size_t) T * E);
+    ref_fp4.m[0].y = dyn_ref_d;
+    ref_fp4.m[0].ld_y = kConvPadRows;
+    wg::gemm(ref_fp4, act_in_d, T, ws, st);
+    dflash2_conv2_pack(xn_d, dyn_ref_d, kConvPadRows, base_d, block, count, act_ref_d, nullptr, st);
+    dflash2_conv_gemm_pack(w_fp4p_d, w_fp4_sc_d, true, act_in_d, xn_d, base_d, block, count, dyn_got_d, kDf2Dyn,
+                           act_got_d, partial_d, tickets_d, st);
+    cudaStreamSynchronize(st);
+
+    const auto ar_h = host(act_ref_d, (size_t) T * E), ag_h = host(act_got_d, (size_t) T * E);
+    std::vector<double> ar((size_t) T * E);
+    std::vector<float> ag((size_t) T * E);
+    for (size_t i = 0; i < ar.size(); ++i) {
+        ar[i] = from_bf16(ar_h[i]);
+        ag[i] = from_bf16(ag_h[i]);
+    }
+    check_close("conv_gemm_pack FP4 dyn blk=5 count=10", ag, ar, 3e-2);
+
+    // Also check padded-stride top16 (`ld_logits = 200064 > n_vocab = 200058`).
+    constexpr int n_vocab = 200058, ld = 200064, rows = 4;
+    auto logits_pad = randn((size_t) rows * ld, 2.0f);
+    std::vector<float> logits_tight((size_t) rows * n_vocab);
+    for (int r = 0; r < rows; ++r)
+        std::memcpy(&logits_tight[(size_t) r * n_vocab], &logits_pad[(size_t) r * ld], n_vocab * sizeof(float));
+    float* lp_d = dev(logits_pad);
+    float* lt_d = dev(logits_tight);
+    void* scr_d = basalt::models::inkling2::tp2_alloc_uncached(dflash2_top16_scratch_bytes(rows, n_vocab));
+    cudaMemset(scr_d, 0, dflash2_top16_scratch_bytes(rows, n_vocab));
+    int32_t* cp_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
+    int32_t* ct_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
+    float* tp_d = zeros<float>((size_t) rows * 2);
+    float* tt_d = zeros<float>((size_t) rows * 2);
+    dflash2_top16(lp_d, nullptr, false, nullptr, rows, n_vocab, 30.f, scr_d, cp_d, tp_d, st, ld);
+    dflash2_top16(lt_d, nullptr, false, nullptr, rows, n_vocab, 30.f, scr_d, ct_d, tt_d, st, n_vocab);
+    cudaStreamSynchronize(st);
+    const bool ld_ok = (host(cp_d, (size_t) rows * 2 * kDf2TopK) == host(ct_d, (size_t) rows * 2 * kDf2TopK)) &&
+                       (host(tp_d, (size_t) rows * 2) == host(tt_d, (size_t) rows * 2));
+    std::printf("  %-44s %s\n", "top16 ld_logits=200064 vs 200058 bitwise", ld_ok ? "PASS" : "FAIL");
+    if (!ld_ok) ++failures;
+
+    cudaFree(lp_d); cudaFree(lt_d); basalt::models::inkling2::tp2_free_dev(scr_d);
+    cudaFree(cp_d); cudaFree(ct_d); cudaFree(tp_d); cudaFree(tt_d);
+    cudaFree(w_q8_d); cudaFree(w_fp4p_d); cudaFree(w_fp4_sc_d);
+    cudaFree(base_d); cudaFree(xn_d); cudaFree(act_in_d); cudaFree(partial_d); cudaFree(tickets_d);
+    cudaFree(ws_p); cudaFree(ws_t); cudaFree(dyn_ref_d); cudaFree(dyn_got_d); cudaFree(act_ref_d); cudaFree(act_got_d);
+    cudaStreamDestroy(st);
+}
+#else
+// The batched drafter's head screen on the FP4 block-scaled tensor cores (fp4_dense over the head's NVFP4 planes, the
+// normed draft rows rounded to NVFP4): against double sums over the Q8 head it was made from (the screen hands its top
+// candidates to dflash2_top16, which rescores them on the Q8 head), and a row's logits bitwise the same in calls of 1, 64
+// and 320 rows. `bench`: us a call at 200064 rows for 4, 64, 256 and 320 draft rows.
+void test_head_screen(bool bench) {
+    namespace fd = basalt::prefill::fp4_dense;
+    constexpr int kE = kWidth;
+    const int V = 128 * 64, D = 320;
+    std::vector<uint8_t> q8((size_t) V * (kE / 32) * 34);
+    std::vector<double> wdeq((size_t) V * kE);
+    std::uniform_int_distribution<int> q(-127, 127);
+    for (int r = 0; r < V; ++r)
+        for (int b = 0; b < kE / 32; ++b) {
+            uint8_t* blk = q8.data() + ((size_t) r * (kE / 32) + b) * 34;
+            const float d = 0.002f + 0.0001f * (float) (b % 7);
+            const __half h = __float2half(d);
+            std::memcpy(blk, &h, 2);
+            for (int j = 0; j < 32; ++j) {
+                const int8_t v = (int8_t) q(rng);
+                blk[2 + j] = (uint8_t) v;
+                wdeq[(size_t) r * kE + b * 32 + j] = (double) __half2float(h) * v;
+            }
+        }
+    uint8_t* d_q8 = dev(q8);
+    void* planes = zeros<uint8_t>(basalt::kernels::nvfp4p::bytes(V, kE));
+    float* scale = zeros<float>(1);
+    basalt::kernels::nvfp4p::from_q8(d_q8, V, kE, planes, scale, nullptr);
+    const std::vector<float> x = randn((size_t) D * kE, 1.f);
+    float* dx = dev(x);
+    void* act = zeros<uint8_t>(fd::act_bytes(D, kE));
+    float* gs = zeros<float>(D);
+    float* logits = zeros<float>((size_t) D * V);
+    fd::quantize(dx, D, kE, kE, act, gs, nullptr);
+    fd::product(planes, scale, V, kE, act, gs, D, logits, V, false, nullptr);
+    const std::vector<float> got = host(logits, (size_t) 4 * V);
+    std::vector<double> ref((size_t) 4 * V);
+    for (int t = 0; t < 4; ++t)
+        for (int r = 0; r < V; ++r) {
+            double acc = 0;
+            for (int k = 0; k < kE; ++k) acc += wdeq[(size_t) r * kE + k] * x[(size_t) t * kE + k];
+            ref[(size_t) t * V + r] = acc;
+        }
+    check_close("head screen (W4A4) vs the Q8 head, double", got, ref, 0.15);
+    // a row's bits at 1 and 64 rows a call, against the 320-row call
+    const std::vector<float> all = host(logits, (size_t) D * V);
+    bool same = true;
+    for (const int n : {1, 64}) {
+        float* l2 = zeros<float>((size_t) n * V);
+        void* a2 = zeros<uint8_t>(fd::act_bytes(n, kE));
+        float* g2 = zeros<float>(n);
+        fd::quantize(dx, n, kE, kE, a2, g2, nullptr);
+        fd::product(planes, scale, V, kE, a2, g2, n, l2, V, false, nullptr);
+        same = same && host(l2, (size_t) n * V) == std::vector<float>(all.begin(), all.begin() + (size_t) n * V);
+    }
+    std::printf("  %-44s %s\n", "head screen: rows at 1 / 64 / 320 a call", same ? "bitwise PASS" : "FAIL");
+    if (!same) ++failures;
+    if (bench) {
+        const int VB = 200064;
+        void* pb = zeros<uint8_t>(basalt::kernels::nvfp4p::bytes(VB, kE));
+        cudaMemset(pb, 0x22, basalt::kernels::nvfp4p::bytes(VB, kE));   // finite codes and scales
+        float* lb = zeros<float>((size_t) D * VB);
+        for (const int n : {4, 64, 256, 320}) {
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
+            cudaEventRecord(e0);
+            for (int i = 0; i < 20; ++i) fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            const double us = 1e3 * ms / 20;
+            std::printf("  bench head screen %d x %d: %.1f us, %.0f TFLOP/s, %.0f GB/s of planes\n", VB, n, us,
+                        2.0 * VB * kE * n / (us * 1e6), (double) basalt::kernels::nvfp4p::bytes(VB, kE) / (us * 1e3));
+        }
+    }
+}
+#endif
+
+int main(int argc, char** argv) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
         std::printf("inkling2_dflash2_parity: no CUDA device, skipping\n");
@@ -1122,5 +1291,12 @@ int main() {
     test_top16_rescore_splits();
     test_gqa_window_attn_bf16();
     test_tp2_layers_parity();
+#if defined(BASALT_HIP)
+    (void) argc;
+    (void) argv;
+    test_conv_gemm_dynamic_block();
+#else
+    test_head_screen(argc > 1 && std::string(argv[1]) == "--bench");
+#endif
     return failures ? 1 : 0;
 }

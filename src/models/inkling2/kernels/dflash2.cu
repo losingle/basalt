@@ -760,7 +760,7 @@ template <bool FP4, int NT>
 __global__ void __launch_bounds__(128, 4)
 conv_gemm_pack_kernel(const uint8_t* __restrict__ w_conv, const float* __restrict__ w_scale,
                       const uint16_t* __restrict__ act_in, const float* __restrict__ xn,
-                      const float* __restrict__ base, int T, float* __restrict__ dyn, int64_t ld_dyn,
+                      const float* __restrict__ base, int block, int T, float* __restrict__ dyn, int64_t ld_dyn,
                       uint16_t* __restrict__ act_bf16, float* __restrict__ partial,
                       int32_t* __restrict__ tickets) {
     using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
@@ -966,6 +966,7 @@ conv_gemm_pack_kernel(const uint8_t* __restrict__ w_conv, const float* __restric
 
     // Fused conv2_pack over the 256 channels of group-tile `gt` (2 passes x 128 threads).
     pdl_launch_dependents();
+    const int block_i = __builtin_amdgcn_readfirstlane(block);
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int c_loc = p * 128 + tid;
@@ -974,12 +975,14 @@ conv_gemm_pack_kernel(const uint8_t* __restrict__ w_conv, const float* __restric
         const float b0 = base[c];
         const float b1 = base[kWidth + c];
         float prev_x = 0.0f;
+        int pos_in_blk = 0;
         for (int col = 0; col < T_i; ++col) {
             const float cur_x = xn[(int64_t) col * kWidth + c];
             float acc = (b0 + pre_sh[0][col][g_loc]) * cur_x;
-            if ((col & 7) > 0) acc += (b1 + pre_sh[1][col][g_loc]) * prev_x;
+            if (pos_in_blk > 0) acc += (b1 + pre_sh[1][col][g_loc]) * prev_x;
             act_bf16[(int64_t) col * kWidth + c] = f2bf16(acc);
             prev_x = cur_x;
+            if (++pos_in_blk == block_i) pos_in_blk = 0;
         }
     }
 }
@@ -1616,11 +1619,15 @@ void dflash2_conv_gemm_pack(const void* w_conv, const float* w_scale, bool fp4, 
                             const float* base, int block, int count, float* dyn, int64_t ld_dyn, void* act_bf16,
                             float* partial, int32_t* tickets, void* stream) {
     const int rows = count * block;
-    if (rows <= 0) return;
+    if (rows <= 0 || block <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__)
+    if (block > 32) throw std::runtime_error("inkling2 dflash2 conv_gemm_pack: block exceeds 32");
     const cudaStream_t st = (cudaStream_t) stream;
-    for (int t0 = 0; t0 < rows; t0 += 32) {
-        const int sub_t = rows - t0 > 32 ? 32 : (rows - t0);
+    const int slots_chunk = std::max(1, 32 / block);
+    for (int s0 = 0; s0 < count; s0 += slots_chunk) {
+        const int cn = std::min(slots_chunk, count - s0);
+        const int sub_t = cn * block;
+        const int t0 = s0 * block;
         const auto* a_in = static_cast<const uint16_t*>(act_in) + (int64_t) t0 * kWidth;
         const float* xn_in = xn + (int64_t) t0 * kWidth;
         float* dyn_out = dyn + (int64_t) t0 * ld_dyn;
@@ -1628,29 +1635,29 @@ void dflash2_conv_gemm_pack(const void* w_conv, const float* w_scale, bool fp4, 
         if (fp4) {
             if (sub_t <= 8)
                 launch_pdl(conv_gemm_pack_kernel<true, 1>, dim3(9u, 6u), dim3(128), 0, st,
-                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, sub_t, dyn_out, ld_dyn,
-                           a_out, partial, tickets);
+                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, block, sub_t, dyn_out,
+                           ld_dyn, a_out, partial, tickets);
             else if (sub_t <= 16)
                 launch_pdl(conv_gemm_pack_kernel<true, 2>, dim3(9u, 6u), dim3(128), 0, st,
-                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, sub_t, dyn_out, ld_dyn,
-                           a_out, partial, tickets);
+                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, block, sub_t, dyn_out,
+                           ld_dyn, a_out, partial, tickets);
             else
                 launch_pdl(conv_gemm_pack_kernel<true, 4>, dim3(9u, 6u), dim3(128), 0, st,
-                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, sub_t, dyn_out, ld_dyn,
-                           a_out, partial, tickets);
+                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, block, sub_t, dyn_out,
+                           ld_dyn, a_out, partial, tickets);
         } else {
             if (sub_t <= 8)
                 launch_pdl(conv_gemm_pack_kernel<false, 1>, dim3(9u, 6u), dim3(128), 0, st,
-                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, sub_t, dyn_out, ld_dyn,
-                           a_out, partial, tickets);
+                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, block, sub_t, dyn_out,
+                           ld_dyn, a_out, partial, tickets);
             else if (sub_t <= 16)
                 launch_pdl(conv_gemm_pack_kernel<false, 2>, dim3(9u, 6u), dim3(128), 0, st,
-                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, sub_t, dyn_out, ld_dyn,
-                           a_out, partial, tickets);
+                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, block, sub_t, dyn_out,
+                           ld_dyn, a_out, partial, tickets);
             else
                 launch_pdl(conv_gemm_pack_kernel<false, 4>, dim3(9u, 6u), dim3(128), 0, st,
-                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, sub_t, dyn_out, ld_dyn,
-                           a_out, partial, tickets);
+                           static_cast<const uint8_t*>(w_conv), w_scale, a_in, xn_in, base, block, sub_t, dyn_out,
+                           ld_dyn, a_out, partial, tickets);
         }
     }
     if (!stream) cudaDeviceSynchronize();

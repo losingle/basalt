@@ -1,5 +1,6 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card, the embedding to mapped host
 // memory, then the context sized from what the weights leave.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "models/inkling2/model.hpp"
 
 #include "basalt/core/elastic_kv.hpp"
@@ -29,6 +30,9 @@ namespace basalt::models::inkling2 {
 void q8_0_experts_to_nvfp4_soa_hip(const uint8_t* src_q8, size_t src_stride, size_t src_up_off, size_t src_down_off,
                                   uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert, void* stream,
                                   int quant_mode);
+void mxfp8_experts_to_nvfp4_soa_hip(const uint8_t* src_mxfp8, size_t src_stride, size_t src_up_off,
+                                    size_t src_down_off, uint8_t* dst_nvfp4_soa, size_t dst_stride, int n_expert,
+                                    void* stream, int quant_mode);
 #endif
 namespace bk = basalt::kernels;
 namespace {
@@ -38,6 +42,7 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
+constexpr int kTypeMxfp8 = 46;
 constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 row of the hidden width
 // what a session needs beside its caches (its row buffers, the expert scratch, the head's logits) and what the card keeps
 // free for the kernels' modules and the driver
@@ -46,15 +51,23 @@ constexpr uint64_t kSlotFixedGpu0 = 192 * kMiB;
 constexpr uint64_t kSlotFixedGpu1 = 128 * kMiB;
 constexpr uint64_t kCardSpare = 1024 * kMiB;
 
-uint64_t session_kv_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads) {
-    int global = 0, swa = 0;
-    for (const Visit& v : g.visits) (g.swa[(size_t) v.layer] ? swa : global) += 1;
+uint64_t session_own_kv_bytes(const Geometry& g, bool fp8, int kv_heads) {
+    int swa = 0;
+    for (const Visit& v : g.visits) swa += g.swa[(size_t) v.layer] ? 1 : 0;
     const uint64_t elem = fp8 ? 1 : 2;
     const uint64_t per_pos = 2ull * (uint64_t) kv_heads * kHeadDim * elem;
     const uint64_t ring = (uint64_t) g.window + kDecodeRows;
     const uint64_t conv = (uint64_t) g.visits.size() * (uint64_t) kConvRing *
                           (2ull * (uint64_t) kv_heads * kHeadDim + 2ull * (uint64_t) g.n_embd) * 4ull;
-    return (uint64_t) global * per_pos * (uint64_t) context + (uint64_t) swa * per_pos * ring + conv;
+    return (uint64_t) swa * per_pos * ring + conv;
+}
+
+uint64_t session_kv_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads) {
+    int global = 0;
+    for (const Visit& v : g.visits) global += !g.swa[(size_t) v.layer] ? 1 : 0;
+    const uint64_t elem = fp8 ? 1 : 2;
+    const uint64_t per_pos = 2ull * (uint64_t) kv_heads * kHeadDim * elem;
+    return session_own_kv_bytes(g, fp8, kv_heads) + (uint64_t) global * per_pos * (uint64_t) context;
 }
 
 // The fused projection rows of a layer: tensor suffix, first row, rows, needed on a full layer only.
@@ -72,7 +85,7 @@ constexpr ProjPart kProjParts[] = {
 const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
 // A blob's stride on the card: whole blocks of its type and 16 bytes, so a kernel can read each expert's blocks in place.
 uint64_t expert_stride(int type, uint64_t blob) {
-    const uint64_t block = type == kTypeQ8_0 ? 34 : type == kTypeNvfp4 ? 36 : 1;
+    const uint64_t block = type == kTypeQ8_0 ? 34 : type == kTypeNvfp4 ? 36 : type == kTypeMxfp8 ? 132 : 1;
     uint64_t a = block, b = 16;
     while (b) {
         const uint64_t t = a % b;
@@ -88,8 +101,19 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, int kv_head
     return session_kv_bytes(g, context, fp8, kv_heads) + kSlotFixedGpu0;
 }
 
+uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, uint64_t gran, int kv_heads) {
+    (void) int8;
+    const uint64_t elem = fp8 ? 1 : 2;
+    const uint64_t cells = (uint64_t) kv_heads * kHeadDim * elem * (uint64_t) positions;
+    const uint64_t g_bytes = std::max<uint64_t>(gran, 1);
+    uint64_t n = 0;
+    for (const Visit& v : g.visits)
+        if (!g.swa[(size_t) v.layer]) n += 2 * ((cells + g_bytes - 1) / g_bytes * g_bytes);
+    return n;
+}
+
 uint64_t session_slot_bytes(const Geometry& g, const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
-                            int gpu) {
+                            int gpu, bool include_full_kv) {
 #if defined(BASALT_HIP)
     const int kvh = tp2 ? (kKvHeads / 2) : kKvHeads;
     const uint64_t fixed = (tp2 && gpu != 0) ? kSlotFixedGpu1 : kSlotFixedGpu0;
@@ -98,9 +122,14 @@ uint64_t session_slot_bytes(const Geometry& g, const Pack& pack, int64_t context
     const int kvh = kKvHeads;
     const uint64_t fixed = kSlotFixedGpu0;
 #endif
-    const uint64_t draft =
-        (gpu == 0 && has_dspark) ? dspark_session_bytes(pack, context, kDecodeRows, fp8) : 0ull;
-    return session_kv_bytes(g, context, fp8, kvh) + fixed + draft;
+    const uint64_t kv = include_full_kv ? session_kv_bytes(g, context, fp8, kvh) : session_own_kv_bytes(g, fp8, kvh);
+    uint64_t draft = 0;
+    if (has_dspark) {
+        if (gpu == 0) draft += dspark_session_bytes(pack);
+        if (include_full_kv && (gpu == 0 || tp2))
+            draft += dspark_pool_bytes(pack, context, 1, false, gpu, tp2, fp8);
+    }
+    return kv + fixed + draft;
 }
 
 uint64_t session_shared_bytes(const Geometry& g, const Pack& pack, bool fp8, bool tp2, bool has_dspark, int gpu) {
@@ -636,6 +665,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         w.expert_stride = expert_stride(el.gu_type, el.blob_bytes);
     }
     fp8_ = req.kv == "fp8";
+    int8_ = req.kv == "int8";
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)
         if (model::Result r = dspark_plan(pack_, reads, file, device_, dspark_); !r.ok()) return r;
@@ -652,22 +682,52 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     vision_room_ = vision_room;
 #endif
 
-    // the context: what the weights leave, less the card's spare
+    // the context: every session reaches the whole --max-context, its full visits' cells backed from the card's KV pool as
+    // its conversation grows; the pool is what the weights, the sessions' own buffers and the card's spare leave, at least
+    // one session at the whole context or every session at its first granule, whichever is more
     {
         const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
         if (want < 1024 || (g.context_length > 0 && want > g.context_length))
             return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+        if (!core::vmm::supported()) return fail("the KV pool needs virtual memory management, which this card does not offer");
+        const uint64_t gran = core::vmm::granularity();
         const uint64_t spare0 = kCardSpare + vision_room;   // [vision]
         const uint64_t spare1 = kCardSpare;
         const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-        const auto slot_at = [&](int64_t c, int gpu) {
-            return session_slot_bytes(g, pack_, c, fp8_, tp2_, dspark_ != nullptr, gpu);
+        const int kvh_card =
+#if defined(BASALT_HIP)
+            tp2_ ? (kKvHeads / 2) : kKvHeads;
+#else
+            kKvHeads;
+#endif
+        const bool is_tp2 =
+#if defined(BASALT_HIP)
+            tp2_;
+#else
+            false;
+#endif
+        const uint64_t pp_headroom = is_tp2 ? pp2_kv_headroom_bytes(g, want, fp8_, is_tp2) : 0ull;
+        const auto own_slot_at = [&](int gpu) {
+            return session_slot_bytes(g, pack_, want, fp8_, is_tp2, dspark_ != nullptr, gpu, false);
         };
         const auto shared_at = [&](int gpu) {
-            return session_shared_bytes(g, pack_, fp8_, tp2_, dspark_ != nullptr, gpu);
+            return session_shared_bytes(g, pack_, fp8_, is_tp2, dspark_ != nullptr, gpu);
         };
-        const auto total_at = [&](int64_t c, int gpu) {
-            return shared_at(gpu) + n_sess * slot_at(c, gpu);
+        const auto one_on = [&](int c, int64_t positions, uint64_t round) {
+            const uint64_t draft =
+                (dspark_ && (c == 0 || !pack_.dflash2.present))
+                    ? dspark_pool_bytes(pack_, positions, round, int8_, c, is_tp2, fp8_)
+                    : 0ull;
+            return pool_bytes(g, positions, fp8_, int8_, round, kvh_card) + draft;
+        };
+        const auto pool_on = [&](int c) {
+            return req.kv_pool ? (n_sess * one_on(c, 1, gran)) : (n_sess * one_on(c, want, gran));
+        };
+        const auto plan_pool_on = [&](int c) {
+            return (n_sess == 1) ? one_on(c, want, gran) : pool_on(c);
+        };
+        const auto kept_on = [&](int c) {
+            return shared_at(c) + n_sess * own_slot_at(c) + (c == 0 ? spare0 : spare1) + pp_headroom;
         };
         // the experts: all on the card when they fit beside the asked context; else the least routed go to RAM, just enough
         // (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
@@ -690,20 +750,18 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 per_exp += st;
             }
 #if defined(BASALT_HIP)
-            const uint64_t sess0 = total_at(want, 0);
-            const uint64_t sess1 = total_at(want, 1);
+            const uint64_t non_exp0 = kept_on(0) + plan_pool_on(0);
+            const uint64_t non_exp1 = kept_on(1) + plan_pool_on(1);
             if (tp2_) {
                 bool allow_rep = true;
                 if (const char* env = std::getenv("BASALT_TP2_REP_EXPERTS")) allow_rep = !(env[0] == '0' && env[1] == '\0');
                 tp2_rep_experts_ = allow_rep && g.n_expert <= 512 &&
-                                   (full + sess0 + spare0 + (2ull << 30) <= free0) &&
-                                   (full + sess1 + spare1 + (2ull << 30) <= free1);
+                                   (full + non_exp0 + (2ull << 30) <= free0) &&
+                                   (full + non_exp1 + (2ull << 30) <= free1);
                 if (tp2_rep_experts_) {
                     tp2_n0_experts_ = g.n_expert;
                     tp2_n1_experts_ = g.n_expert;
                 } else {
-                    const uint64_t non_exp0 = sess0 + spare0;
-                    const uint64_t non_exp1 = sess1 + spare1;
                     const uint64_t avail_exp0 = free0 > non_exp0 ? (free0 - non_exp0) : 0;
                     const uint64_t avail_exp1 = free1 > non_exp1 ? (free1 - non_exp1) : 0;
                     const int n_half = g.n_expert / 2;
@@ -746,12 +804,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     }
                 }
             }
-            const uint64_t short_b = (!tp2_ && (full + sess0 + spare0 > free0))
-                                         ? (full + sess0 + spare0 - free0 + 128 * kMiB)
+            const uint64_t short_b = (!tp2_ && (full + non_exp0 > free0))
+                                         ? (full + non_exp0 - free0 + 128 * kMiB)
                                          : 0;
 #else
-            const uint64_t sess0 = total_at(want, 0);
-            const uint64_t want_b = full + sess0 + spare0;
+            const uint64_t want_b = full + kept_on(0) + pool_on(0);
             // when some must go: a margin for the tables and maps allocated after the plan and the driver's own rounding
             const uint64_t short_b = want_b > free0 ? want_b - free0 + 128 * kMiB : 0;
 #endif
@@ -791,46 +848,51 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             }
             if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
         }
-        size_t free0 = 0, total0 = 0;
-        cudaMemGetInfo(&free0, &total0);
-        const uint64_t fixed0 = spare0 + shared_at(0);
-        const uint64_t avail0 = free0 > fixed0 ? (free0 - fixed0) / n_sess : 0;
-        const uint64_t need0 = slot_at(want, 0);
-        bool ok_ctx = (need0 <= avail0);
-        int64_t fits = 0;
-        uint64_t report_need = need0;
-        if (!ok_ctx) {
-            const uint64_t per = slot_at(2, 0) - slot_at(1, 0);
-            const uint64_t base = slot_at(0, 0);
-            fits = avail0 > base ? (int64_t) ((avail0 - base) / per) : 0;
-        }
-#if defined(BASALT_HIP)
-        if (tp2_) {
-            size_t free1 = 0, total1 = 0;
-            cudaSetDevice(peer_device_);
-            cudaMemGetInfo(&free1, &total1);
-            cudaSetDevice(device_);
-            const uint64_t fixed1 = spare1 + shared_at(1);
-            const uint64_t avail1 = free1 > fixed1 ? (free1 - fixed1) / n_sess : 0;
-            const uint64_t need1 = slot_at(want, 1);
-            if (need1 > avail1) {
-                const uint64_t per1 = slot_at(2, 1) - slot_at(1, 1);
-                const uint64_t base1 = slot_at(0, 1);
-                const int64_t fits1 = avail1 > base1 ? (int64_t) ((avail1 - base1) / per1) : 0;
-                if (ok_ctx || fits1 < fits) {
-                    fits = fits1;
-                    report_need = need1;
-                }
-                ok_ctx = false;
+        for (int c = 0; c < cards(); ++c) {
+            const int dev = card_device(c);
+            if (dev != device_) cudaSetDevice(dev);
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            if (dev != device_) cudaSetDevice(device_);
+            const uint64_t kept = kept_on(c);
+            const uint64_t least = plan_pool_on(c);
+            if ((uint64_t) fb < kept + least) {
+                const uint64_t per = one_on(c, 2, 1) - one_on(c, 1, 1);
+                const uint64_t room = (uint64_t) fb > kept ? (uint64_t) fb - kept : 0ull;
+                return fail("--max-context " + std::to_string(want) + " with " + std::to_string(n_sess) + " slot" +
+                            (n_sess == 1 ? "" : "s") + " needs a KV pool of " + std::to_string(least >> 20) +
+                            " MiB on device " + std::to_string(dev) + "; " + std::to_string(room >> 20) +
+                            " MiB are left (about " + std::to_string(per ? room / per : 0) + " positions" +
+                            (fp8_ || int8_ ? ")" : "; --kv fp8 halves a position's bytes)"));
             }
-        }
-#endif
-        if (!ok_ctx) {
-            return {model::Status::Error, "inkling2: --max-context " + std::to_string(want) + " needs " +
-                                              std::to_string(report_need / kMiB) + " MiB a session; about " + std::to_string(fits) +
-                                              " positions fit" + (fp8_ ? "" : " (--kv fp8 halves a position's bytes)")};
+            kv_pool_[c].set_budget((uint64_t) fb - kept);
         }
         ctx_ = want;
+        for (int c = 0; c < cards(); ++c) {
+            if (!req.kv_pool) {
+                basalt::log::info("basalt inkling2", "KV%s: each of the %llu slot%s holds its own %lld positions (--kv-pool off)",
+                                  cards() > 1 ? (" on device " + std::to_string(card_device(c))).c_str() : "",
+                                  (unsigned long long) n_sess, n_sess == 1 ? "" : "s", (long long) want);
+            } else {
+                const auto reach = [&](uint64_t slots) {
+                    const uint64_t rest = (n_sess - slots) * one_on(c, 1, gran);
+                    int64_t lo = 0, hi = want;
+                    while (lo < hi) {
+                        const int64_t mid = lo + (hi - lo + 1) / 2;
+                        if (rest + slots * one_on(c, mid, gran) <= kv_pool_[c].budget()) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    return (long long) lo;
+                };
+                const long long each = reach(n_sess);
+                basalt::log::info("basalt inkling2",
+                                  "KV pool%s: %.0f MiB, %lld positions across the %llu slot%s (%lld a slot when all are full; one slot "
+                                  "can reach %lld)",
+                                  cards() > 1 ? (" on device " + std::to_string(card_device(c))).c_str() : "",
+                                  (double) kv_pool_[c].budget() / (double) kMiB, each * (long long) n_sess,
+                                  (unsigned long long) n_sess, n_sess == 1 ? "" : "s", each, reach(1));
+            }
+        }
     }
     basalt::log::info("basalt inkling2", "weights on the GPU: dense %.2f GiB, experts %.2f GiB; the embedding in host memory (%.2f GiB)",
                       (double) dense / (double) kGiB, (double) experts / (double) kGiB,
@@ -1157,7 +1219,8 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             for (int l = 20; l <= 23 && l < pack_.geo.n_layers; ++l) {
                 if (((coda_mask >> (l - 20)) & 1) == 0) continue;
                 const LayerWeights& w = layers_[(size_t) l];
-                if (w.gu_type == 8 && w.d_type == 8 && !w.slot_map && w.n_spill == 0 && w.experts != nullptr) {
+                if ((w.gu_type == 8 || w.gu_type == kTypeMxfp8) && w.d_type == w.gu_type && !w.slot_map &&
+                    w.n_spill == 0 && w.experts != nullptr) {
                     coda_layers.push_back(l);
                 }
             }
@@ -1168,7 +1231,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                 const size_t nv_stride = kNvfp4BlobBytes;
                 const size_t per_layer0 = (size_t) n_local0 * nv_stride;
                 const size_t per_layer1 = (size_t) n_local1 * nv_stride;
-                const bk::NativeExpertLayout Lq8 = bk::native_expert_layout(8, 8, kNvfp4Width, kNvfp4FF);
                 auto free_from = [&](std::vector<void*>& vec, void* ptr) {
                     if (!ptr) return;
                     auto it = std::find(vec.begin(), vec.end(), ptr);
@@ -1179,6 +1241,18 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                 int converted_layers = 0;
                 for (int l : coda_layers) {
                     LayerWeights& w = layers_[(size_t) l];
+                    const bool is_mx8 = (w.gu_type == kTypeMxfp8);
+                    const bk::NativeExpertLayout Lsrc =
+                        bk::native_expert_layout(w.gu_type, w.d_type, kNvfp4Width, kNvfp4FF);
+                    auto convert_coda = [&](const uint8_t* src, size_t src_stride, uint8_t* dst, int n_exp_local) {
+                        if (is_mx8) {
+                            mxfp8_experts_to_nvfp4_soa_hip(src, src_stride, Lsrc.up_off, Lsrc.down_off, dst, nv_stride,
+                                                           n_exp_local, nullptr, quant_mode);
+                        } else {
+                            q8_0_experts_to_nvfp4_soa_hip(src, src_stride, Lsrc.up_off, Lsrc.down_off, dst, nv_stride,
+                                                          n_exp_local, nullptr, quant_mode);
+                        }
+                    };
                     uint8_t* new_e0 = nullptr;
                     if (cudaMalloc(&new_e0, per_layer0) != cudaSuccess) {
                         (void) cudaGetLastError();
@@ -1187,8 +1261,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                                           l);
                         break;
                     }
-                    q8_0_experts_to_nvfp4_soa_hip(w.experts, w.expert_stride, Lq8.up_off, Lq8.down_off, new_e0,
-                                                  nv_stride, n_local0, nullptr, quant_mode);
+                    convert_coda(w.experts, w.expert_stride, new_e0, n_local0);
                     uint8_t* new_e1 = nullptr;
                     bool peer_ok = true;
                     if (tp2_) {
@@ -1198,8 +1271,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                             peer_ok = false;
                         } else if (!tp2_rep_experts_) {
                             const LayerWeights& wp = peer_layers_[(size_t) l];
-                            q8_0_experts_to_nvfp4_soa_hip(wp.experts, wp.expert_stride, Lq8.up_off, Lq8.down_off,
-                                                          new_e1, nv_stride, n_local1, nullptr, quant_mode);
+                            convert_coda(wp.experts, wp.expert_stride, new_e1, n_local1);
                         }
                         cudaSetDevice(device_);
                     }
@@ -1388,16 +1460,30 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
 #endif
     }
 #if defined(BASALT_HIP)
+    const uint64_t vmm_gran = core::vmm::supported() ? core::vmm::granularity() : 1ull;
+    const int kvh_card = tp2_ ? (kKvHeads / 2) : kKvHeads;
+    auto unbacked_kv_reserve = [&](int gpu) -> uint64_t {
+        if (sessions.size() != 1) return 0ull;
+        const uint64_t draft =
+            (dspark_ && (gpu == 0 || !pack_.dflash2.present))
+                ? dspark_pool_bytes(pack_, ctx_, vmm_gran, int8_, gpu, tp2_, fp8_)
+                : 0ull;
+        const uint64_t want_pool = pool_bytes(pack_.geo, ctx_, fp8_, int8_, vmm_gran, kvh_card) + draft;
+        const uint64_t taken = kv_pool_[gpu].taken();
+        return want_pool > taken ? (want_pool - taken) : 0ull;
+    };
+    const uint64_t kv_res0 = unbacked_kv_reserve(0);
+    const uint64_t kv_res1 = tp2_ ? unbacked_kv_reserve(1) : 0ull;
+    const uint64_t post_res0 =
+        post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0) + kv_res0;
+    const uint64_t post_res1 =
+        post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1) + kv_res1;
     {
         bool enable_fp8 = true;
         if (const char* env = std::getenv("BASALT_Q8_PREFILL_FP8")) enable_fp8 = !(env[0] == '0' && env[1] == '\0');
         const int E = pack_.geo.n_embd;
         const int proj_rows = tp2_ ? (kProj / 2) : kProj;
         const int out_cols = tp2_ ? ((kHeads / 2) * kHeadDim) : (kHeads * kHeadDim);
-        const uint64_t post_res0 =
-            post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-        const uint64_t post_res1 =
-            post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
         if (enable_fp8 && E > 0 && (E % 64) == 0 && (out_cols % 64) == 0) {
             const uint64_t per_layer = (uint64_t) proj_rows * (uint64_t) E + (uint64_t) proj_rows * 4ull +
                                        (uint64_t) E * (uint64_t) out_cols + (uint64_t) E * 4ull;
@@ -1503,10 +1589,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                             const size_t per_layer1 = (size_t) n_local1 * fp8_stride;
                             const uint64_t need_moe0 = (uint64_t) q8_layers.size() * (uint64_t) per_layer0;
                             const uint64_t need_moe1 = (uint64_t) q8_layers.size() * (uint64_t) per_layer1;
-                            const uint64_t post_res0 = post_attach_reserve_bytes(
-                                pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-                            const uint64_t post_res1 = post_attach_reserve_bytes(
-                                pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
                             size_t f0 = 0, t0 = 0;
                             cudaMemGetInfo(&f0, &t0);
                             bool moe_mem_ok = (f0 >= need_moe0 + post_res0 + vision_room_ + 1024ull * kMiB);
@@ -1645,10 +1727,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const size_t proj_b = q8_0_soa_bytes(proj_rows, E);
             const size_t out_b = q8_0_soa_bytes(E, out_cols);
             const uint64_t need_soa = (uint64_t) pack_.geo.n_layers * ((uint64_t) proj_b + (uint64_t) out_b);
-            const uint64_t post_res0 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-            const uint64_t post_res1 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
             bool soa_mem_ok = (f0 >= need_soa + post_res0 + vision_room_ + 512ull * kMiB);
@@ -1731,10 +1809,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const int v1 = tp2_ ? static_cast<int>(head_v1_) : 0;
             const size_t b0 = q8_0_soa_bytes(v0, E);
             const size_t b1 = tp2_ ? q8_0_soa_bytes(v1, E) : 0;
-            const uint64_t post_res0 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-            const uint64_t post_res1 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
             bool mem_ok = (b0 > 0 && f0 >= b0 + post_res0 + vision_room_ + 512ull * kMiB);
@@ -1869,10 +1943,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             const size_t per_layer_elems = (size_t) ne * (size_t) E;
             const size_t per_layer_bytes = per_layer_elems * sizeof(uint16_t);
             const uint64_t total_bytes = (uint64_t) nl * (uint64_t) per_layer_bytes;
-            const uint64_t post_res0 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 0);
-            const uint64_t post_res1 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
             bool mem_ok = (f0 >= total_bytes + post_res0 + vision_room_ + 512ull * kMiB);
@@ -1974,8 +2044,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                                             (uint64_t) E * (uint64_t) (kHeads * kHeadDim) + (uint64_t) E * 4ull +
                                             clip_q_bytes + clip_r_bytes + 2ull * conv_bytes;
             const uint64_t need_full = (uint64_t) pack_.geo.n_layers * per_layer_full;
-            const uint64_t post_res1 =
-                post_attach_reserve_bytes(pack_, ctx_, fp8_, tp2_, dspark_ != nullptr, sessions.size(), 1);
             const uint64_t pp_kv0 = pp2_kv_headroom_bytes(pack_.geo, ctx_, fp8_, tp2_);
             const uint64_t pp_kv1 = pp_kv0 + (dspark_ ? (128ull * kMiB) : 0ull);
             size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
@@ -1983,7 +2051,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             cudaSetDevice(peer_device_);
             cudaMemGetInfo(&f1, &t1);
             cudaSetDevice(device_);
-            if (f0 >= need_full + pp_kv0 + vision_room_ + 512ull * kMiB &&
+            if (f0 >= need_full + pp_kv0 + kv_res0 + vision_room_ + 512ull * kMiB &&
                 f1 >= need_full + post_res1 + pp_kv1 + 512ull * kMiB) {
                 std::vector<void*> ptmp0, ptmp1;
                 auto alloc_on = [&](int target_dev, std::vector<void*>& vec, size_t bytes) -> void* {
@@ -2132,6 +2200,31 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         }
     }
 #endif
+    {
+        const uint64_t pp_headroom =
+#if defined(BASALT_HIP)
+            (tp2_ && pp2_prefill_ready_) ? pp2_kv_headroom_bytes(pack_.geo, ctx_, fp8_, tp2_) : 0ull;
+#else
+            0ull;
+#endif
+        for (int c = 0; c < cards(); ++c) {
+            const int dev = card_device(c);
+            if (dev != device_) cudaSetDevice(dev);
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            if (dev != device_) cudaSetDevice(device_);
+            const uint64_t spare = kCardSpare + (c == 0 ?
+#if defined(BASALT_HIP)
+                vision_room_
+#else
+                0ull
+#endif
+                : 0ull) + pp_headroom;
+            const uint64_t avail = (uint64_t) fb > spare ? (uint64_t) fb - spare : 0ull;
+            const uint64_t cap = kv_pool_[c].taken() + avail;
+            if (cap < kv_pool_[c].budget()) kv_pool_[c].set_budget(cap);
+        }
+    }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (elastic_) {   // the caches back only their base yet: the RAM experts come back while the card has room

@@ -14,6 +14,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
@@ -64,9 +65,9 @@ public:
     void* fc_p = nullptr;                ///< [2304][9216] Q8 planes (Tensor Core wgemm decode/batch commit)
     float *hidden_norm = nullptr, *norm = nullptr, *mask = nullptr;
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
-    void* head_fp4 = nullptr;            ///< NVFP4 planes [head_fp4_rows][2304] (aligned to 128 on HIP for padded FP4 head)
+    void* head_fp4 = nullptr;            ///< NVFP4 planes [head_fp4_rows][2304] (padded to 128-row tiles, zero past n_vocab)
     float* head_fp4_scale = nullptr;
-    int head_fp4_rows = 0;               ///< padded row count >= n_vocab when head_fp4 != nullptr
+    int head_fp4_rows = 0;               ///< n_vocab rounded up to whole 128-row tiles
     bool conv_fp4 = false;               ///< true when conv_a/conv_f are converted to NVFP4 planes
     const void* head = nullptr;          ///< target's Q8 head (exact rescoring of top candidates)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
@@ -128,6 +129,8 @@ private:
 
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out);
 uint64_t dflash2_session_bytes(const Pack& pack);
+/// The KV pool bytes one session's rings back for `positions` positions (granules of `gran`).
+uint64_t dflash2_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran);
 
 class Dflash2Batch;
 
@@ -171,7 +174,16 @@ public:
     bool running_restored(int64_t pos, const uint8_t* head);
     bool save_cells(int64_t positions, void* stream) const;
     bool restore_cells(size_t kv_size, size_t at, int64_t positions, void* stream);
-    int64_t backed_cells() const { return context_ + kDf2Block; }
+    /// The positions the rings back: all of them once the rings are whole, else the cells backed (from cell 0).
+    int64_t backed_cells() const { return cells_ >= ring_ ? context_ + kDf2Block : cells_; }
+    /// The rings back the cells of `positions` positions and a block past them from the KV pool, a granule at a time;
+    /// trim gives back what lies past them (one granule each stays).
+    uint64_t grow_bytes(int64_t positions) const;
+    bool ensure(int64_t positions, std::string& err);
+    void trim(int64_t positions);
+    uint64_t backing_bytes() const;
+    bool out_of_memory() const;
+    bool usable() const;
 
 private:
     friend class Dflash2Batch;
@@ -192,6 +204,10 @@ private:
     const Dflash2Weights* w_ = nullptr;
     std::vector<void*> allocs_, pinned_;
     std::vector<Cache> cache_;
+    std::vector<std::unique_ptr<basalt::core::ElasticArray>> rings_;   // each layer's keys, then its values
+    int64_t ring_ = 0, cells_ = 0;   // a ring's cells; the cells every ring backs
+    int64_t ring_cells_for(int64_t positions) const { return std::min<int64_t>(ring_, positions + kDf2Block); }
+    void count_cells();
     std::vector<int> slot_;
     int tap_rows_ = 0;
     int64_t context_ = 0;
@@ -236,6 +252,8 @@ private:
 class Dflash2Batch {
 public:
     static constexpr int kChunkSlots = 8;
+    static constexpr int kHeadDrafts = 4;
+    static constexpr int kMaxHeadRows = basalt::kernels::kWindowSegsMax * kHeadDrafts;
     ~Dflash2Batch();
     bool init(const Dflash2Weights* w, int max_sessions, int max_rows, int tap_rows, float* tap, std::string& err);
     bool on() const { return w_ != nullptr; }
@@ -257,30 +275,37 @@ private:
     void *c_tap_bf16_ = nullptr, *c_act_ = nullptr;
     float *c_raw_ = nullptr, *c_kb_ = nullptr, *c_vb_ = nullptr;
 
-    // block + head chunk scratch (up to kChunkSlots = 8 slots -> R <= 64 block rows, D <= 56 draft rows)
+    // block scratch for every slot's whole block (up to 64 slots); head takes up to kHeadDrafts rows/slot/pass
     static constexpr size_t kMaxBatchGraphs = 64;
     struct BatchGraphKey {
-        int s0 = 0, cn = 0, sub_nmax = 0;
+        int B = 0, n_max = 0;
         bool use_peer = false;
-        std::array<uintptr_t, kChunkSlots> hooks{};
+        std::array<uintptr_t, basalt::kernels::kWindowSegsMax> hooks{};
         bool operator<(const BatchGraphKey& o) const {
-            return std::tie(s0, cn, sub_nmax, use_peer, hooks) <
-                   std::tie(o.s0, o.cn, o.sub_nmax, o.use_peer, o.hooks);
+            return std::tie(B, n_max, use_peer, hooks) < std::tie(o.B, o.n_max, o.use_peer, o.hooks);
         }
     };
-    void stage_chunk(int s0, int cn, int sub_nmax, Dflash2Hook* const* act, const int64_t* act_pos,
-                     Dflash2Hook* peer_hk, bool use_peer, bool for_graph, void* stream);
+    void stage_pass(int B, int n_max, Dflash2Hook* const* act, const int64_t* act_pos, Dflash2Hook* peer_hk,
+                    bool use_peer, bool for_graph, void* stream);
 #if defined(BASALT_HIP)
     void stage_peer_head(int d_rows, Dflash2Hook* peer_hk, void* peer_stream);
 #endif
-    bool chunk_graph(int s0, int cn, int sub_nmax, Dflash2Hook* const* act, const int64_t* act_pos,
-                     Dflash2Hook* peer_hk, bool use_peer, bool launch_peer_async, void* stream);
+    bool pass_graph(int B, int n_max, Dflash2Hook* const* act, const int64_t* act_pos, Dflash2Hook* peer_hk,
+                    bool use_peer, void* stream);
 
     float *x_ = nullptr, *xn_ = nullptr, *z_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr;
     void *act_a_ = nullptr, *act_conv_ = nullptr, *act_q_ = nullptr, *act_h_ = nullptr;
+#if !defined(BASALT_HIP)
+    void* a4_ = nullptr;                            // a draft pass's rows as FP4 activation planes
+    float *gs4_ = nullptr, *amax4_ = nullptr;       // their token scales; the SwiGLU rows' largest values
+#endif
     basalt::kernels::wgemm::Workspace ws_;
     float *logits_ = nullptr, *g_ = nullptr, *tail_lse_ = nullptr;
+#if !defined(BASALT_HIP)
+    float *hd_ = nullptr, *head_gs_ = nullptr;   // the head's normed draft rows and their FP4 token scales
+    void* head_act_ = nullptr;
+#endif
     void *hq_ = nullptr, *top_scr_ = nullptr;
     int32_t *cand_ = nullptr, *meta_d_ = nullptr, *meta_h_ = nullptr;
     int32_t *ids_d_ = nullptr, *ids_h_ = nullptr;
@@ -292,7 +317,7 @@ private:
     std::vector<BatchGraphKey> g_batch_order_;
 #if defined(BASALT_HIP)
     std::vector<void*> unc_allocs_;
-    cudaGraphExec_t g_peer_head_[kChunkSlots * kDf2Drafts + 1] = {};
+    cudaGraphExec_t g_peer_head_[kMaxHeadRows + 1] = {};
     int peer_dev_sync_ = -1;
     int dev0_sync_ = 0;
     void* peer_stream_sync_ = nullptr;

@@ -11,8 +11,10 @@
 // are read on the card, and the attention's launch bound (a power of two of keys) only sizes its grid.
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/elastic_array.hpp"
-#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/core/kv_pool.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -875,7 +877,6 @@ struct ParPeerLaunch {
         }
         return true;
     }
-
     bool submit_captured(const core::CapturedGraph& cg, cudaStream_t st, std::string& prev_err) {
         wait_idle();
         if (!ok) {
@@ -1094,14 +1095,14 @@ public:
             c.ring = g_.swa[(size_t) v.layer];
             c.cap = c.ring ? (int64_t) g_.window + kMaxRows : ctx;
             const size_t bytes = (size_t) kvh * (size_t) c.cap * kHeadDim * elem;
-            if (!c.ring && m_.elastic()) {   // the elastic KV: the range reserved, its first kElasticKvBase cells backed
+            if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
                 for (int j = 0; j < 2; ++j) {
                     auto a = std::make_unique<core::ElasticArray>();
-                    if (ok && (!a->open(bytes, err) || !a->ensure(cell_bytes() * (uint64_t) core::kElasticKvBase, 0, err))) ok = false;
+                    if (ok && !a->open(bytes, err, 1)) ok = false;
                     (j ? c.v : c.k) = a->data();
                     elastic_.push_back(std::move(a));
+                    elastic_card_.push_back(0);
                 }
-                backed_ = core::kElasticKvBase;
             } else {
                 c.k = alloc(bytes, ok);
                 c.v = alloc(bytes, ok);
@@ -1241,8 +1242,18 @@ public:
                 c.ring = g_.swa[(size_t) v.layer];
                 c.cap = c.ring ? (int64_t) g_.window + kMaxRows : ctx;
                 const size_t bytes = (size_t) kvh * (size_t) c.cap * kHeadDim * elem;
-                c.k = palloc(bytes);
-                c.v = palloc(bytes);
+                if (!c.ring) {
+                    for (int j = 0; j < 2; ++j) {
+                        auto a = std::make_unique<core::ElasticArray>();
+                        if (ok && !a->open(bytes, err, 1)) ok = false;
+                        (j ? c.v : c.k) = a->data();
+                        elastic_.push_back(std::move(a));
+                        elastic_card_.push_back(1);
+                    }
+                } else {
+                    c.k = palloc(bytes);
+                    c.v = palloc(bytes);
+                }
                 c.k_ring = pf((int64_t) kConvRing * kvh * kHeadDim);
                 c.v_ring = pf((int64_t) kConvRing * kvh * kHeadDim);
                 c.a_ring = pf((int64_t) kConvRing * E);
@@ -1347,8 +1358,8 @@ public:
             }
         }
         const int tap_rows_init = (create_shared && m_.dspark() && !m_.dspark()->df2) ? 512 : kMaxRows;
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), tap_rows_init, m_.flags().diag_dump, err, dev0_,
-                          tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr, m_.cache_fp8())) {   // DSPARK HOOK
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), tap_rows_init, nullptr, m_.flags().diag_dump, m_.cache_int8(),
+                          err, dev0_, tp2_ ? dev1_ : -1, tp2_ ? peer_.stream : nullptr, m_.cache_fp8())) {   // DSPARK HOOK
             rollback_shared();
             return false;
         }
@@ -1378,6 +1389,11 @@ public:
                 return false;
             }
         }
+        count_backed();
+        if (!ensure_positions(m_.flags().kv_pool ? 1 : m_.context(), err)) {
+            rollback_shared();
+            return false;
+        }
         return true;
 #else
         std::shared_ptr<SharedPromptState>& shared_slot = m_.shared_prompt_slot();
@@ -1395,8 +1411,8 @@ public:
             }
         };
         const int tap_rows_init = (create_shared && m_.dspark() && !m_.dspark()->df2) ? 512 : kMaxRows;
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), tap_rows_init, m_.flags().diag_dump, err, 0, -1, nullptr,
-                          m_.cache_fp8())) {   // DSPARK HOOK
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), tap_rows_init, nullptr, m_.flags().diag_dump, m_.cache_int8(),
+                          err, dev0_, -1, nullptr, m_.cache_fp8())) {   // DSPARK HOOK
             rollback_shared();
             return false;
         }
@@ -1420,6 +1436,11 @@ public:
                 return false;
             }
         }
+        count_backed();
+        if (!ensure_positions(m_.flags().kv_pool ? 1 : m_.context(), err)) {
+            rollback_shared();
+            return false;
+        }
         return true;
 #endif
     }
@@ -1430,6 +1451,7 @@ public:
             std::string err;
             if (!dspark_.attach_peer(dev0_, dev1_, peer_.stream, err))
                 return {model::Status::Error, "inkling2: " + err};
+            peer_dspark_attached_ = dspark_.on() && !dspark_.is_dflash2();
         }
 #endif
         if (shared_ && shared_->prompt) {
@@ -1745,7 +1767,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the prompt runs past the context"};
         if (r.pos == 0) restart_positions(r.n_tokens);
-        if (std::string e; !ensure_positions(r.pos + r.n_tokens, e)) return {model::Status::Refused, "inkling2: " + e};
+        if (model::Result kr = kv_back(r.pos + r.n_tokens); !kr.ok()) return kr;
         hist_.resize((size_t) r.pos);
         if (shared_ && shared_->prompt && r.n_tokens > 16) {   // PROMPT HOOK
             std::lock_guard<std::mutex> lk(shared_->mu);
@@ -1809,7 +1831,7 @@ public:
     void images_done() override { m_.encoder().release(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
-        if (std::string e; !ensure_positions(pos + n_rows, e)) return {model::Status::Refused, "inkling2: " + e};
+        if (model::Result kr = kv_back(pos + n_rows); !kr.ok()) return kr;
         hist_.resize((size_t) pos);
         if (shared_ && shared_->prompt && n_rows > 16) {
             std::lock_guard<std::mutex> lk(shared_->mu);
@@ -2037,40 +2059,168 @@ public:
     size_t elem() const { return m_.cache_fp8() ? 1 : 2; }
     uint64_t cell_bytes() const { return (uint64_t) kv_heads() * kHeadDim * elem(); }
 
-    // The elastic KV: before a run reaches `positions`, the full visits' caches back them (in steps of kElasticKvStep cells),
-    // and when the card has no room the RAM experts' card copies go back to RAM first, the least routed first. False when
-    // even without any copy there is no room.
-    static constexpr int64_t kElasticKvStep = 8192;
-    static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
-    bool ensure_positions(int64_t positions, std::string& err) {
-        if (elastic_.empty() || positions <= backed_) return true;
-        const int64_t target = std::min<int64_t>(m_.context(), (positions + kElasticKvStep - 1) / kElasticKvStep * kElasticKvStep);
-        const uint64_t bytes = cell_bytes() * (uint64_t) target;
-        const uint64_t grow = (uint64_t) elastic_.size() * (bytes - std::min<uint64_t>(bytes, elastic_[0]->backed())) + (64ull << 20);
-        size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
-        if (free_b < grow + kElasticKeep) {
-            const uint64_t freed = m_.demote(grow + kElasticKeep - free_b, stream_);
-            basalt::log::info("basalt inkling2", "elastic spill: the caches grow to %lld positions; %.2f GiB of expert copies go back to RAM "
-                              "(%lld stay on the card)", (long long) target, (double) freed / (double) (1ull << 30), (long long) m_.promoted());
+    bool caches_usable() const {
+        if (!dspark_.usable()) return false;
+        for (const auto& a : elastic_)
+            if (!a->usable()) return false;
+        return true;
+    }
+
+    void count_backed() {
+        backed_ = m_.context();
+        for (const auto& a : elastic_) backed_ = std::min(backed_, (int64_t) (a->backed() / cell_bytes()));
+        if (dspark_.on()) {
+            const int64_t margin = dspark_.is_dflash2() ? 0 : (int64_t) kDsBlock;
+            backed_ = std::min(backed_, std::max<int64_t>(0, dspark_.backed_cells() - margin));
         }
-        for (auto& a : elastic_)
-            if (!a->ensure(bytes, 0, err)) {
+    }
+
+    // The KV pool: before a run reaches `positions`, the full visits' caches and the drafter's full layers back them
+    // from their card's pool in steps of one VMM allocation granule. On dual-GPU TP2, GPU 0 and GPU 1 grow and trim
+    // in lockstep under explicit cudaSetDevice with full rollback on failure.
+    static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
+    int64_t kv_step() const { return std::max<int64_t>(1, (int64_t) (core::vmm::granularity() / cell_bytes())); }
+    int64_t kv_floor() const { return std::min<int64_t>(kv_step(), m_.context()); }
+
+    uint64_t dspark_card_bytes(int card, uint64_t total) const {
+        if (total == 0) return 0;
+        if (peer_dspark_attached_) return card == 0 ? (total + 1) / 2 : total / 2;
+        return card == 0 ? total : 0;
+    }
+
+    uint64_t backing_on(int card) const {
+        uint64_t n = dspark_card_bytes(card, dspark_.backing_bytes());   // DSPARK HOOK
+        for (size_t i = 0; i < elastic_.size(); ++i)
+            if (elastic_card_[i] == card) n += elastic_[i]->backed();
+        return n;
+    }
+    uint64_t backing_bytes() const {
+        uint64_t n = 0;
+        for (int c = 0; c < m_.cards(); ++c) n += backing_on(c);
+        return n;
+    }
+    uint64_t grow_on(int card, int64_t positions, int64_t dpos) const {
+        uint64_t n = dspark_card_bytes(card, dspark_.grow_bytes(positions, dpos));   // DSPARK HOOK
+        for (size_t i = 0; i < elastic_.size(); ++i)
+            if (elastic_card_[i] == card) n += elastic_[i]->growth(cell_bytes() * (uint64_t) positions);
+        return n;
+    }
+    uint64_t grow_bytes(int64_t positions, int64_t dpos) const {
+        uint64_t n = 0;
+        for (int c = 0; c < m_.cards(); ++c) n += grow_on(c, positions, dpos);
+        return n;
+    }
+
+    bool ensure_positions(int64_t positions, std::string& err) {
+        if (positions <= backed_) return true;
+        if (elastic_.empty()) {
+            backed_ = m_.context();
+            return true;
+        }
+        const int64_t step = kv_step();
+        const int64_t target = std::min<int64_t>(m_.context(), (positions + step - 1) / step * step);
+        const uint64_t bytes = cell_bytes() * (uint64_t) target;
+        uint64_t taken[2] = {}, base[2] = {};
+        for (int c = 0; c < m_.cards(); ++c) {
+            base[c] = backing_on(c);
+            taken[c] = grow_on(c, target, positions);
+            if (!m_.kv_pool(c).take(taken[c])) {
+                for (int k = 0; k < c; ++k) m_.kv_pool(k).give(taken[k]);
+                err = "the KV pool has no room for " + std::to_string(target) + " positions in this slot (" +
+                      std::to_string(m_.kv_pool(c).free() >> 20) + " MiB free, " +
+                      std::to_string(taken[c] >> 20) + " MiB needed)";
+                return false;
+            }
+        }
+        struct Settle {
+            Session& s;
+            const uint64_t* taken;
+            const uint64_t* base;
+            ~Settle() {
+                for (int c = 0; c < s.m_.cards(); ++c) {
+                    const uint64_t now = s.backing_on(c);
+                    const uint64_t got = now > base[c] ? (now - base[c]) : 0;
+                    if (got < taken[c]) s.m_.kv_pool(c).give(taken[c] - got);
+                }
+            }
+        } settle{*this, taken, base};
+
+        if (m_.elastic()) {
+            const uint64_t grow = grow_bytes(target, positions) + (64ull << 20);
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            if (free_b < grow + kElasticKeep) {
+                const uint64_t freed = m_.demote(grow + kElasticKeep - free_b, stream_);
+                basalt::log::info("basalt inkling2",
+                                  "elastic spill: the caches grow to %lld positions; %.2f GiB of expert copies go back to RAM "
+                                  "(%lld stay on the card)",
+                                  (long long) target, (double) freed / (double) (1ull << 30), (long long) m_.promoted());
+            }
+        }
+        std::vector<uint64_t> prev_backed(elastic_.size());
+        for (size_t i = 0; i < elastic_.size(); ++i) prev_backed[i] = elastic_[i]->backed();
+        auto rollback_elastic = [&](size_t count) {
+            for (size_t j = 0; j < count; ++j) {
+                cudaSetDevice(m_.card_device(elastic_card_[j]));
+                elastic_[j]->trim(prev_backed[j]);
+            }
+            cudaSetDevice(dev0_);
+        };
+        for (size_t i = 0; i < elastic_.size(); ++i) {
+            cudaSetDevice(m_.card_device(elastic_card_[i]));
+            if (!elastic_[i]->ensure(bytes, 0, err)) {
+                rollback_elastic(i);
                 err = "the caches cannot grow to " + std::to_string(target) + " positions: " + err;
                 return false;
             }
-        backed_ = target;
-        return true;
+        }
+        cudaSetDevice(dev0_);
+        if (!dspark_.ensure(target, positions, err)) {   // DSPARK HOOK
+            rollback_elastic(elastic_.size());
+            err = "the caches cannot grow to " + std::to_string(target) + " positions: " + err;
+            return false;
+        }
+        count_backed();
+        if (positions <= backed_) return true;
+        err = "the caches do not back the requested positions";
+        return false;
     }
+
+    bool trim_to(int64_t keep) {
+        if (!m_.flags().kv_pool) return caches_usable();   // --kv-pool off: a slot keeps its whole context
+        uint64_t base[2] = {backing_on(0), m_.cards() > 1 ? backing_on(1) : 0};
+        const int64_t backed_keep = std::max(keep, kv_floor());
+        for (size_t i = 0; i < elastic_.size(); ++i) {
+            cudaSetDevice(m_.card_device(elastic_card_[i]));
+            elastic_[i]->trim(cell_bytes() * (uint64_t) backed_keep);
+        }
+        cudaSetDevice(dev0_);
+        dspark_.trim(keep);
+        for (int c = 0; c < m_.cards(); ++c) {
+            const uint64_t now = backing_on(c);
+            if (now < base[c]) m_.kv_pool(c).give(base[c] - now);
+        }
+        count_backed();
+        if ((int64_t) hist_.size() > keep) hist_.resize((size_t) keep);
+        return caches_usable();
+    }
+
     // A conversation starts over (a prompt at position 0): the caches give back the cells past what it needs (never below
     // the base), and the RAM experts come back to the card while it has room.
     void restart_positions(int64_t positions) {
         if (elastic_.empty()) return;
-        const int64_t keep = std::max<int64_t>(core::kElasticKvBase, (positions + kElasticKvStep - 1) / kElasticKvStep * kElasticKvStep);
+        const int64_t keep = std::max<int64_t>(kv_floor(), (positions + kv_step() - 1) / kv_step() * kv_step());
         if (keep < backed_) {
+            cudaSetDevice(dev0_);
             cudaStreamSynchronize(stream_);
-            for (auto& a : elastic_) a->trim(cell_bytes() * (uint64_t) keep);
-            backed_ = std::min<int64_t>(backed_, (int64_t) (elastic_[0]->backed() / cell_bytes()));
+#if defined(BASALT_HIP)
+            if (tp2_) {
+                cudaSetDevice(dev1_);
+                cudaStreamSynchronize(peer_.stream);
+                cudaSetDevice(dev0_);
+            }
+#endif
+            trim_to(keep);
         }
         if (m_.promoted() < m_.spill().spilled) {
             cudaStreamSynchronize(stream_);
@@ -2304,18 +2454,52 @@ public:
     }
 
     int64_t kv_bytes() const override {
-        int64_t n = 0;
-        for (const VisitCache& c : vc_) n += 2 * (int64_t) kv_bytes_of(c);
+        int64_t n = (int64_t) backing_bytes();
+        for (const VisitCache& c : vc_)
+            if (c.ring) n += 2 * (int64_t) kv_bytes_of(c);
 #if defined(BASALT_HIP)
         if (tp2_)
-            for (const VisitCache& c : peer_.vc) n += 2 * (int64_t) kv_bytes_of(c);
+            for (const VisitCache& c : peer_.vc)
+                if (c.ring) n += 2 * (int64_t) kv_bytes_of(c);
 #endif
         return n;
     }
 
-    // ---- the console's experts: a lookup is a hit when its expert is on the card. With every expert resident that is each
-    // window's rows times the experts a row takes at each of its visits; with a spill the card's running counts say which
-    // experts the lookups went to, and those whose experts are in RAM are no hits
+    // ---- the KV pool (model/adapter.hpp)
+    model::Result kv_back(int64_t positions) override {
+        if (positions > m_.context()) return {model::Status::Refused, "inkling2: positions past the context"};
+        if (std::string e; !ensure_positions(positions, e)) return {model::Status::Refused, "inkling2: " + e};
+        return {};
+    }
+    void kv_trim(int64_t positions) override {
+        if (positions < backed_) {
+            const int64_t step = kv_step();
+            trim_to(std::max<int64_t>(kv_floor(), (positions + step - 1) / step * step));
+        }
+    }
+    std::string kv_pool_line() const override {
+        char line[256];
+        const core::KvPool& p0 = m_.kv_pool(0);
+#if defined(BASALT_HIP)
+        if (tp2_) {
+            const core::KvPool& p1 = m_.kv_pool(1);
+            std::snprintf(line, sizeof line,
+                          "KV pool gpu0 %.0f/%.0f MiB free, gpu1 %.0f/%.0f MiB free; slot backs %lld pos (%.0f MiB)",
+                          (double) p0.free() / 1048576.0, (double) p0.budget() / 1048576.0,
+                          (double) p1.free() / 1048576.0, (double) p1.budget() / 1048576.0,
+                          (long long) backed_, (double) backing_bytes() / 1048576.0);
+            return line;
+        }
+#endif
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) p0.free() / 1048576.0, (double) p0.budget() / 1048576.0, (long long) backed_,
+                      (double) backing_bytes() / 1048576.0);
+        return line;
+    }
+
+    // ---- the console's experts: a lookup is a hit when its expert is on a GPU (the main card or the peer). With every
+    // expert resident that is each window's rows times the experts a row takes at each of its visits; with a spill the
+    // card's running counts say which experts the lookups went to, and those whose experts are in RAM are no hits
     ExpertCounts expert_counts() const override {
         if (!m_.spill().any() || !ex_tally_) return {lookups_, lookups_, 0, 0};
         std::vector<uint32_t> t((size_t) expert_pairs());
@@ -4911,6 +5095,7 @@ private:
     float* own_tap_ = nullptr;
     int own_tap_rows_ = 0;
     DsparkHook dspark_;                      // DSPARK HOOK
+    bool peer_dspark_attached_ = false;
     std::unique_ptr<Dflash2Batch> df2_batch_;
     Walk walk_;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: rows, head rows, the full visits' launch bound
@@ -4953,8 +5138,9 @@ private:
 #endif
     ResidentExpertMap map_;
     int64_t lookups_ = 0;                    // decode's routed lookups so far
-    // the elastic KV (model.hpp elastic()): the full visits' caches back their first backed_ cells
+    // the full visits' caches, each on its visit's card (elastic_card_), back their first backed_ cells from the card's KV pool
     std::vector<std::unique_ptr<core::ElasticArray>> elastic_;
+    std::vector<int> elastic_card_;
     int64_t backed_ = 0;
     int32_t *pick_ = nullptr, *io_d_ = nullptr, *tok_d_ = nullptr, *pos_d_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};

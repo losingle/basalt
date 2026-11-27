@@ -3,6 +3,8 @@
 // it loads), the token embedding in mapped host memory.
 #pragma once
 
+#include "basalt/core/kv_pool.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/pack.hpp"
@@ -12,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::inkling2 {
@@ -127,6 +130,25 @@ public:
     const float* output_query_peer() const { return output_query_peer_; }
     const float* msg_queries_peer() const { return msg_queries_peer_; }
 #endif
+    int cards() const {
+#if defined(BASALT_HIP)
+        return tp2_ ? 2 : 1;
+#else
+        return 1;
+#endif
+    }
+    int card_device(int card) const {
+#if defined(BASALT_HIP)
+        return card == 0 ? device_ : peer_device_;
+#else
+        (void) card;
+        return device_;
+#endif
+    }
+    /// Card `card`'s KV pool: the full visits' cells of every session on it (the drafter's full layers on the main card).
+    core::KvPool& kv_pool(int card) { return kv_pool_[card]; }
+    const core::KvPool& kv_pool(int card) const { return kv_pool_[card]; }
+    bool cache_int8() const { return int8_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
@@ -199,8 +221,9 @@ private:
     float* msg_queries_ = nullptr;
     model::LoadRequest flags_;
     int device_ = 0, fd_ = -1;
-    bool fp8_ = false;
+    bool fp8_ = false, int8_ = false;
     int64_t ctx_ = kDefaultContext;
+    core::KvPool kv_pool_[2];
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DsparkWeights> dspark_;   // DSPARK HOOK
     // the spill (spill.hpp): each spilled layer's reserved range and its own backing, the staging they share, the RAM copies
@@ -229,9 +252,13 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 /// The device bytes a session takes for `context` positions (fp8: one byte a cached value).
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, int kv_heads = 8);
 
+/// The KV pool bytes of one session's full-attention caches at `positions` positions (`kv_heads` heads, granule `gran`).
+uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, uint64_t gran, int kv_heads = 8);
+
 /// The device bytes a single slot's KV caches and per-slot decode state take (excluding shared prompt/session-0 state).
+/// Set `include_full_kv = false` to exclude full-attention KV caches managed by KvPool.
 uint64_t session_slot_bytes(const Geometry& g, const Pack& pack, int64_t context, bool fp8, bool tp2, bool has_dspark,
-                            int gpu);
+                            int gpu, bool include_full_kv = true);
 
 /// The device bytes allocated once for shared prompt / Session-0 buffers (not multiplied by session count).
 uint64_t session_shared_bytes(const Geometry& g, const Pack& pack, bool fp8, bool tp2, bool has_dspark, int gpu);

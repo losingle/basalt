@@ -219,9 +219,11 @@ const Kernel& kernel_for(const Call& c, int nt, int act_mode = 0, bool splitk = 
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
 
-// The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T): the fewest
-// rounds of items over the resident blocks times the chunks an item streams, plus its share of the slices' sums.
-Plan plan_for(const Call& c, int act_mode = 0) {
+// The slice count from the call's shapes, its row groups and the device alone (the T = 1..8 kernel's residency for every
+// T): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the slices'
+// sums.  A call of several groups takes no more slices than one group would (its workspace), so its rows' bits are those
+// of any call of as many groups.
+Plan plan_for(const Call& c, int groups = 1, int act_mode = 0) {
     Plan p;
     p.k = &kernel_for(c, 1, act_mode);
     const int nm = p.k->nm, rs = p.k->rs;
@@ -254,11 +256,12 @@ Plan plan_for(const Call& c, int act_mode = 0) {
     const int64_t R = resident(*p.k);
     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
+    const int ks_max = groups > 1 ? plan_for(c, 1, act_mode).ks : std::min(p.nchunks, 64);
     double best = 1e30;
-    for (int ks = 1; ks <= std::min(p.nchunks, 64); ++ks) {
+    for (int ks = 1; ks <= ks_max; ++ks) {
         const int cps = (p.nchunks + ks - 1) / ks, kse = (p.nchunks + cps - 1) / cps;
         if (kse != ks) continue;
-        const int64_t items = (int64_t) p.tiles * kse;
+        const int64_t items = (int64_t) p.tiles * kse * groups;
         // plus the tile's last block's walk over the slices' sums, about a quarter chunk a slice at 16 rows (40 slices
         // of a 256-row matrix cost 15.7 us at T = 16 against 7.7 at 10)
         const double tail = kse > 1 ? 0.25 * kse : 0.0;
@@ -269,7 +272,7 @@ Plan plan_for(const Call& c, int act_mode = 0) {
             p.cps = cps;
         }
     }
-    p.grid = (int) std::min<int64_t>((int64_t) p.tiles * p.ks, R);
+    p.grid = (int) std::min<int64_t>((int64_t) p.tiles * p.ks * groups, R);
     return p;
 }
 
@@ -341,12 +344,12 @@ void norm_pack_f16(const float* x, const float* w, float eps, int64_t K, int T, 
 void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
-    const Plan p = plan_for(c, 0);
+    const Plan p = plan_for(c, 1, 0);
     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
 #if defined(__HIP_PLATFORM_AMD__)
     if (c.fmt == Format::Nvfp4) {
-        const Plan pf = plan_for(c, 1);
+        const Plan pf = plan_for(c, 1, 1);
         if (pf.ks > 1) {
             partial_floats = std::max(partial_floats, (size_t) pf.ks * kRows * part_rows(c));
             tickets = std::max(tickets, (size_t) pf.tiles);
@@ -360,7 +363,8 @@ void gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void*
                const float* norm_w = nullptr, float norm_eps = 1e-6f, void* norm_act_out = nullptr,
                float* norm_ss = nullptr, int32_t* norm_done = nullptr) {
     if (T <= 0) return;
-    if (T > kRows) refuse("more rows than a window holds", c);
+    const int groups = (T + kRows - 1) / kRows;
+    if (groups > 1 && c.fmt == Format::F8) refuse("an FP8 product of more rows than a window holds", c);
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
@@ -382,7 +386,7 @@ void gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void*
         return;
     }
 #endif
-    const Plan p = plan_for(c, act_mode);
+    const Plan p = plan_for(c, groups, act_mode);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
@@ -390,7 +394,7 @@ void gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void*
         if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
     const int64_t pr = part_rows(c);
-    if (p.ks > 1 && ((size_t) p.ks * kRows * pr > ws.partial_floats || (size_t) p.tiles > ws.tickets_n))
+    if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
 #if defined(__HIP_PLATFORM_AMD__)
     const int nt = T > 16 ? 4 : T > 8 ? 2 : 1;
@@ -424,6 +428,7 @@ void gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void*
     a.K = c.K;
     a.part_rows = pr;
     a.T = T;
+    a.groups = groups;
     a.tiles = p.tiles;
     a.ks = p.ks;
     a.cps = p.cps;

@@ -16,6 +16,7 @@
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #if defined(BASALT_HIP)
 #include "basalt/models/inkling2/tp2_comm.hpp"
 #include "basalt/prefill/q8_0_hip.hpp"
@@ -39,6 +40,7 @@ namespace {
 namespace bk = basalt::kernels;
 namespace mmq = basalt::prefill::mmq;
 namespace fp4 = basalt::prefill::fp4;
+namespace mxfp8 = basalt::prefill::mxfp8;
 
 constexpr int kChunk = kPromptChunk;       // rows of one chunk forward
 #if defined(BASALT_HIP)
@@ -47,6 +49,7 @@ static_assert(kChunk % 2 == 0 && 2 * kPpMaxChunk <= kChunk, "PP2 2-slot role buf
 #endif
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
+constexpr int kTypeMxfp8 = 46;
 constexpr int kOut = kHeads * kHeadDim;    // the attention output's width
 constexpr uint64_t kMmqSpare = 32ull << 20;   // MMQ's stream-k fixup pool
 
@@ -128,17 +131,19 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int kv_heads = kKvHeads) {
     // the experts' buffers, from the arena's base: the MLP's input (mix, its controller, nrm) is read before any is written
     Carve x = c;
     x.at = arena;
-    b.xq = x.take<uint8_t>(mmq::q8_bytes((int64_t) P, (int64_t) E));
+    const size_t xq_bytes = std::max({mmq::q8_bytes((int64_t) P, (int64_t) E), mxfp8::act_bytes((int64_t) R, (int64_t) E),
+                                      mxfp8::act_bytes((int64_t) P, (int64_t) g.n_ff_exp)});
+    b.xq = x.take<uint8_t>(xq_bytes);
     b.gu = x.take<float>(P * 2 * (size_t) g.n_ff_exp);
     b.h = x.take<float>(P * (size_t) g.n_ff_exp);
     b.moe = b.h;
     // the NVFP4 experts' FP4 planes take xq's place (an NVFP4 layer has no q8_1 rows)
     const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
-    if (a4h + 256 + a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
+    if (a4h + 256 + a4x > xq_bytes) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
     b.a4h = b.xq;
     b.a4x = b.xq ? (uint8_t*) b.xq + ((a4h + 255) & ~(size_t) 255) : nullptr;
     // the experts' input rows are rounded from nrm while it is read, so they end before it
-    if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
+    if (c.base && (uint8_t*) b.xq + xq_bytes > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
     c.at = std::max(end_a, x.at);
 #if defined(BASALT_HIP)
@@ -373,6 +378,7 @@ public:
         if (!ready(8, proj_q) || !ready(8, proj_kv) || !ready(8, E)) return false;
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerWeights& w = m_.layer(l);
+            if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) continue;
             if (!ready(w.gu_type, 2 * (int64_t) F) || !ready(w.d_type, E)) return false;
         }
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
@@ -711,7 +717,7 @@ private:
                     b_.gu, b1_.gu, b_.rw, b1_.rw, b_.ids, b1_.ids, owner0, owner1, rows, g_.n_used,
                     b_.pos, b1_.pos, w0.ffn_post_conv, w1.ffn_post_conv, c0.m_ring, c1.m_ring,
                     b_.resid, b1_.resid, buf(b_, s.out), buf(b1_, s.out), stream_, peer_stream_, ar_mode_,
-                    is_fp4_fp8_layer(w0) || is_q8_fp16out_layer(w0));
+                    is_fp4_fp8_layer(w0) || is_q8_fp16out_layer(w0) || is_mxfp8_fp16out_layer(w0));
             }
             cudaSetDevice(dev0_);
             return;
@@ -2295,6 +2301,10 @@ private:
             experts_fp4_on(b, w, rows, n_local, ep_rank, stream, fp16_ready, skip_combine);
             return;
         }
+        if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {
+            experts_mxfp8_on(b, w, rows, n_local, ep_rank, stream, skip_combine);
+            return;
+        }
 #if defined(BASALT_HIP)
         if (w.gu_type == 8 && w.d_type == 8 && n_local <= 1024 && (E % 64) == 0 && (F % 64) == 0) {
             const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
@@ -2421,6 +2431,79 @@ private:
 #else
         (void) w;
         return false;
+#endif
+    }
+    bool mxfp8_shape() const {
+        return (g_.n_embd % 128) == 0 && (g_.n_ff_exp % 128) == 0 && g_.n_expert <= 1024;
+    }
+    bool is_mxfp8_fp16out_layer(const LayerWeights& w) const {
+#if defined(BASALT_HIP)
+        return w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape();
+#else
+        (void) w;
+        return false;
+#endif
+    }
+    void experts_mxfp8_on(Bufs& b, const LayerWeights& w, int rows, int n, int ep_rank, cudaStream_t stream,
+                          bool skip_combine = false) {
+        const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
+        const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+        mxfp8::plan_blocks(b.bounds, n, b.blk_off, stream);
+        mxfp8::quantize_tokens(b.nrm, rows, E, E, b.xq, stream);
+        mxfp8::Product gu{};
+        gu.base = w.experts;
+        gu.stride = w.expert_stride;
+        gu.w_off = 0;
+        gu.w_rows = 2 * F;
+        gu.w_cols = E;
+        gu.n = n;
+        gu.act = b.xq;
+        gu.act_rows = rows;
+        gu.bounds = b.bounds;
+        gu.blk_off = b.blk_off;
+        gu.blocks = mxfp8::max_blocks(pairs, n);
+        gu.ids = b.tok;
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
+        gu.dst_f16 = h16;
+        gu.ld_dst = F;
+        gu.swiglu = true;
+        gu.gate_softcap = g_.gate_softcap;
+        gu.up_softcap = g_.up_softcap;
+        mxfp8::run(gu, stream);
+        mxfp8::quantize_f16(h16, pairs, F, F, b.xq, stream);
+        mxfp8::Product d = gu;
+        d.swiglu = false;
+        d.ids = nullptr;
+        d.w_off = L.down_off;
+        d.w_rows = E;
+        d.w_cols = F;
+        d.act = b.xq;
+        d.act_rows = pairs;
+        d.dst_ids = b.dst;
+        d.ld_dst = E;
+#if defined(BASALT_HIP)
+        uint16_t* gu16 = reinterpret_cast<uint16_t*>(b.gu);
+        d.dst = nullptr;
+        d.dst_f16 = gu16;
+        mxfp8::run(d, stream);
+        if (!skip_combine) {
+            if (ep_rank >= 0) {
+                const bool rep_ep2 = m_.tp2_replicated_experts();
+                const bool asym_ep2 = m_.tp2_asym_experts();
+                const uint32_t* owner = (rep_ep2 || asym_ep2) ? b.ex_owner : nullptr;
+                moe_combine_ep2_fp16(gu16, b.rw, b.ids, rows, k, ep_rank, b.moe, stream, owner);
+            } else {
+                moe_combine_fp16(gu16, b.rw, rows, k, b.moe, stream);
+            }
+        }
+#else
+        d.dst = b.gu;
+        d.dst_f16 = nullptr;
+        mxfp8::run(d, stream);
+        if (!skip_combine) {
+            if (ep_rank >= 0) moe_combine_ep2(b.gu, b.rw, b.ids, rows, k, ep_rank, b.moe, stream);
+            else moe_combine(b.gu, b.rw, rows, k, b.moe, stream);
+        }
 #endif
     }
     void experts_fp4_on(Bufs& b, const LayerWeights& w, int rows, int n, int ep_rank, cudaStream_t stream,

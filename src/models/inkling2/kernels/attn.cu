@@ -11,6 +11,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
+#include "slices.hpp"
 
 #if !defined(__HIP_PLATFORM_AMD__)
 #include <cooperative_groups.h>
@@ -2238,7 +2239,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // the window, and the weights
     int p, lo, n;
     row_keys(a, r, p, lo, n);
-    const int span = span_of(n), splits = (n + span - 1) / span;
+    const int span = span_of(n, INT8 ? c_slices : kMaxSplits), splits = (n + span - 1) / span;
     const bool active = s < splits;
     const int s_lo = lo + s * span, s_hi = min(p + 1, s_lo + span);
     const int p0 = a.pos[0];   // the window's first position: keys from it on are the window's rows (consecutive positions)
@@ -2985,6 +2986,17 @@ void attention_decode_batch(const BatchAttnArgs& ba, int total_rows, void* scrat
         float* out_s = out ? (out + (size_t) off * nh * kHeadDim) : nullptr;
         attention_decode(aai, rows_s, ba.max_keys[s], scratch, out_s, stream);
     }
+}
+#endif
+
+#if !defined(__HIP_PLATFORM_AMD__)
+int attention_decode_int8_slices() { return mma_device(opt_in_device()).slices; }
+
+void attention_decode_int8_test_set_slices(int slices) {
+    if (slices < kWindowMmaSplits || slices > kMaxSplits) throw std::invalid_argument("inkling2: test slice count out of range");
+    MmaDevice& d = probed_device(opt_in_device());
+    d.slices = slices;
+    check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
 }
 #endif
 

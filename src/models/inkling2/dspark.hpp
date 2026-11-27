@@ -33,10 +33,12 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/options.hpp"
@@ -54,6 +56,7 @@ namespace basalt::models::inkling2 {
 
 class Dflash2Weights;
 class Dflash2Hook;
+class Dflash2Batch;
 
 constexpr int kDsMaxLayers = 4;
 
@@ -156,8 +159,17 @@ private:
 /// when it has one this engine does not run.
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out);
 
-/// The device bytes a session's drafter takes for `context` positions with a tap of `tap_rows` rows (0 without a drafter).
-uint64_t dspark_session_bytes(const Pack& pack, int64_t context, int tap_rows = 8, bool target_kv_fp8 = false);
+/// The device bytes a session's drafter holds of its own (its rings and its steps' scratch; 0 without a drafter), the shared
+/// tap and its full layers' caches aside.
+uint64_t dspark_session_bytes(const Pack& pack);
+/// The KV pool bytes the drafter's full layers of one session take at `positions` positions, each cache's allocation
+/// granules of `gran` bytes counted whole (0 for a drafter without per-position cells); `int8`: its full layers' int8 caches.
+uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8, int card = 0,
+                           bool tp2 = false, bool fp8 = false);
+/// The tap of `tap_rows` rows: the target's features of a call's rows, which every session's commit reads (one shared).
+uint64_t dspark_tap_bytes(int tap_rows);
+
+class DsparkBatch;
 
 /// What a session holds of the drafter: the tap the target fills, the drafter's caches and scratch, and the calls the session
 /// forwards. Without a drafter every call does nothing and draft_begin says the model has none.
@@ -168,8 +180,12 @@ public:
     /// `w` null: no drafter. `context` the session's positions; `tap_rows` the most rows one forward fills the tap with.
     /// `dump` (--diag-dump's directory, may be empty): every committed run's features and the first blocks' outputs (their
     /// final rows, every draft's logits, the drafts) go to dspark.bin there in order, to replay against a reference.
-    bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, const std::string& dump, std::string& err,
-              int dev0 = 0, int peer_dev = -1, void* peer_stream = nullptr, bool target_kv_fp8 = false);
+    /// `tap`: the shared tap of `tap_rows` rows (dspark_tap_bytes). The full layers' caches reserve the context and back
+    /// nothing at start, growing with the target's (ensure).
+    /// `int8`: the full layers' K and V by the int8 cache's quantization rule (with --kv int8), in the drafter's own dense layout; the rings stay fp16.
+    bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
+              bool int8, std::string& err, int dev0 = 0, int peer_dev = -1, void* peer_stream = nullptr,
+              bool target_kv_fp8 = false);
 #if defined(BASALT_HIP)
     bool attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err);
     using PeerLaunchFn = bool (*)(void* ctx, int peer_dev, void* peer_stream, void* graph_exec);
@@ -219,14 +235,27 @@ public:
     void running_state(int64_t pos, bool save, core::RunningState& st) const;
     bool running_restored(int64_t pos, const uint8_t* head);
     size_t cells_bytes(int64_t positions) const;
+    /// The pooled caches (DSpark's full layers for `target` positions, the session's grow step; DFlash 2's rings for
+    /// `positions`, the positions themselves): the device bytes ensure maps, backing their cells and a block past them;
+    /// trim gives back what lies past them.
+    uint64_t grow_bytes(int64_t target, int64_t positions) const;
+    bool ensure(int64_t target, int64_t positions, std::string& err);
+    void trim(int64_t positions);
+    int64_t backed_cells() const;
+    bool usable() const;
+    /// The last ensure failed only because the device lacked the memory.
+    bool out_of_memory() const;
+    uint64_t backing_bytes() const;
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
     bool restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream);
 
 private:
+    friend class DsparkBatch;
     struct Cache {
         void *k = nullptr, *v = nullptr;         ///< [cap][kv_heads][head width], fp16 or E4M3 fp8, position p at cell p % cap
         uint16_t *ks = nullptr, *vs = nullptr;   ///< [cap][kv_heads] fp16 scales when fp8, else nullptr
+        basalt::kernels::KvInt8 q8;            ///< or the int8 cache (`q8.k` set; `k`, `v` null)
         int64_t cap = 0;
         int kv_heads = kKvHeads;
         bool ring = false;
@@ -236,6 +265,9 @@ private:
     void* dev(size_t bytes, bool& ok);
     void destroy_graphs();
     void commit_taps(const DsTapPtrs& taps, const int32_t* pos_d, int rows, void* stream);
+    /// Segment i of a kernel's caches (DsCommitSegs, DsBatchKv): `c`'s fp16 K and V, or its int8 codes and scales.
+    static void put_cache(const Cache& c, int i, uint16_t** k, uint16_t** v, uint16_t** ks, uint16_t** vs);
+    void count_backed();                    ///< backed_cells_ from the elastic caches
     void stage(int k, int n, void* stream);
     void run_full(int n, int bucket, void* stream);
     bool run_full_graph(int n, int bucket, void* stream);
@@ -250,6 +282,14 @@ private:
     std::unique_ptr<Dflash2Hook> df2_;
     std::vector<void*> allocs_, pinned_;
     std::vector<Cache> cache_;
+    std::vector<std::unique_ptr<core::ElasticArray>> full_;   ///< the full layers' K and V (int8: codes and scales; fp8: codes and scales)
+    std::vector<uint64_t> full_cell_;       ///< the bytes a cell takes in each of full_'s arrays
+#if defined(BASALT_HIP)
+    std::vector<std::unique_ptr<core::ElasticArray>> peer_full_;   ///< GPU 1's half of the full layer (TP2)
+    std::vector<uint64_t> peer_full_cell_;
+#endif
+    bool int8_ = false;
+    int64_t backed_cells_ = 0;              ///< cells every full layer's cache backs
     std::vector<int> slot_;                 ///< by visit
     int tap_rows_ = 0;
     int64_t context_ = 0;
@@ -334,6 +374,8 @@ private:
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
     int chain_want_ = 0;
+    DsparkBatch* batch_owner_ = nullptr;
+    int batch_slot_ = -1;
     // --diag-dump
     std::FILE* dump_ = nullptr;
     int dumped_ = 0;
@@ -343,6 +385,49 @@ private:
     int32_t block_anchor_ = 0;
 };
 
+/// Shared multi-session DSpark scratch for batched commit_batch (inside target decode_batch) and draft_batch.
+class DsparkBatch {
+public:
+    DsparkBatch();
+    ~DsparkBatch();
+    bool init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context, std::string& err);
+    bool on() const { return w_ != nullptr || df2_ != nullptr; }
+    void commit(DsparkHook* const* hooks, int n_seg, const basalt::kernels::WindowSegs* at_d, const int32_t* pos_d, int rows,
+                void* stream);
+    model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
+                        void* stream);
+    model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+
+private:
+    void* dev(size_t bytes, bool& ok);
+    const DsparkWeights* w_ = nullptr;
+    std::unique_ptr<Dflash2Batch> df2_;
+    std::vector<void*> allocs_, pinned_;
+    // the head's draft rows a pass holds: every slot at kBatchDrafts drafts, or kMaxDraftSessions at a whole block's
+    static constexpr int kBatchDrafts = 4;
+    int max_sessions_ = 0, max_dr_rows_ = 0, max_rows_ = 0, tap_rows_ = 0;
+    int64_t att_cells_ = 0;
+    float* tap_ = nullptr;
+    // commit_batch scratch [max_rows]
+    float *c_mix_ = nullptr, *c_kb_ = nullptr, *c_vb_ = nullptr;
+    void* c_act_ = nullptr;
+    // block chunk scratch: kChunkSlots * kDsBlock rows, whole blocks of 8 slots or shorter blocks of more
+    static constexpr int kChunkSlots = 8;
+    static constexpr int kMaxDraftSessions = 16;
+    float *x_ = nullptr, *h_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *qr_ = nullptr, *attn_ = nullptr;
+    float* att_scr_ = nullptr;
+    void *act_a_ = nullptr, *act_h_ = nullptr;
+    basalt::kernels::wgemm::Workspace ws_;
+    // head batch scratch [max_sessions]
+    float *hd_ = nullptr, *approx_ = nullptr, *ctx_h_ = nullptr, *ctx_f_ = nullptr, *state_ = nullptr, *latent_ = nullptr;
+    float *frc_ = nullptr, *conf_d_ = nullptr, *conf_h_ = nullptr;
+    void *hq_ = nullptr, *head_cols_ = nullptr, *lat_cols_ = nullptr, *lat_q_ = nullptr, *head_scr_ = nullptr;
+    size_t head_scr_stride_ = 0;
+    int32_t *prev_ = nullptr, *ids_d_ = nullptr, *ids_h_ = nullptr, *meta_d_ = nullptr, *meta_h_ = nullptr;
+    uint16_t* w1_row_ = nullptr;
+    void* sync_stream_ = nullptr;
+    bool synced_ = true;
+};
 /// The flags an Inkling 2 start takes for speculative decoding: --spec N, --draft-log FILE. False when `a` is neither.
 bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one

@@ -5,7 +5,9 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cuda_fp16.h>
+#if !defined(BASALT_HIP)
 #include <cuda_fp8.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
