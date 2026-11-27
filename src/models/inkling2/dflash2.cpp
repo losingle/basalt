@@ -139,7 +139,7 @@ bool df2_graphs_enabled() {
 bool df2_tp2_layers_enabled() {
     static const bool v = []() {
         const char* e = std::getenv("BASALT_DF2_TP2_LAYERS");
-        return e && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     return v;
 }
@@ -387,254 +387,299 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
     }
 
     namespace wg = bk::wgemm;
-    const bool want_tp2_layers = df2_tp2_layers_enabled();
     constexpr int kQ2 = kDf2Q / 2;
     constexpr int kKv2 = kDf2KV / 2;
     const int ff2 = geo.n_ff / 2;
     constexpr int64_t kConvPadRows = ((kDf2Dyn + 127) / 128) * 128;
     const int64_t cells = ring_cells(geo);
+    bool want_tp2_layers = df2_tp2_layers_enabled() && bk::nvfp4p::fits(ff2, kE) && bk::nvfp4p::fits(kE, ff2) &&
+                           bk::nvfp4p::fits(kE, kQ2) && (kQ2 % 128 == 0) && (kKv2 % 128 == 0);
 
-    wg::Call hc;
-    hc.fmt = wg::Format::Nvfp4;
-    hc.K = kE;
-    hc.n = 1;
-    hc.m[0].rows = rows1;
-    size_t pf = 0, tk = 0;
-    wg::workspace_need(hc, pf, tk);
     if (want_tp2_layers) {
-        auto need_l = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
-            wg::Call c;
-            c.fmt = fmt;
-            c.K = K;
-            c.epi = epi;
-            c.n = 0;
-            for (int64_t r : rows) c.m[c.n++].rows = r;
-            size_t p = 0, t = 0;
-            wg::workspace_need(c, p, t);
-            pf = std::max(pf, p);
-            tk = std::max(tk, t);
-        };
-        need_l(wg::Format::Q8, kE, {kDf2Dyn}, wg::Epilogue::Store);
-        need_l(wg::Format::Nvfp4, kE, {kQ2, kKv2, kKv2}, wg::Epilogue::Store);
-        need_l(wg::Format::Nvfp4, kQ2, {kE}, wg::Epilogue::Store);
-        need_l(wg::Format::Nvfp4, kE, {ff2, ff2}, wg::Epilogue::SwiGLU);
-        need_l(wg::Format::Nvfp4, ff2, {kE}, wg::Epilogue::Store);
-        pf = std::max<size_t>(pf, (size_t) 9 * 4 * 6 * 32 * 16);
-        tk = std::max<size_t>(tk, 9);
+        const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
+        const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
+        const size_t conv_b = conv_fp4 ? bk::nvfp4p::bytes(kConvPadRows, kE) : q8_bytes(kDf2Dyn, kE);
+        const size_t head_b1 = bk::nvfp4p::bytes(rows1, kE) + wg::act_bytes(kE) * 2 +
+                               (size_t) (Dflash2Batch::kChunkSlots * kDf2Drafts) * (size_t) rows1 * 4;
+        const size_t layer_b1 =
+            layer.size() * (bk::nvfp4p::bytes(kQ2, kE) + 2 * bk::nvfp4p::bytes(kKv2, kE) + wo_b +
+                            2 * bk::nvfp4p::bytes(ff2, kE) + dn_b + 2 * conv_b + 128 * 1024) +
+            bk::gqa_decode_scratch_floats(cells, kDf2Block, kDf2Heads / 2, kDf2HeadDim) * 4 + (32ull << 20);
+        const size_t layer_b0 = layer.size() * (wo_b + dn_b) + std::max(wo_b, dn_b) + (32ull << 20);
+        constexpr size_t kReserve = 256ull << 20;
+        size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
+        bool room_ok = (cudaSetDevice(dev0) == cudaSuccess && cudaMemGetInfo(&free0, &total0) == cudaSuccess &&
+                        cudaSetDevice(dev1) == cudaSuccess && cudaMemGetInfo(&free1, &total1) == cudaSuccess);
+        (void) cudaGetLastError();
+        (void) cudaSetDevice(prev);
+        if (room_ok && (free0 < layer_b0 + kReserve || free1 < head_b1 + layer_b1 + kReserve)) {
+            basalt::log::info("basalt inkling2",
+                              "dflash2: insufficient free VRAM for TP2 5-layer shards (dev%d=%.0f MiB, dev%d=%.0f MiB); "
+                              "falling back to TP2 head-only",
+                              dev0, (double) free0 / (1ull << 20), dev1, (double) free1 / (1ull << 20));
+            want_tp2_layers = false;
+        }
     }
 
     std::vector<void*> p_allocs, p_unc, d0_allocs;
     std::vector<void*> d0_wo_tp2, d0_down_tp2;
-    void* tmp_hi = nullptr;
-    bool ok = true;
-    if (want_tp2_layers) {
-        if (cudaSetDevice(dev0) != cudaSuccess) {
-            (void) cudaSetDevice(prev);
-            return {model::Status::Error, "inkling2: dflash2: failed to select primary GPU"};
+    std::vector<Dflash2Layer> p_layers;
+    float *pmask = nullptr, *penorm = nullptr, *pnorm = nullptr;
+    PeerScratch pscr_layers{};
+    void *ph = nullptr, *pact_u = nullptr, *pact_c = nullptr;
+    float *psc = nullptr, *plogits = nullptr, *pws_p = nullptr;
+    int32_t* pws_t = nullptr;
+    size_t pf = 0, tk = 0;
+    bool ok = false;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        p_allocs.clear();
+        p_unc.clear();
+        d0_allocs.clear();
+        d0_wo_tp2.clear();
+        d0_down_tp2.clear();
+        p_layers.clear();
+        pmask = penorm = pnorm = nullptr;
+        pscr_layers = PeerScratch{};
+        ph = pact_u = pact_c = nullptr;
+        psc = plogits = pws_p = nullptr;
+        pws_t = nullptr;
+        pf = tk = 0;
+
+        wg::Call hc;
+        hc.fmt = wg::Format::Nvfp4;
+        hc.K = kE;
+        hc.n = 1;
+        hc.m[0].rows = rows1;
+        wg::workspace_need(hc, pf, tk);
+        if (want_tp2_layers) {
+            auto need_l = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
+                wg::Call c;
+                c.fmt = fmt;
+                c.K = K;
+                c.epi = epi;
+                c.n = 0;
+                for (int64_t r : rows) c.m[c.n++].rows = r;
+                size_t p = 0, t = 0;
+                wg::workspace_need(c, p, t);
+                pf = std::max(pf, p);
+                tk = std::max(tk, t);
+            };
+            need_l(wg::Format::Q8, kE, {kDf2Dyn}, wg::Epilogue::Store);
+            need_l(wg::Format::Nvfp4, kE, {kQ2, kKv2, kKv2}, wg::Epilogue::Store);
+            need_l(wg::Format::Nvfp4, kQ2, {kE}, wg::Epilogue::Store);
+            need_l(wg::Format::Nvfp4, kE, {ff2, ff2}, wg::Epilogue::SwiGLU);
+            need_l(wg::Format::Nvfp4, ff2, {kE}, wg::Epilogue::Store);
+            pf = std::max<size_t>(pf, (size_t) 9 * 4 * 6 * 32 * 16);
+            tk = std::max<size_t>(tk, 9);
         }
-        auto d0_alloc = [&](size_t bytes) -> void* {
+
+        void* tmp_hi = nullptr;
+        ok = true;
+        if (want_tp2_layers) {
+            if (cudaSetDevice(dev0) != cudaSuccess) {
+                ok = false;
+            } else {
+                auto d0_alloc = [&](size_t bytes) -> void* {
+                    void* p = nullptr;
+                    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+                        ok = false;
+                        return nullptr;
+                    }
+                    d0_allocs.push_back(p);
+                    return p;
+                };
+                const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
+                const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
+                if (cudaMalloc(&tmp_hi, std::max(wo_b, dn_b)) != cudaSuccess) ok = false;
+                d0_wo_tp2.resize(layer.size(), nullptr);
+                d0_down_tp2.resize(layer.size(), nullptr);
+                for (size_t l = 0; ok && l < layer.size(); ++l) {
+                    d0_wo_tp2[l] = d0_alloc(wo_b);
+                    d0_down_tp2[l] = d0_alloc(dn_b);
+                }
+            }
+        }
+
+        if (ok && cudaSetDevice(dev1) != cudaSuccess) ok = false;
+        auto pdev = [&](size_t bytes) -> void* {
             void* p = nullptr;
             if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
                 ok = false;
                 return nullptr;
             }
-            d0_allocs.push_back(p);
+            p_allocs.push_back(p);
             return p;
         };
-        const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
-        const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
-        if (cudaMalloc(&tmp_hi, std::max(wo_b, dn_b)) != cudaSuccess) ok = false;
-        d0_wo_tp2.resize(layer.size(), nullptr);
-        d0_down_tp2.resize(layer.size(), nullptr);
-        for (size_t l = 0; ok && l < layer.size(); ++l) {
-            d0_wo_tp2[l] = d0_alloc(wo_b);
-            d0_down_tp2[l] = d0_alloc(dn_b);
-        }
-    }
-
-    if (!ok || cudaSetDevice(dev1) != cudaSuccess) {
-        if (tmp_hi) {
-            (void) cudaSetDevice(dev0);
-            (void) cudaFree(tmp_hi);
-        }
-        if (!d0_allocs.empty()) {
-            (void) cudaSetDevice(dev0);
-            for (void* p : d0_allocs) (void) cudaFree(p);
-        }
-        (void) cudaSetDevice(prev);
-        return {model::Status::Error, "inkling2: dflash2: failed to prepare TP2 primary/peer buffers"};
-    }
-    auto pdev = [&](size_t bytes) -> void* {
-        void* p = nullptr;
-        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-            ok = false;
-            return nullptr;
-        }
-        p_allocs.push_back(p);
-        return p;
-    };
-    auto punc = [&](size_t bytes) -> void* {
-        void* p = ok ? tp2_alloc_uncached(std::max<size_t>(bytes, 16)) : nullptr;
-        if (!p) {
-            ok = false;
-            return nullptr;
-        }
-        (void) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
-        p_unc.push_back(p);
-        return p;
-    };
-
-    void* ph = pdev(bk::nvfp4p::bytes(rows1, kE));
-    auto* psc = static_cast<float*>(pdev(4));
-    void* pact_u = punc(wg::act_bytes(kE));
-    void* pact_c = pdev(wg::act_bytes(kE));
-    if (pact_c) (void) cudaMemset(pact_c, 0, wg::act_bytes(kE));
-    auto* plogits = static_cast<float*>(pdev((size_t) (Dflash2Batch::kChunkSlots * kDf2Drafts) * (size_t) rows1 * 4));
-    auto* pws_p = static_cast<float*>(pdev(std::max<size_t>(pf, 1) * 4));
-    auto* pws_t = static_cast<int32_t*>(pdev(std::max<size_t>(tk, 1) * 4));
-    if (pws_p) (void) cudaMemset(pws_p, 0, std::max<size_t>(pf, 1) * 4);
-    if (pws_t) (void) cudaMemset(pws_t, 0, std::max<size_t>(tk, 1) * 4);
-
-    std::vector<Dflash2Layer> p_layers;
-    float *pmask = nullptr, *penorm = nullptr, *pnorm = nullptr;
-    PeerScratch pscr_layers{};
-    if (want_tp2_layers && ok) {
-        auto pz = [&](size_t bytes) -> void* {
-            void* p = pdev(bytes);
-            if (p) (void) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        auto punc = [&](size_t bytes) -> void* {
+            void* p = ok ? tp2_alloc_uncached(std::max<size_t>(bytes, 16)) : nullptr;
+            if (!p) {
+                ok = false;
+                return nullptr;
+            }
+            (void) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+            p_unc.push_back(p);
             return p;
         };
-        auto pf32 = [&](size_t n) { return static_cast<float*>(pz(n * 4)); };
-        const size_t R = kDf2Block;
-        pscr_layers.att_cells = cells;
-        pscr_layers.x = pf32(R * kE);
-        pscr_layers.xn = pf32(R * kE);
-        pscr_layers.z = pf32(R * kE);
-        pscr_layers.dyn = pf32(R * kDf2Dyn);
-        pscr_layers.q = pf32(R * kQ2);
-        pscr_layers.kb = pf32(R * kKv2);
-        pscr_layers.vb = pf32(R * kKv2);
-        pscr_layers.qr = pf32(R * kQ2);
-        pscr_layers.act_a = pz(wg::act_bytes(kE));
-        pscr_layers.act_conv = pz(wg::act_bytes(kE));
-        pscr_layers.act_q = pz(wg::act_bytes(kQ2));
-        pscr_layers.act_h = pz(wg::act_bytes(ff2));
-        pscr_layers.att_scr = pf32(bk::gqa_decode_scratch_floats(cells, kDf2Block, kDf2Heads / 2, kDf2HeadDim));
-        pmask = pf32(kE);
-        penorm = pf32(kE);
-        pnorm = pf32(kE);
-        p_layers.resize(layer.size());
-        const size_t conv_b = conv_fp4 ? bk::nvfp4p::bytes(kConvPadRows, kE) : q8_bytes(kDf2Dyn, kE);
-        for (size_t l = 0; ok && l < layer.size(); ++l) {
-            Dflash2Layer& pL = p_layers[l];
-            pL.wq = pdev(bk::nvfp4p::bytes(kQ2, kE));
-            pL.wk = pdev(bk::nvfp4p::bytes(kKv2, kE));
-            pL.wv = pdev(bk::nvfp4p::bytes(kKv2, kE));
-            pL.wo = pdev(bk::nvfp4p::bytes(kE, kQ2));
-            pL.gate = pdev(bk::nvfp4p::bytes(ff2, kE));
-            pL.up = pdev(bk::nvfp4p::bytes(ff2, kE));
-            pL.down = pdev(bk::nvfp4p::bytes(kE, ff2));
-            pL.fp4_scale = static_cast<float*>(pdev(kFp4Mats * 4));
-            pL.conv_a = pdev(conv_b);
-            pL.conv_f = pdev(conv_b);
-            pL.base_a = static_cast<float*>(pdev(4 * kE * 4));
-            pL.base_f = static_cast<float*>(pdev(4 * kE * 4));
-            pL.attn_norm = static_cast<float*>(pdev(kE * 4));
-            pL.post_norm = static_cast<float*>(pdev(kE * 4));
-            pL.q_norm = static_cast<float*>(pdev(kDf2HeadDim * 4));
-            pL.k_norm = static_cast<float*>(pdev(kDf2HeadDim * 4));
-        }
-    }
 
-    if (ok) {
-        const size_t full_sc_off = bk::nvfp4p::scale_offset(head_fp4_rows, kE);
-        const size_t codes0_b = (size_t) split * kE / 2;
-        const size_t codes1_b = (size_t) rows1 * kE / 2;
-        const size_t sc0_b = (size_t) split * kE / 16;
-        const size_t sc1_b = (size_t) rows1 * kE / 16;
-        const size_t dst_sc_off = bk::nvfp4p::scale_offset(rows1, kE);
-        const auto* src = static_cast<const char*>(head_fp4);
-        auto* dst = static_cast<char*>(ph);
-        ok = cudaMemcpyPeerAsync(dst, dev1, src + codes0_b, dev0, codes1_b, nullptr) == cudaSuccess &&
-             cudaMemcpyPeerAsync(dst + dst_sc_off, dev1, src + full_sc_off + sc0_b, dev0, sc1_b, nullptr) == cudaSuccess &&
-             cudaMemcpyPeerAsync(psc, dev1, head_fp4_scale, dev0, sizeof(float), nullptr) == cudaSuccess;
+        ph = pdev(bk::nvfp4p::bytes(rows1, kE));
+        psc = static_cast<float*>(pdev(4));
+        pact_u = punc(wg::act_bytes(kE));
+        pact_c = pdev(wg::act_bytes(kE));
+        if (pact_c) (void) cudaMemset(pact_c, 0, wg::act_bytes(kE));
+        plogits = static_cast<float*>(pdev((size_t) (Dflash2Batch::kChunkSlots * kDf2Drafts) * (size_t) rows1 * 4));
+        pws_p = static_cast<float*>(pdev(std::max<size_t>(pf, 1) * 4));
+        pws_t = static_cast<int32_t*>(pdev(std::max<size_t>(tk, 1) * 4));
+        if (pws_p) (void) cudaMemset(pws_p, 0, std::max<size_t>(pf, 1) * 4);
+        if (pws_t) (void) cudaMemset(pws_t, 0, std::max<size_t>(tk, 1) * 4);
+
         if (want_tp2_layers && ok) {
-            auto copy_row_hi = [&](const void* src0, void* dst1, int64_t full_rows, int64_t K) {
-                if (!ok) return;
-                const int64_t half_rows = full_rows / 2;
-                const size_t half_codes = (size_t) half_rows * (size_t) K / 2;
-                const size_t full_sc = bk::nvfp4p::scale_offset(full_rows, K);
-                const size_t half_sc = bk::nvfp4p::scale_offset(half_rows, K);
-                const size_t half_scales = (size_t) half_rows * (size_t) K / 16;
-                const auto* s0 = static_cast<const char*>(src0);
-                auto* d1 = static_cast<char*>(dst1);
-                ok = cudaMemcpyPeerAsync(d1, dev1, s0 + half_codes, dev0, half_codes, nullptr) == cudaSuccess &&
-                     cudaMemcpyPeerAsync(d1 + half_sc, dev1, s0 + full_sc + half_scales, dev0, half_scales, nullptr) ==
-                         cudaSuccess;
+            auto pz = [&](size_t bytes) -> void* {
+                void* p = pdev(bytes);
+                if (p) (void) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+                return p;
             };
-            auto copy_p = [&](const void* src0, void* dst1, size_t b) {
-                if (!ok) return;
-                ok = cudaMemcpyPeerAsync(dst1, dev1, src0, dev0, b, nullptr) == cudaSuccess;
-            };
-            copy_p(mask, pmask, kE * 4);
-            copy_p(embed_norm, penorm, kE * 4);
-            copy_p(norm, pnorm, kE * 4);
+            auto pf32 = [&](size_t n) { return static_cast<float*>(pz(n * 4)); };
+            const size_t R = kDf2Block;
+            pscr_layers.att_cells = cells;
+            pscr_layers.x = pf32(R * kE);
+            pscr_layers.xn = pf32(R * kE);
+            pscr_layers.z = pf32(R * kE);
+            pscr_layers.dyn = pf32(R * kDf2Dyn);
+            pscr_layers.q = pf32(R * kQ2);
+            pscr_layers.kb = pf32(R * kKv2);
+            pscr_layers.vb = pf32(R * kKv2);
+            pscr_layers.qr = pf32(R * kQ2);
+            pscr_layers.act_a = pz(wg::act_bytes(kE));
+            pscr_layers.act_conv = pz(wg::act_bytes(kE));
+            pscr_layers.act_q = pz(wg::act_bytes(kQ2));
+            pscr_layers.act_h = pz(wg::act_bytes(ff2));
+            pscr_layers.att_scr = pf32(bk::gqa_decode_scratch_floats(cells, kDf2Block, kDf2Heads / 2, kDf2HeadDim));
+            pmask = pf32(kE);
+            penorm = pf32(kE);
+            pnorm = pf32(kE);
+            p_layers.resize(layer.size());
             const size_t conv_b = conv_fp4 ? bk::nvfp4p::bytes(kConvPadRows, kE) : q8_bytes(kDf2Dyn, kE);
-            const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
-            const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
             for (size_t l = 0; ok && l < layer.size(); ++l) {
-                const Dflash2Layer& L = layer[l];
-                const Dflash2Layer& pL = p_layers[l];
-                copy_row_hi(L.wq, pL.wq, kDf2Q, kE);
-                copy_row_hi(L.wk, pL.wk, kDf2KV, kE);
-                copy_row_hi(L.wv, pL.wv, kDf2KV, kE);
-                copy_row_hi(L.gate, pL.gate, geo.n_ff, kE);
-                copy_row_hi(L.up, pL.up, geo.n_ff, kE);
-                copy_p(L.fp4_scale, pL.fp4_scale, kFp4Mats * 4);
-                copy_p(L.conv_a, pL.conv_a, conv_b);
-                copy_p(L.conv_f, pL.conv_f, conv_b);
-                copy_p(L.base_a, pL.base_a, 4 * kE * 4);
-                copy_p(L.base_f, pL.base_f, 4 * kE * 4);
-                copy_p(L.attn_norm, pL.attn_norm, kE * 4);
-                copy_p(L.post_norm, pL.post_norm, kE * 4);
-                copy_p(L.q_norm, pL.q_norm, kDf2HeadDim * 4);
-                copy_p(L.k_norm, pL.k_norm, kDf2HeadDim * 4);
-                if (ok && cudaSetDevice(dev0) == cudaSuccess) {
-                    dflash2_nvfp4p_split_k(L.wo, kE, kDf2Q, d0_wo_tp2[l], tmp_hi, nullptr);
-                    ok = cudaSetDevice(dev1) == cudaSuccess;
-                    copy_p(tmp_hi, pL.wo, wo_b);
-                    if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
+                Dflash2Layer& pL = p_layers[l];
+                pL.wq = pdev(bk::nvfp4p::bytes(kQ2, kE));
+                pL.wk = pdev(bk::nvfp4p::bytes(kKv2, kE));
+                pL.wv = pdev(bk::nvfp4p::bytes(kKv2, kE));
+                pL.wo = pdev(bk::nvfp4p::bytes(kE, kQ2));
+                pL.gate = pdev(bk::nvfp4p::bytes(ff2, kE));
+                pL.up = pdev(bk::nvfp4p::bytes(ff2, kE));
+                pL.down = pdev(bk::nvfp4p::bytes(kE, ff2));
+                pL.fp4_scale = static_cast<float*>(pdev(kFp4Mats * 4));
+                pL.conv_a = pdev(conv_b);
+                pL.conv_f = pdev(conv_b);
+                pL.base_a = static_cast<float*>(pdev(4 * kE * 4));
+                pL.base_f = static_cast<float*>(pdev(4 * kE * 4));
+                pL.attn_norm = static_cast<float*>(pdev(kE * 4));
+                pL.post_norm = static_cast<float*>(pdev(kE * 4));
+                pL.q_norm = static_cast<float*>(pdev(kDf2HeadDim * 4));
+                pL.k_norm = static_cast<float*>(pdev(kDf2HeadDim * 4));
+            }
+        }
+
+        if (ok) {
+            const size_t full_sc_off = bk::nvfp4p::scale_offset(head_fp4_rows, kE);
+            const size_t codes0_b = (size_t) split * kE / 2;
+            const size_t codes1_b = (size_t) rows1 * kE / 2;
+            const size_t sc0_b = (size_t) split * kE / 16;
+            const size_t sc1_b = (size_t) rows1 * kE / 16;
+            const size_t dst_sc_off = bk::nvfp4p::scale_offset(rows1, kE);
+            const auto* src = static_cast<const char*>(head_fp4);
+            auto* dst = static_cast<char*>(ph);
+            ok = cudaMemcpyPeerAsync(dst, dev1, src + codes0_b, dev0, codes1_b, nullptr) == cudaSuccess &&
+                 cudaMemcpyPeerAsync(dst + dst_sc_off, dev1, src + full_sc_off + sc0_b, dev0, sc1_b, nullptr) ==
+                     cudaSuccess &&
+                 cudaMemcpyPeerAsync(psc, dev1, head_fp4_scale, dev0, sizeof(float), nullptr) == cudaSuccess;
+            if (want_tp2_layers && ok) {
+                auto copy_row_hi = [&](const void* src0, void* dst1, int64_t full_rows, int64_t K) {
+                    if (!ok) return;
+                    const int64_t half_rows = full_rows / 2;
+                    const size_t half_codes = (size_t) half_rows * (size_t) K / 2;
+                    const size_t full_sc = bk::nvfp4p::scale_offset(full_rows, K);
+                    const size_t half_sc = bk::nvfp4p::scale_offset(half_rows, K);
+                    const size_t half_scales = (size_t) half_rows * (size_t) K / 16;
+                    const auto* s0 = static_cast<const char*>(src0);
+                    auto* d1 = static_cast<char*>(dst1);
+                    ok = cudaMemcpyPeerAsync(d1, dev1, s0 + half_codes, dev0, half_codes, nullptr) == cudaSuccess &&
+                         cudaMemcpyPeerAsync(d1 + half_sc, dev1, s0 + full_sc + half_scales, dev0, half_scales,
+                                             nullptr) == cudaSuccess;
+                };
+                auto copy_p = [&](const void* src0, void* dst1, size_t b) {
+                    if (!ok) return;
+                    ok = cudaMemcpyPeerAsync(dst1, dev1, src0, dev0, b, nullptr) == cudaSuccess;
+                };
+                copy_p(mask, pmask, kE * 4);
+                copy_p(embed_norm, penorm, kE * 4);
+                copy_p(norm, pnorm, kE * 4);
+                const size_t conv_b = conv_fp4 ? bk::nvfp4p::bytes(kConvPadRows, kE) : q8_bytes(kDf2Dyn, kE);
+                const size_t wo_b = bk::nvfp4p::bytes(kE, kQ2);
+                const size_t dn_b = bk::nvfp4p::bytes(kE, ff2);
+                for (size_t l = 0; ok && l < layer.size(); ++l) {
+                    const Dflash2Layer& L = layer[l];
+                    const Dflash2Layer& pL = p_layers[l];
+                    copy_row_hi(L.wq, pL.wq, kDf2Q, kE);
+                    copy_row_hi(L.wk, pL.wk, kDf2KV, kE);
+                    copy_row_hi(L.wv, pL.wv, kDf2KV, kE);
+                    copy_row_hi(L.gate, pL.gate, geo.n_ff, kE);
+                    copy_row_hi(L.up, pL.up, geo.n_ff, kE);
+                    copy_p(L.fp4_scale, pL.fp4_scale, kFp4Mats * 4);
+                    copy_p(L.conv_a, pL.conv_a, conv_b);
+                    copy_p(L.conv_f, pL.conv_f, conv_b);
+                    copy_p(L.base_a, pL.base_a, 4 * kE * 4);
+                    copy_p(L.base_f, pL.base_f, 4 * kE * 4);
+                    copy_p(L.attn_norm, pL.attn_norm, kE * 4);
+                    copy_p(L.post_norm, pL.post_norm, kE * 4);
+                    copy_p(L.q_norm, pL.q_norm, kDf2HeadDim * 4);
+                    copy_p(L.k_norm, pL.k_norm, kDf2HeadDim * 4);
                     if (ok && cudaSetDevice(dev0) == cudaSuccess) {
-                        dflash2_nvfp4p_split_k(L.down, kE, geo.n_ff, d0_down_tp2[l], tmp_hi, nullptr);
+                        dflash2_nvfp4p_split_k(L.wo, kE, kDf2Q, d0_wo_tp2[l], tmp_hi, nullptr);
                         ok = cudaSetDevice(dev1) == cudaSuccess;
-                        copy_p(tmp_hi, pL.down, dn_b);
+                        copy_p(tmp_hi, pL.wo, wo_b);
                         if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
+                        if (ok && cudaSetDevice(dev0) == cudaSuccess) {
+                            dflash2_nvfp4p_split_k(L.down, kE, geo.n_ff, d0_down_tp2[l], tmp_hi, nullptr);
+                            ok = cudaSetDevice(dev1) == cudaSuccess;
+                            copy_p(tmp_hi, pL.down, dn_b);
+                            if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
+                        } else {
+                            ok = false;
+                        }
                     } else {
                         ok = false;
                     }
-                } else {
-                    ok = false;
                 }
             }
+            if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
         }
-        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
-    }
 
-    if (tmp_hi) {
-        (void) cudaSetDevice(dev0);
-        (void) cudaFree(tmp_hi);
-        (void) cudaSetDevice(dev1);
-    }
-    if (!ok) {
+        if (tmp_hi) {
+            (void) cudaSetDevice(dev0);
+            (void) cudaFree(tmp_hi);
+            (void) cudaSetDevice(dev1);
+        }
+        if (ok) break;
+
         (void) cudaGetLastError();
+        (void) cudaSetDevice(dev1);
         for (void* p : p_allocs) (void) cudaFree(p);
         for (void* p : p_unc) tp2_free_dev(p);
         if (!d0_allocs.empty()) {
             (void) cudaSetDevice(dev0);
             for (void* p : d0_allocs) (void) cudaFree(p);
         }
+        if (!want_tp2_layers) break;
+        basalt::log::warn("basalt inkling2",
+                          "dflash2: TP2 5-layer allocation/copy failed; falling back to TP2 head-only");
+        want_tp2_layers = false;
+    }
+
+    if (!ok) {
         (void) cudaSetDevice(prev);
-        return {model::Status::Error, "inkling2: dflash2: out of peer memory or P2P copy failed for head/layers"};
+        return {model::Status::Error, "inkling2: dflash2: out of peer memory or P2P copy failed for head"};
     }
     (void) cudaSetDevice(prev);
 
