@@ -364,6 +364,24 @@ void gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void*
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T > 32) {
+        const size_t act_elem = (act_mode == 2) ? sizeof(float) : sizeof(uint16_t);
+        for (int r0 = 0; r0 < T; r0 += 32) {
+            const int sub_t = std::min(32, T - r0);
+            Call sub = c;
+            for (int i = 0; i < c.n; ++i) {
+                if (sub.m[i].y) sub.m[i].y += (int64_t) r0 * sub.m[i].ld_y;
+                if (sub.m[i].y16) sub.m[i].y16 += (int64_t) r0 * sub.m[i].ld_y;
+            }
+            if (sub.act_out)
+                sub.act_out = static_cast<uint16_t*>(sub.act_out) + (size_t) r0 * (size_t) c.m[0].rows;
+            const void* sub_act = static_cast<const uint8_t*>(act) + (size_t) r0 * (size_t) c.K * act_elem;
+            gemm_impl(sub, sub_act, sub_t, ws, stream, act_mode, norm_w, norm_eps, norm_act_out, norm_ss, norm_done);
+        }
+        return;
+    }
+#endif
     const Plan p = plan_for(c, act_mode);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {

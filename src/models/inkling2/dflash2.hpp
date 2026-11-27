@@ -58,6 +58,9 @@ public:
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
     void* head_fp4 = nullptr;            ///< NVFP4 planes [n_vocab][2304] (when n_vocab % 128 == 0; else Q8 head wgemm)
     float* head_fp4_scale = nullptr;
+#if defined(BASALT_HIP)
+    void* head_q8_soa = nullptr;         ///< lossless SoA Q8_0 full-vocab copy when !head_fp4
+#endif
     const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights

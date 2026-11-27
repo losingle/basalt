@@ -13,6 +13,9 @@
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#if defined(BASALT_HIP)
+#include "basalt/models/inkling2/q8_soa_decode_hip.hpp"
+#endif
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -189,6 +192,11 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         w->head_fp4 = w->dev(bk::nvfp4p::bytes(g.n_vocab, kE), ok);
         w->head_fp4_scale = (float*) w->dev(4, ok);
     }
+#if defined(BASALT_HIP)
+    else if (kE % 256 == 0) {
+        w->head_q8_soa = w->dev(q8_0_soa_bytes(g.n_vocab, kE), ok);
+    }
+#endif
     if (!ok) return fail(err.empty() ? "out of device memory" : err);
 
     basalt::log::info("basalt inkling2",
@@ -223,6 +231,9 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
         dflash2_split_fc_q8(tmp, fc_q8, s);
 
         if (head_fp4) bk::nvfp4p::from_q8(head_q8, n_vocab, kE, head_fp4, head_fp4_scale, s);
+#if defined(BASALT_HIP)
+        else if (head_q8_soa) q8_0_repack_soa_hip(head_q8, head_q8_soa, n_vocab, kE, s);
+#endif
 
         for (Dflash2Layer& L : layer) {
             bk::nvfp4p::from_q8(L.wk_q8, kDf2KV, kE, L.wk, L.fp4_scale + 1, s);
@@ -586,11 +597,18 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     }
 
     dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream);
-    wg::Call hc;
-    hc.fmt = w.head_fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
-    hc.K = kE;
-    hc.m[0] = mat(w.head_fp4 ? w.head_fp4 : w.head, w.n_vocab, w.head_fp4_scale, s.logits, w.n_vocab);
-    wg::gemm(hc, s.act_a, n, s.ws, stream);
+#if defined(BASALT_HIP)
+    if (!w.head_fp4 && w.head_q8_soa) {
+        q8_soa_head_scatter_decode_hip(w.head_q8_soa, s.hq, s.logits, kE, w.n_vocab, n, 0.0f, w.n_vocab, 0, stream);
+    } else
+#endif
+    {
+        wg::Call hc;
+        hc.fmt = w.head_fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
+        hc.K = kE;
+        hc.m[0] = mat(w.head_fp4 ? w.head_fp4 : w.head, w.n_vocab, w.head_fp4_scale, s.logits, w.n_vocab);
+        wg::gemm(hc, s.act_a, n, s.ws, stream);
+    }
 
     wg::Call sc_call;
     sc_call.fmt = wg::Format::Bf16;
@@ -599,11 +617,16 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     wg::gemm(sc_call, s.act_a, n, s.ws, stream);
 
 #if defined(BASALT_HIP)
-    constexpr bool kHeadPlanes = false;
+    if (!w.head_fp4 && w.head_q8_soa) {
+        dflash2_top16(s.logits, nullptr, false, nullptr, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse,
+                      stream);
+    } else {
+        dflash2_top16(s.logits, w.head, false, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse,
+                      stream);
+    }
 #else
-    constexpr bool kHeadPlanes = true;
+    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream);
 #endif
-    dflash2_top16(s.logits, w.head, kHeadPlanes, s.hq, n, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream);
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
                    conf_d_, kDf2Block, stream);
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
@@ -1030,11 +1053,25 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             }
 
             dflash2_norm_draft_pack(x_, w.norm, d.rms_eps, kDf2Block, cn, sub_nmax, act_a_, hq_, nullptr, st);
-            wg::Call hc;
-            hc.fmt = w.head_fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
-            hc.K = kE;
-            hc.m[0] = mat(w.head_fp4 ? w.head_fp4 : w.head, w.n_vocab, w.head_fp4_scale, logits_, w.n_vocab);
-            wg::gemm(hc, act_a_, D_rows, ws_, st);
+#if defined(BASALT_HIP)
+            if (!w.head_fp4 && w.head_q8_soa) {
+                const size_t q8_1_row = bk::native_q8_1_bytes(kE, 1);
+                for (int r0 = 0; r0 < D_rows; r0 += kDecodeRows) {
+                    const int cn_h = std::min(kDecodeRows, D_rows - r0);
+                    q8_soa_head_scatter_decode_hip(w.head_q8_soa,
+                                                   static_cast<const uint8_t*>(hq_) + (size_t) r0 * q8_1_row,
+                                                   logits_ + (size_t) r0 * w.n_vocab, kE, w.n_vocab, cn_h, 0.0f,
+                                                   w.n_vocab, 0, st);
+                }
+            } else
+#endif
+            {
+                wg::Call hc;
+                hc.fmt = w.head_fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
+                hc.K = kE;
+                hc.m[0] = mat(w.head_fp4 ? w.head_fp4 : w.head, w.n_vocab, w.head_fp4_scale, logits_, w.n_vocab);
+                wg::gemm(hc, act_a_, D_rows, ws_, st);
+            }
 
             wg::Call sc_call;
             sc_call.fmt = wg::Format::Bf16;
@@ -1043,11 +1080,16 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             wg::gemm(sc_call, act_a_, D_rows, ws_, st);
 
 #if defined(BASALT_HIP)
-            constexpr bool kHeadPlanes = false;
+            if (!w.head_fp4 && w.head_q8_soa) {
+                dflash2_top16(logits_, nullptr, false, nullptr, D_rows, w.n_vocab, d.logit_softcap, top_scr_, cand_,
+                              tail_lse_, st);
+            } else {
+                dflash2_top16(logits_, w.head, false, hq_, D_rows, w.n_vocab, d.logit_softcap, top_scr_, cand_,
+                              tail_lse_, st);
+            }
 #else
-            constexpr bool kHeadPlanes = true;
+            dflash2_top16(logits_, w.head, true, hq_, D_rows, w.n_vocab, d.logit_softcap, top_scr_, cand_, tail_lse_, st);
 #endif
-            dflash2_top16(logits_, w.head, kHeadPlanes, hq_, D_rows, w.n_vocab, d.logit_softcap, top_scr_, cand_, tail_lse_, st);
             dflash2_select(meta_d_ + 2 * s0, 2, cand_, tail_lse_, g_, w.pred, w.succ, cn, sub_nmax, d.logit_softcap,
                            ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st);
         }
