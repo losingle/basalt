@@ -252,6 +252,29 @@ __device__ __forceinline__ void norm_q8(const float (&x)[kPer], const float (&w)
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+// Branchless low-VGPR fast tanhf (degree-7 Taylor for |x| < 0.0625, __expf(-2|x|) elsewhere; zero libm calls).
+__device__ __forceinline__ float fast_tanhf(float x) {
+    const uint32_t ux = __builtin_bit_cast(uint32_t, x);
+    const uint32_t sign = ux & 0x80000000u;
+    const float ax = __builtin_bit_cast(float, ux & 0x7FFFFFFFu);
+    const float x2 = ax * ax;
+    const float p = ax + ax * x2 * fmaf(x2, fmaf(x2, -17.0f / 315.0f, 2.0f / 15.0f), -1.0f / 3.0f);
+    const float t = __expf(-2.0f * ax);
+    const float e = (1.0f - t) / (1.0f + t);
+    const float mag = (ax < 0.0625f) ? p : e;
+    return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, mag) | sign);
+}
+
+inline bool router_bf16_enabled() {
+    static const bool v = []() {
+        if (const char* e = std::getenv("BASALT_ROUTER_BF16")) {
+            return e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+        }
+        return true;
+    }();
+    return v;
+}
+
 // Single-warp q8_1 store for 1 block of 32 channels (lane 0..31 holds one channel each).
 __device__ __forceinline__ void q8_store1_hip(float y, Q81* blk, int lane) {
     float amax = fabsf(y), sum = y;
@@ -299,16 +322,18 @@ __device__ __forceinline__ void router_wait_store_and_barrier() {
 #endif
 }
 
-// Preload 2 router weight rows (experts e0 and e0+1, width 2304 = 192 * 3 * 4) into VGPRs for 256-thread CTAs.
+// Preload 2 router weight rows (experts e0 and e0+1, width 2304 = 256 * 8 + 64 * 4) into VGPRs for all 256 threads.
 __device__ __forceinline__ void router_load_weights_256(const float* __restrict__ gate, int e0, int tid,
                                                         float4 (&w0)[3], float4 (&w1)[3]) {
-    if ((tid >> 5) < 6) {
-        const float4* ge0 = reinterpret_cast<const float4*>(gate + (size_t) e0 * kWidth);
-        const float4* ge1 = reinterpret_cast<const float4*>(gate + (size_t) (e0 + 1) * kWidth);
-#pragma unroll
-        for (int c = 0; c < 3; ++c) w0[c] = ge0[tid + c * 192];
-#pragma unroll
-        for (int c = 0; c < 3; ++c) w1[c] = ge1[tid + c * 192];
+    const float4* ge0 = reinterpret_cast<const float4*>(gate + (size_t) e0 * kWidth);
+    const float4* ge1 = reinterpret_cast<const float4*>(gate + (size_t) (e0 + 1) * kWidth);
+    w0[0] = ge0[tid];
+    w0[1] = ge0[256 + tid];
+    w1[0] = ge1[tid];
+    w1[1] = ge1[256 + tid];
+    if (tid < 64) {
+        w0[2] = ge0[512 + tid];
+        w1[2] = ge1[512 + tid];
     }
 }
 
@@ -346,6 +371,9 @@ inline void resolve_router_moe_params(RouterFuseArgs& rf) {
             return 0.f;
         }();
         rf.moe_singleton_tau = env_stau;
+    }
+    if (rf.gate_bf16 && !router_bf16_enabled()) {
+        rf.gate_bf16 = nullptr;
     }
 }
 
@@ -550,10 +578,16 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
             uint32_t sm[4] = {0u, 0u, 0u, 0u};
             int load0 = 0, load1 = 0;
             for (int cv = rows; cv >= 1; --cv) {
+                const uint32_t b0 = sh.last.sh_bucket[cv - 1][0];
+                const uint32_t b1 = sh.last.sh_bucket[cv - 1][1];
+                const uint32_t b2 = sh.last.sh_bucket[cv - 1][2];
+                const uint32_t b3 = sh.last.sh_bucket[cv - 1][3];
+                if ((b0 | b1 | b2 | b3) == 0u) continue;
                 const int32_t cost = 1024 + cv;
+                const uint32_t bms[4] = {b0, b1, b2, b3};
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
-                    uint32_t bm = sh.last.sh_bucket[cv - 1][wi];
+                    uint32_t bm = bms[wi];
                     while (bm) {
                         const int bit = __builtin_ctz(bm);
                         bm &= bm - 1;
@@ -659,8 +693,7 @@ __device__ __forceinline__ void router_ep_stage_256_hip(const float* __restrict_
                                                         const RouterFuseArgs& rf,
                                                         int rows, int bias_pct, int e0, int tid,
                                                         RouterStageShmem<RMAX>& sh) {
-    constexpr int kGemvThreads = 192;
-    constexpr int kGemvWarps = 6;
+    constexpr int kGemvWarps = 8;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     auto load_x4_agent = [](const float* __restrict__ p) -> float4 {
@@ -672,56 +705,51 @@ __device__ __forceinline__ void router_ep_stage_256_hip(const float* __restrict_
         return make_float4(f0.x, f0.y, f1.x, f1.y);
     };
 
-    if (warp < kGemvWarps) {
-        if constexpr (RMAX == 1) {
-            float4 a0[3];
-#pragma unroll
-            for (int c = 0; c < 3; ++c) a0[c] = load_x4_agent(x + (size_t) (tid + c * kGemvThreads) * 4);
-            float acc0 = 0.f, acc1 = 0.f;
-#pragma unroll
-            for (int c = 0; c < 3; ++c) {
-                acc0 = fmaf(w0[c].x, a0[c].x, acc0);
-                acc0 = fmaf(w0[c].y, a0[c].y, acc0);
-                acc0 = fmaf(w0[c].z, a0[c].z, acc0);
-                acc0 = fmaf(w0[c].w, a0[c].w, acc0);
-                acc1 = fmaf(w1[c].x, a0[c].x, acc1);
-                acc1 = fmaf(w1[c].y, a0[c].y, acc1);
-                acc1 = fmaf(w1[c].z, a0[c].z, acc1);
-                acc1 = fmaf(w1[c].w, a0[c].w, acc1);
-            }
-            const float s0 = warp_sum(acc0);
-            const float s1 = warp_sum(acc1);
-            if (lane == 0) {
-                sh.red[0 * kGemvWarps + warp] = s0;
-                sh.red[1 * kGemvWarps + warp] = s1;
-            }
-        } else {
-#pragma clang loop unroll(disable)
-            for (int t = 0; t < rows; ++t) {
-                const float* __restrict__ xt = x + (size_t) t * kWidth;
-                float4 a0[3];
-#pragma unroll
-                for (int c = 0; c < 3; ++c) a0[c] = load_x4_agent(xt + (size_t) (tid + c * kGemvThreads) * 4);
-                float acc0 = 0.f, acc1 = 0.f;
-#pragma unroll
-                for (int c = 0; c < 3; ++c) {
-                    acc0 = fmaf(w0[c].x, a0[c].x, acc0);
-                    acc0 = fmaf(w0[c].y, a0[c].y, acc0);
-                    acc0 = fmaf(w0[c].z, a0[c].z, acc0);
-                    acc0 = fmaf(w0[c].w, a0[c].w, acc0);
-                    acc1 = fmaf(w1[c].x, a0[c].x, acc1);
-                    acc1 = fmaf(w1[c].y, a0[c].y, acc1);
-                    acc1 = fmaf(w1[c].z, a0[c].z, acc1);
-                    acc1 = fmaf(w1[c].w, a0[c].w, acc1);
-                }
-                const float s0 = warp_sum(acc0);
-                const float s1 = warp_sum(acc1);
-                if (lane == 0) {
-                    sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
-                    sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
-                }
-            }
+    auto eval_row = [&](int t) {
+        const float* __restrict__ xt = x + (size_t) t * kWidth;
+        const float4 a0 = load_x4_agent(xt + (size_t) tid * 4);
+        const float4 a1 = load_x4_agent(xt + (size_t) (256 + tid) * 4);
+        float4 a2{};
+        if (tid < 64) a2 = load_x4_agent(xt + (size_t) (512 + tid) * 4);
+        float acc0 = fmaf(w0[0].x, a0.x, 0.f);
+        acc0 = fmaf(w0[0].y, a0.y, acc0);
+        acc0 = fmaf(w0[0].z, a0.z, acc0);
+        acc0 = fmaf(w0[0].w, a0.w, acc0);
+        acc0 = fmaf(w0[1].x, a1.x, acc0);
+        acc0 = fmaf(w0[1].y, a1.y, acc0);
+        acc0 = fmaf(w0[1].z, a1.z, acc0);
+        acc0 = fmaf(w0[1].w, a1.w, acc0);
+        float acc1 = fmaf(w1[0].x, a0.x, 0.f);
+        acc1 = fmaf(w1[0].y, a0.y, acc1);
+        acc1 = fmaf(w1[0].z, a0.z, acc1);
+        acc1 = fmaf(w1[0].w, a0.w, acc1);
+        acc1 = fmaf(w1[1].x, a1.x, acc1);
+        acc1 = fmaf(w1[1].y, a1.y, acc1);
+        acc1 = fmaf(w1[1].z, a1.z, acc1);
+        acc1 = fmaf(w1[1].w, a1.w, acc1);
+        if (tid < 64) {
+            acc0 = fmaf(w0[2].x, a2.x, acc0);
+            acc0 = fmaf(w0[2].y, a2.y, acc0);
+            acc0 = fmaf(w0[2].z, a2.z, acc0);
+            acc0 = fmaf(w0[2].w, a2.w, acc0);
+            acc1 = fmaf(w1[2].x, a2.x, acc1);
+            acc1 = fmaf(w1[2].y, a2.y, acc1);
+            acc1 = fmaf(w1[2].z, a2.z, acc1);
+            acc1 = fmaf(w1[2].w, a2.w, acc1);
         }
+        const float s0 = warp_sum(acc0);
+        const float s1 = warp_sum(acc1);
+        if (lane == 0) {
+            sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
+            sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+        }
+    };
+
+    if constexpr (RMAX == 1) {
+        eval_row(0);
+    } else {
+#pragma clang loop unroll(disable)
+        for (int t = 0; t < rows; ++t) eval_row(t);
     }
     lds_barrier();
     if (tid < rows * 2) {
@@ -749,7 +777,7 @@ __device__ __forceinline__ void router_ep_stage_256_hip(const float* __restrict_
     router_ep_finish_last_cta<RMAX, 256, EP2>(rf, rows, bias_pct, tid, sh);
 }
 
-// 128-thread fused router GEMV + last-CTA planner for ctrl_all_hip_kernel Stage 4 (CTAs 0..63, 4 warps, 9 float2/thread).
+// 128-thread fused router GEMV + last-CTA planner for ctrl_all_hip_kernel Stage 4 (CTAs 0..63, 4 warps, vectorized float4/BF16).
 template <int RMAX, bool EP2>
 __device__ __forceinline__ void router_ep_stage_128_hip(const float* __restrict__ x,
                                                         const RouterFuseArgs& rf,
@@ -757,60 +785,121 @@ __device__ __forceinline__ void router_ep_stage_128_hip(const float* __restrict_
                                                         RouterStageShmem<RMAX>& sh) {
     constexpr int kGemvThreads = 128;
     constexpr int kGemvWarps = 4;
-    constexpr int kNV2 = kWidth / (kGemvThreads * 2);   // 9 float2s/thread
-    static_assert(kNV2 == 9, "router_ep_stage_128_hip expects kWidth == 2304");
     const int lane = tid & 31;
     const int warp = tid >> 5;
-
-    const float2* __restrict__ ge0 = reinterpret_cast<const float2*>(rf.gate + (size_t) e0 * kWidth);
-    const float2* __restrict__ ge1 = reinterpret_cast<const float2*>(rf.gate + (size_t) (e0 + 1) * kWidth);
-    float2 w0[kNV2], w1[kNV2];
-#pragma unroll
-    for (int c = 0; c < kNV2; ++c) w0[c] = ge0[tid + c * kGemvThreads];
-#pragma unroll
-    for (int c = 0; c < kNV2; ++c) w1[c] = ge1[tid + c * kGemvThreads];
-
-    auto dot_row = [&](int t) {
-        const uint64_t* __restrict__ x64 = reinterpret_cast<const uint64_t*>(x + (size_t) t * kWidth);
-        float acc0 = 0.f, acc1 = 0.f;
-#pragma unroll
-        for (int b = 0; b < 3; ++b) {
-            const uint64_t u0 = __hip_atomic_load(x64 + tid + (b * 3 + 0) * kGemvThreads, __ATOMIC_RELAXED,
-                                                  __HIP_MEMORY_SCOPE_AGENT);
-            const uint64_t u1 = __hip_atomic_load(x64 + tid + (b * 3 + 1) * kGemvThreads, __ATOMIC_RELAXED,
-                                                  __HIP_MEMORY_SCOPE_AGENT);
-            const uint64_t u2 = __hip_atomic_load(x64 + tid + (b * 3 + 2) * kGemvThreads, __ATOMIC_RELAXED,
-                                                  __HIP_MEMORY_SCOPE_AGENT);
-            const float2 xv0 = __builtin_bit_cast(float2, u0);
-            const float2 xv1 = __builtin_bit_cast(float2, u1);
-            const float2 xv2 = __builtin_bit_cast(float2, u2);
-            acc0 = fmaf(w0[b * 3 + 0].x, xv0.x, acc0);
-            acc0 = fmaf(w0[b * 3 + 0].y, xv0.y, acc0);
-            acc1 = fmaf(w1[b * 3 + 0].x, xv0.x, acc1);
-            acc1 = fmaf(w1[b * 3 + 0].y, xv0.y, acc1);
-            acc0 = fmaf(w0[b * 3 + 1].x, xv1.x, acc0);
-            acc0 = fmaf(w0[b * 3 + 1].y, xv1.y, acc0);
-            acc1 = fmaf(w1[b * 3 + 1].x, xv1.x, acc1);
-            acc1 = fmaf(w1[b * 3 + 1].y, xv1.y, acc1);
-            acc0 = fmaf(w0[b * 3 + 2].x, xv2.x, acc0);
-            acc0 = fmaf(w0[b * 3 + 2].y, xv2.y, acc0);
-            acc1 = fmaf(w1[b * 3 + 2].x, xv2.x, acc1);
-            acc1 = fmaf(w1[b * 3 + 2].y, xv2.y, acc1);
-            __builtin_amdgcn_sched_barrier(0);
-        }
-        const float s0 = warp_sum(acc0);
-        const float s1 = warp_sum(acc1);
-        if (lane == 0) {
-            sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
-            sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
-        }
+    auto load_x4_agent = [](const float* __restrict__ p) -> float4 {
+        const uint64_t* __restrict__ p64 = reinterpret_cast<const uint64_t*>(p);
+        const uint64_t u0 = __hip_atomic_load(p64 + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint64_t u1 = __hip_atomic_load(p64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float2 f0 = __builtin_bit_cast(float2, u0);
+        const float2 f1 = __builtin_bit_cast(float2, u1);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    };
+    auto load_x2_agent = [](const float* __restrict__ p) -> float2 {
+        const uint64_t u0 = __hip_atomic_load(reinterpret_cast<const uint64_t*>(p), __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_AGENT);
+        return __builtin_bit_cast(float2, u0);
     };
 
-    if constexpr (RMAX == 1) {
-        dot_row(0);
-    } else {
+    if (rf.gate_bf16) {
+        const uint4* __restrict__ ge0 = reinterpret_cast<const uint4*>(rf.gate_bf16 + (size_t) e0 * kWidth);
+        const uint4* __restrict__ ge1 = reinterpret_cast<const uint4*>(rf.gate_bf16 + (size_t) (e0 + 1) * kWidth);
+        const uint4 w0a = ge0[tid], w0b = ge0[128 + tid];
+        const uint4 w1a = ge1[tid], w1b = ge1[128 + tid];
+        const uint2 w0t = reinterpret_cast<const uint2*>(rf.gate_bf16 + (size_t) e0 * kWidth + 2048)[tid & 63];
+        const uint2 w1t = reinterpret_cast<const uint2*>(rf.gate_bf16 + (size_t) (e0 + 1) * kWidth + 2048)[tid & 63];
+        auto fma_u32_bf16 = [](uint32_t u, float2 x2, float acc) -> float {
+            const float w_lo = __uint_as_float(u << 16);
+            const float w_hi = __uint_as_float(u & 0xffff0000u);
+            return fmaf(w_hi, x2.y, fmaf(w_lo, x2.x, acc));
+        };
+        auto dot_row_bf16 = [&](int t) {
+            const float* __restrict__ xt = x + (size_t) t * kWidth;
+            const float4 xa0 = load_x4_agent(xt + (size_t) tid * 8 + 0);
+            const float4 xa1 = load_x4_agent(xt + (size_t) tid * 8 + 4);
+            const float4 xb0 = load_x4_agent(xt + 1024 + (size_t) tid * 8 + 0);
+            const float4 xb1 = load_x4_agent(xt + 1024 + (size_t) tid * 8 + 4);
+            float acc0 = fma_u32_bf16(w0a.x, make_float2(xa0.x, xa0.y), 0.f);
+            acc0 = fma_u32_bf16(w0a.y, make_float2(xa0.z, xa0.w), acc0);
+            acc0 = fma_u32_bf16(w0a.z, make_float2(xa1.x, xa1.y), acc0);
+            acc0 = fma_u32_bf16(w0a.w, make_float2(xa1.z, xa1.w), acc0);
+            acc0 = fma_u32_bf16(w0b.x, make_float2(xb0.x, xb0.y), acc0);
+            acc0 = fma_u32_bf16(w0b.y, make_float2(xb0.z, xb0.w), acc0);
+            acc0 = fma_u32_bf16(w0b.z, make_float2(xb1.x, xb1.y), acc0);
+            acc0 = fma_u32_bf16(w0b.w, make_float2(xb1.z, xb1.w), acc0);
+            float acc1 = fma_u32_bf16(w1a.x, make_float2(xa0.x, xa0.y), 0.f);
+            acc1 = fma_u32_bf16(w1a.y, make_float2(xa0.z, xa0.w), acc1);
+            acc1 = fma_u32_bf16(w1a.z, make_float2(xa1.x, xa1.y), acc1);
+            acc1 = fma_u32_bf16(w1a.w, make_float2(xa1.z, xa1.w), acc1);
+            acc1 = fma_u32_bf16(w1b.x, make_float2(xb0.x, xb0.y), acc1);
+            acc1 = fma_u32_bf16(w1b.y, make_float2(xb0.z, xb0.w), acc1);
+            acc1 = fma_u32_bf16(w1b.z, make_float2(xb1.x, xb1.y), acc1);
+            acc1 = fma_u32_bf16(w1b.w, make_float2(xb1.z, xb1.w), acc1);
+            if (tid < 64) {
+                const float4 xt4 = load_x4_agent(xt + 2048 + (size_t) tid * 4);
+                acc0 = fma_u32_bf16(w0t.x, make_float2(xt4.x, xt4.y), acc0);
+                acc0 = fma_u32_bf16(w0t.y, make_float2(xt4.z, xt4.w), acc0);
+                acc1 = fma_u32_bf16(w1t.x, make_float2(xt4.x, xt4.y), acc1);
+                acc1 = fma_u32_bf16(w1t.y, make_float2(xt4.z, xt4.w), acc1);
+            }
+            const float s0 = warp_sum(acc0);
+            const float s1 = warp_sum(acc1);
+            if (lane == 0) {
+                sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
+                sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+            }
+        };
+        if constexpr (RMAX == 1) {
+            dot_row_bf16(0);
+        } else {
 #pragma clang loop unroll(disable)
-        for (int t = 0; t < rows; ++t) dot_row(t);
+            for (int t = 0; t < rows; ++t) dot_row_bf16(t);
+        }
+    } else {
+        const float4* __restrict__ ge0 = reinterpret_cast<const float4*>(rf.gate + (size_t) e0 * kWidth);
+        const float4* __restrict__ ge1 = reinterpret_cast<const float4*>(rf.gate + (size_t) (e0 + 1) * kWidth);
+        float4 w0[4], w1[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) w0[c] = ge0[tid + c * kGemvThreads];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) w1[c] = ge1[tid + c * kGemvThreads];
+        const float2 w0t = reinterpret_cast<const float2*>(rf.gate + (size_t) e0 * kWidth + 2048)[tid];
+        const float2 w1t = reinterpret_cast<const float2*>(rf.gate + (size_t) (e0 + 1) * kWidth + 2048)[tid];
+
+        auto dot_row = [&](int t) {
+            const float* __restrict__ xt = x + (size_t) t * kWidth;
+            float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float4 xv = load_x4_agent(xt + (size_t) (tid + c * kGemvThreads) * 4);
+                acc0 = fmaf(w0[c].x, xv.x, acc0);
+                acc0 = fmaf(w0[c].y, xv.y, acc0);
+                acc0 = fmaf(w0[c].z, xv.z, acc0);
+                acc0 = fmaf(w0[c].w, xv.w, acc0);
+                acc1 = fmaf(w1[c].x, xv.x, acc1);
+                acc1 = fmaf(w1[c].y, xv.y, acc1);
+                acc1 = fmaf(w1[c].z, xv.z, acc1);
+                acc1 = fmaf(w1[c].w, xv.w, acc1);
+            }
+            const float2 xt2 = load_x2_agent(xt + 2048 + (size_t) tid * 2);
+            acc0 = fmaf(w0t.x, xt2.x, acc0);
+            acc0 = fmaf(w0t.y, xt2.y, acc0);
+            acc1 = fmaf(w1t.x, xt2.x, acc1);
+            acc1 = fmaf(w1t.y, xt2.y, acc1);
+            const float s0 = warp_sum(acc0);
+            const float s1 = warp_sum(acc1);
+            if (lane == 0) {
+                sh.red[(t * 2 + 0) * kGemvWarps + warp] = s0;
+                sh.red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+            }
+        };
+
+        if constexpr (RMAX == 1) {
+            dot_row(0);
+        } else {
+#pragma clang loop unroll(disable)
+            for (int t = 0; t < rows; ++t) dot_row(t);
+        }
     }
     lds_barrier();
     if (tid < rows * 2) {

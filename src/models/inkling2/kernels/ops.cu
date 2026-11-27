@@ -864,21 +864,17 @@ __device__ __forceinline__ void router_ep_prune_singletons(
     }
 }
 
-template <int RMAX, bool EP2>
+template <int RMAX, bool EP2, bool USE_BF16 = false>
 __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
-    const float* __restrict__ x, const float* __restrict__ gate, const float* __restrict__ bias,
-    int rows, int k, float weight_scale, const unsigned long long* __restrict__ blobs, int rank,
-    float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ rw,
+    const float* __restrict__ x, const float* __restrict__ gate, const uint16_t* __restrict__ gate_bf16,
+    const float* __restrict__ bias, int rows, int k, float weight_scale, const unsigned long long* __restrict__ blobs,
+    int rank, float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ rw,
     unsigned long long* __restrict__ ptr, int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
     int32_t* __restrict__ dst, int32_t* __restrict__ tok, uint32_t* __restrict__ owner_mask,
     uint32_t* __restrict__ tally, unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n,
-    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau,
-    int moe_tail_rank, float moe_singleton_tau) {
+    int32_t* __restrict__ done_cnt, int bias_pct, float moe_tail_tau, int moe_tail_rank, float moe_singleton_tau) {
     constexpr int kRtrBlocks = 64;
-    constexpr int kRtrThreads = 256;
-    constexpr int kGemvThreads = 192;
-    constexpr int kGemvWarps = 6;
-    constexpr int kNV = 3;
+    constexpr int kGemvWarps = 8;
     __shared__ float red[RMAX * 2 * kGemvWarps];
     __shared__ bool is_last;
     __shared__ unsigned long long blob[128], gblob[128];
@@ -890,69 +886,179 @@ __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
     const int e0 = (int) blockIdx.x * 2;
     const int e1 = e0 + 1;
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    if (warp < kGemvWarps) {
-        float4 w0[kNV], w1[kNV];
-        const float4* ge0 = reinterpret_cast<const float4*>(gate + (size_t) e0 * 2304);
-        const float4* ge1 = reinterpret_cast<const float4*>(gate + (size_t) e1 * 2304);
-#pragma unroll
-        for (int c = 0; c < kNV; ++c) w0[c] = ge0[tid + c * kGemvThreads];
-#pragma unroll
-        for (int c = 0; c < kNV; ++c) w1[c] = ge1[tid + c * kGemvThreads];
+    if constexpr (USE_BF16) {
+        const uint4* ge0 = reinterpret_cast<const uint4*>(gate_bf16 + (size_t) e0 * 2304);
+        const uint4* ge1 = reinterpret_cast<const uint4*>(gate_bf16 + (size_t) e1 * 2304);
+        const uint4 w0_0 = ge0[tid];
+        const uint4 w1_0 = ge1[tid];
+        uint4 w0_1{}, w1_1{};
+        if (tid < 32) {
+            w0_1 = ge0[tid + 256];
+            w1_1 = ge1[tid + 256];
+        }
         bk::pdl_wait();
 
-        if constexpr (RMAX == 1) {
-            const float4* xv = reinterpret_cast<const float4*>(x);
-            float4 a0[kNV];
-#pragma unroll
-            for (int c = 0; c < kNV; ++c) a0[c] = xv[tid + c * kGemvThreads];
+        auto fma_u4 = [&](uint4 w, float4 a_lo, float4 a_hi, float& acc) {
+            acc = fmaf(__uint_as_float((w.x & 0xffffu) << 16), a_lo.x, acc);
+            acc = fmaf(__uint_as_float(w.x & 0xffff0000u), a_lo.y, acc);
+            acc = fmaf(__uint_as_float((w.y & 0xffffu) << 16), a_lo.z, acc);
+            acc = fmaf(__uint_as_float(w.y & 0xffff0000u), a_lo.w, acc);
+            acc = fmaf(__uint_as_float((w.z & 0xffffu) << 16), a_hi.x, acc);
+            acc = fmaf(__uint_as_float(w.z & 0xffff0000u), a_hi.y, acc);
+            acc = fmaf(__uint_as_float((w.w & 0xffffu) << 16), a_hi.z, acc);
+            acc = fmaf(__uint_as_float(w.w & 0xffff0000u), a_hi.w, acc);
+        };
+        auto run_row = [&](int t) {
+            const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * 2304);
+            const float4 a_lo = xv[tid * 2];
+            const float4 a_hi = xv[tid * 2 + 1];
+            float4 t_lo{}, t_hi{};
+            if (tid < 32) {
+                t_lo = xv[tid * 2 + 512];
+                t_hi = xv[tid * 2 + 513];
+            }
             float acc0 = 0.f, acc1 = 0.f;
-#pragma unroll
-            for (int c = 0; c < kNV; ++c) {
-                acc0 = fmaf(w0[c].x, a0[c].x, acc0);
-                acc0 = fmaf(w0[c].y, a0[c].y, acc0);
-                acc0 = fmaf(w0[c].z, a0[c].z, acc0);
-                acc0 = fmaf(w0[c].w, a0[c].w, acc0);
-                acc1 = fmaf(w1[c].x, a0[c].x, acc1);
-                acc1 = fmaf(w1[c].y, a0[c].y, acc1);
-                acc1 = fmaf(w1[c].z, a0[c].z, acc1);
-                acc1 = fmaf(w1[c].w, a0[c].w, acc1);
+            fma_u4(w0_0, a_lo, a_hi, acc0);
+            fma_u4(w1_0, a_lo, a_hi, acc1);
+            if (tid < 32) {
+                fma_u4(w0_1, t_lo, t_hi, acc0);
+                fma_u4(w1_1, t_lo, t_hi, acc1);
             }
             const float s0 = warp_sum(acc0);
             const float s1 = warp_sum(acc1);
             if (lane == 0) {
-                red[0 * kGemvWarps + warp] = s0;
-                red[1 * kGemvWarps + warp] = s1;
+                red[(t * 2 + 0) * kGemvWarps + warp] = s0;
+                red[(t * 2 + 1) * kGemvWarps + warp] = s1;
             }
+        };
+
+        if constexpr (RMAX == 1) {
+            run_row(0);
         } else {
-#pragma unroll
-            for (int t = 0; t < RMAX; ++t) {
-                if (t >= rows) break;
-                const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * 2304);
-                float4 a0[kNV];
-#pragma unroll
-                for (int c = 0; c < kNV; ++c) a0[c] = xv[tid + c * kGemvThreads];
-                float acc0 = 0.f, acc1 = 0.f;
-#pragma unroll
-                for (int c = 0; c < kNV; ++c) {
-                    acc0 = fmaf(w0[c].x, a0[c].x, acc0);
-                    acc0 = fmaf(w0[c].y, a0[c].y, acc0);
-                    acc0 = fmaf(w0[c].z, a0[c].z, acc0);
-                    acc0 = fmaf(w0[c].w, a0[c].w, acc0);
-                    acc1 = fmaf(w1[c].x, a0[c].x, acc1);
-                    acc1 = fmaf(w1[c].y, a0[c].y, acc1);
-                    acc1 = fmaf(w1[c].z, a0[c].z, acc1);
-                    acc1 = fmaf(w1[c].w, a0[c].w, acc1);
+            for (int t = 0; t + 1 < rows; t += 2) {
+                const float4* xv0 = reinterpret_cast<const float4*>(x + (size_t) t * 2304);
+                const float4* xv1 = reinterpret_cast<const float4*>(x + (size_t) (t + 1) * 2304);
+                const float4 a0_lo = xv0[tid * 2];
+                const float4 a0_hi = xv0[tid * 2 + 1];
+                const float4 a1_lo = xv1[tid * 2];
+                const float4 a1_hi = xv1[tid * 2 + 1];
+                float4 t0_lo{}, t0_hi{}, t1_lo{}, t1_hi{};
+                if (tid < 32) {
+                    t0_lo = xv0[tid * 2 + 512];
+                    t0_hi = xv0[tid * 2 + 513];
+                    t1_lo = xv1[tid * 2 + 512];
+                    t1_hi = xv1[tid * 2 + 513];
                 }
-                const float s0 = warp_sum(acc0);
-                const float s1 = warp_sum(acc1);
+                float acc00 = 0.f, acc01 = 0.f, acc10 = 0.f, acc11 = 0.f;
+                fma_u4(w0_0, a0_lo, a0_hi, acc00);
+                fma_u4(w1_0, a0_lo, a0_hi, acc01);
+                fma_u4(w0_0, a1_lo, a1_hi, acc10);
+                fma_u4(w1_0, a1_lo, a1_hi, acc11);
+                if (tid < 32) {
+                    fma_u4(w0_1, t0_lo, t0_hi, acc00);
+                    fma_u4(w1_1, t0_lo, t0_hi, acc01);
+                    fma_u4(w0_1, t1_lo, t1_hi, acc10);
+                    fma_u4(w1_1, t1_lo, t1_hi, acc11);
+                }
+                const float s00 = warp_sum(acc00);
+                const float s01 = warp_sum(acc01);
+                const float s10 = warp_sum(acc10);
+                const float s11 = warp_sum(acc11);
                 if (lane == 0) {
-                    red[(t * 2 + 0) * kGemvWarps + warp] = s0;
-                    red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+                    red[(t * 2 + 0) * kGemvWarps + warp] = s00;
+                    red[(t * 2 + 1) * kGemvWarps + warp] = s01;
+                    red[((t + 1) * 2 + 0) * kGemvWarps + warp] = s10;
+                    red[((t + 1) * 2 + 1) * kGemvWarps + warp] = s11;
                 }
             }
+            if (rows & 1) run_row(rows - 1);
         }
     } else {
+        const float4* ge0 = reinterpret_cast<const float4*>(gate + (size_t) e0 * 2304);
+        const float4* ge1 = reinterpret_cast<const float4*>(gate + (size_t) e1 * 2304);
+        const float4 w0_0 = ge0[tid];
+        const float4 w0_1 = ge0[tid + 256];
+        const float4 w1_0 = ge1[tid];
+        const float4 w1_1 = ge1[tid + 256];
+        float4 w0_2{}, w1_2{};
+        if (tid < 64) {
+            w0_2 = ge0[tid + 512];
+            w1_2 = ge1[tid + 512];
+        }
         bk::pdl_wait();
+
+        auto fma_f4 = [&](float4 w, float4 a, float& acc) {
+            acc = fmaf(w.x, a.x, acc);
+            acc = fmaf(w.y, a.y, acc);
+            acc = fmaf(w.z, a.z, acc);
+            acc = fmaf(w.w, a.w, acc);
+        };
+        auto run_row = [&](int t) {
+            const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * 2304);
+            const float4 a0 = xv[tid];
+            const float4 a1 = xv[tid + 256];
+            float4 a2{};
+            if (tid < 64) a2 = xv[tid + 512];
+            float acc0 = 0.f, acc1 = 0.f;
+            fma_f4(w0_0, a0, acc0);
+            fma_f4(w0_1, a1, acc0);
+            fma_f4(w1_0, a0, acc1);
+            fma_f4(w1_1, a1, acc1);
+            if (tid < 64) {
+                fma_f4(w0_2, a2, acc0);
+                fma_f4(w1_2, a2, acc1);
+            }
+            const float s0 = warp_sum(acc0);
+            const float s1 = warp_sum(acc1);
+            if (lane == 0) {
+                red[(t * 2 + 0) * kGemvWarps + warp] = s0;
+                red[(t * 2 + 1) * kGemvWarps + warp] = s1;
+            }
+        };
+
+        if constexpr (RMAX == 1) {
+            run_row(0);
+        } else {
+            for (int t = 0; t + 1 < rows; t += 2) {
+                const float4* xv0 = reinterpret_cast<const float4*>(x + (size_t) t * 2304);
+                const float4* xv1 = reinterpret_cast<const float4*>(x + (size_t) (t + 1) * 2304);
+                const float4 a00 = xv0[tid];
+                const float4 a01 = xv0[tid + 256];
+                const float4 a10 = xv1[tid];
+                const float4 a11 = xv1[tid + 256];
+                float4 a02{}, a12{};
+                if (tid < 64) {
+                    a02 = xv0[tid + 512];
+                    a12 = xv1[tid + 512];
+                }
+                float acc00 = 0.f, acc01 = 0.f, acc10 = 0.f, acc11 = 0.f;
+                fma_f4(w0_0, a00, acc00);
+                fma_f4(w0_1, a01, acc00);
+                fma_f4(w1_0, a00, acc01);
+                fma_f4(w1_1, a01, acc01);
+                fma_f4(w0_0, a10, acc10);
+                fma_f4(w0_1, a11, acc10);
+                fma_f4(w1_0, a10, acc11);
+                fma_f4(w1_1, a11, acc11);
+                if (tid < 64) {
+                    fma_f4(w0_2, a02, acc00);
+                    fma_f4(w1_2, a02, acc01);
+                    fma_f4(w0_2, a12, acc10);
+                    fma_f4(w1_2, a12, acc11);
+                }
+                const float s00 = warp_sum(acc00);
+                const float s01 = warp_sum(acc01);
+                const float s10 = warp_sum(acc10);
+                const float s11 = warp_sum(acc11);
+                if (lane == 0) {
+                    red[(t * 2 + 0) * kGemvWarps + warp] = s00;
+                    red[(t * 2 + 1) * kGemvWarps + warp] = s01;
+                    red[((t + 1) * 2 + 0) * kGemvWarps + warp] = s10;
+                    red[((t + 1) * 2 + 1) * kGemvWarps + warp] = s11;
+                }
+            }
+            if (rows & 1) run_row(rows - 1);
+        }
     }
     lds_barrier();
     if (tid < rows * 2) {
@@ -1115,10 +1221,14 @@ __global__ void __launch_bounds__(256) router_moe_plan_ep2_balanced_kernel(
             uint32_t sm[4] = {0u, 0u, 0u, 0u};
             int load0 = 0, load1 = 0;
             for (int cv = rows; cv >= 1; --cv) {
+                const uint32_t b0 = sh_bucket[cv - 1][0], b1 = sh_bucket[cv - 1][1],
+                               b2 = sh_bucket[cv - 1][2], b3 = sh_bucket[cv - 1][3];
+                if ((b0 | b1 | b2 | b3) == 0u) continue;
                 const int32_t cost = 1024 + cv;
+                const uint32_t bms[4] = {b0, b1, b2, b3};
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
-                    uint32_t bm = sh_bucket[cv - 1][wi];
+                    uint32_t bm = bms[wi];
                     while (bm) {
                         const int bit = __builtin_ctz(bm);
                         bm &= bm - 1;
@@ -1442,10 +1552,14 @@ __global__ void __launch_bounds__(192) router_moe_plan_ep2_balanced_128cta_kerne
             uint32_t sm[4] = {0u, 0u, 0u, 0u};
             int load0 = 0, load1 = 0;
             for (int cv = rows; cv >= 1; --cv) {
+                const uint32_t b0 = sh_bucket[cv - 1][0], b1 = sh_bucket[cv - 1][1],
+                               b2 = sh_bucket[cv - 1][2], b3 = sh_bucket[cv - 1][3];
+                if ((b0 | b1 | b2 | b3) == 0u) continue;
                 const int32_t cost = 1024 + cv;
+                const uint32_t bms[4] = {b0, b1, b2, b3};
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
-                    uint32_t bm = sh_bucket[cv - 1][wi];
+                    uint32_t bm = bms[wi];
                     while (bm) {
                         const int bit = __builtin_ctz(bm);
                         bm &= bm - 1;
@@ -5025,6 +5139,33 @@ bool router_64cta_enabled() {
     return v;
 }
 
+bool router_bf16_enabled() {
+    static const bool v = []() {
+        if (const char* e = std::getenv("BASALT_ROUTER_BF16")) {
+            if (e[0] != '\0') return !(e[0] == '0' && e[1] == '\0');
+        }
+        return true;
+    }();
+    return v;
+}
+
+__global__ void __launch_bounds__(256) router_pack_bf16_kernel(const float* __restrict__ src,
+                                                                 uint16_t* __restrict__ dst, size_t n) {
+    const size_t idx = (size_t) blockIdx.x * 256 + threadIdx.x;
+    const size_t base = idx * 4;
+    if (base + 3 < n) {
+        const float4 v = reinterpret_cast<const float4*>(src)[idx];
+        uint2 out;
+        out.x = (uint32_t) bk::bf16_from_f32(v.x) | ((uint32_t) bk::bf16_from_f32(v.y) << 16);
+        out.y = (uint32_t) bk::bf16_from_f32(v.z) | ((uint32_t) bk::bf16_from_f32(v.w) << 16);
+        reinterpret_cast<uint2*>(dst)[idx] = out;
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (base + i < n) dst[base + i] = bk::bf16_from_f32(src[base + i]);
+    }
+}
+
 inline float effective_moe_tail_tau(float arg_tau) {
     if (arg_tau > 0.f) return arg_tau;
     static const float env_tau = []() {
@@ -5064,12 +5205,21 @@ inline float effective_moe_singleton_tau(float arg_stau) {
     return env_stau;
 }
 
+void router_pack_bf16_hip(const float* gate_f32, uint16_t* gate_bf16, int n_expert, int n_embd, void* stream) {
+    if (!gate_f32 || !gate_bf16 || n_expert <= 0 || n_embd <= 0) return;
+    const size_t n = (size_t) n_expert * (size_t) n_embd;
+    const size_t n4 = (n + 3) / 4;
+    const unsigned blocks = (unsigned) ((n4 + 255) / 256);
+    bk::launch_pdl(router_pack_bf16_kernel, dim3(blocks), dim3(256), 0, (cudaStream_t) stream, gate_f32, gate_bf16, n);
+    check("router_pack_bf16_hip");
+}
+
 void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float* bias, int rows, int k, int n_expert,
                                   float weight_scale, const unsigned long long* blobs, int rank, float* logits,
                                   int32_t* ids, float* rw, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
                                   int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt, void* stream,
                                   uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n, float moe_tail_tau,
-                                  int moe_tail_rank, float moe_singleton_tau) {
+                                  int moe_tail_rank, float moe_singleton_tau, const uint16_t* gate_bf16) {
     if (rows <= 0 || k <= 0) return;
     if (rows > kDecodeRows || k > 16 || n_expert != 128)
         throw std::runtime_error("inkling2 router_moe_plan_ep2_balanced: unsupported geometry");
@@ -5080,6 +5230,7 @@ void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float
     const float singleton_tau = effective_moe_singleton_tau(moe_singleton_tau);
     const bool use_128 = router_128cta_enabled();
     const bool use_64 = !use_128 && router_64cta_enabled();
+    const uint16_t* eff_bf16 = router_bf16_enabled() ? gate_bf16 : nullptr;
     auto launch = [&](auto ep2_tag) {
         constexpr bool kEp2 = decltype(ep2_tag)::value;
         if (use_128) {
@@ -5105,26 +5256,34 @@ void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float
                                bpct, tail_tau, tail_rank, singleton_tau);
             }
         } else if (use_64) {
-            if (rows == 1) {
-                bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<1, kEp2>, dim3(64), dim3(256), 0,
-                               (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
-                               rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau, tail_rank, singleton_tau);
-            } else if (rows <= 4) {
-                bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<4, kEp2>, dim3(64), dim3(256), 0,
-                               (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
-                               rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau, tail_rank, singleton_tau);
-            } else if (rows <= 8) {
-                bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<8, kEp2>, dim3(64), dim3(256), 0,
-                               (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
-                               rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau, tail_rank, singleton_tau);
+            auto launch_64 = [&](auto bf16_tag) {
+                constexpr bool kBf16 = decltype(bf16_tag)::value;
+                if (rows == 1) {
+                    bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<1, kEp2, kBf16>, dim3(64), dim3(256), 0,
+                                   (cudaStream_t) stream, x, gate, eff_bf16, bias, rows, k, weight_scale, blobs, rank,
+                                   logits, ids, rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs,
+                                   rec_n, done_cnt, bpct, tail_tau, tail_rank, singleton_tau);
+                } else if (rows <= 4) {
+                    bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<4, kEp2, kBf16>, dim3(64), dim3(256), 0,
+                                   (cudaStream_t) stream, x, gate, eff_bf16, bias, rows, k, weight_scale, blobs, rank,
+                                   logits, ids, rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs,
+                                   rec_n, done_cnt, bpct, tail_tau, tail_rank, singleton_tau);
+                } else if (rows <= 8) {
+                    bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<8, kEp2, kBf16>, dim3(64), dim3(256), 0,
+                                   (cudaStream_t) stream, x, gate, eff_bf16, bias, rows, k, weight_scale, blobs, rank,
+                                   logits, ids, rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs,
+                                   rec_n, done_cnt, bpct, tail_tau, tail_rank, singleton_tau);
+                } else {
+                    bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<16, kEp2, kBf16>, dim3(64), dim3(256), 0,
+                                   (cudaStream_t) stream, x, gate, eff_bf16, bias, rows, k, weight_scale, blobs, rank,
+                                   logits, ids, rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs,
+                                   rec_n, done_cnt, bpct, tail_tau, tail_rank, singleton_tau);
+                }
+            };
+            if (eff_bf16) {
+                launch_64(std::true_type{});
             } else {
-                bk::launch_pdl(router_moe_plan_ep2_balanced_kernel<16, kEp2>, dim3(64), dim3(256), 0,
-                               (cudaStream_t) stream, x, gate, bias, rows, k, weight_scale, blobs, rank, logits, ids,
-                               rw, ptr, start, n_groups, dst, tok, owner_mask, tally, rec_blobs, rec_n, done_cnt,
-                               bpct, tail_tau, tail_rank, singleton_tau);
+                launch_64(std::false_type{});
             }
         } else {
             if (rows == 1) {
