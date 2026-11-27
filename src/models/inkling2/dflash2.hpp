@@ -110,6 +110,7 @@ private:
     float* peer_head_fp4_scale_ = nullptr;
     bool tp2_layers_ = false;
     std::vector<Dflash2Layer> peer_layer_;
+    const uint16_t* peer_embedding_ = nullptr;
     float *peer_mask_ = nullptr, *peer_embed_norm_ = nullptr, *peer_norm_ = nullptr;
     mutable PeerScratch peer_scr_;
     std::vector<void*> unc_allocs_;

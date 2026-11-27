@@ -388,7 +388,13 @@ __global__ void __launch_bounds__(256) tp2_push_z_kernel(const float* __restrict
     __shared__ uint32_t sh_seq;
     const int r = (int) blockIdx.x;
     const int tid = threadIdx.x;
-    if (tid == 0) sh_seq = seq_d[0] + 1u;
+    if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        sh_seq = __hip_atomic_load(seq_d + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+#else
+        sh_seq = seq_d[0] + 1u;
+#endif
+    }
     __syncthreads();
     const uint32_t seq = sh_seq;
     const uint32_t slot = seq & 3u;
@@ -412,8 +418,8 @@ __global__ void __launch_bounds__(256) tp2_push_z_kernel(const float* __restrict
 #if defined(__HIP_PLATFORM_AMD__)
         const uint32_t arrived = __hip_atomic_fetch_add(seq_d + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         if (arrived == gridDim.x - 1u) {
-            seq_d[1] = 0u;
-            seq_d[0] = seq;
+            __hip_atomic_store(seq_d + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(seq_d + 0, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             const uint32_t* tail = reinterpret_cast<const uint32_t*>(dst + (int64_t) gridDim.x * kWidth - 1);
             const uint32_t ack = __hip_atomic_load(tail, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
             asm volatile("" : : "r"(ack) : "memory");
@@ -451,16 +457,18 @@ __global__ void __launch_bounds__(512) tp2_ar_conv2_add_norm_pack_kernel(
     }
     pdl_wait();
     if (tid == 0) {
-        const uint32_t seq = wait_seq_d[0] + 1u;
-        sh_seq = seq;
 #if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t seq = __hip_atomic_load(wait_seq_d + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        sh_seq = seq;
         while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {}
         if (__hip_atomic_fetch_add(wait_seq_d + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
             gridDim.x - 1u) {
-            wait_seq_d[1] = 0u;
-            wait_seq_d[0] = seq;
+            __hip_atomic_store(wait_seq_d + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(wait_seq_d + 0, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
 #else
+        const uint32_t seq = wait_seq_d[0] + 1u;
+        sh_seq = seq;
         while (*reinterpret_cast<const volatile uint32_t*>(my_flag) < seq) {}
         __threadfence();
         if (atomicAdd(wait_seq_d + 1, 1u) == gridDim.x - 1u) {
@@ -520,16 +528,18 @@ __global__ void __launch_bounds__(kThreads) tp2_ar_conv2_add_kernel(
     pdl_wait();
     const int tid = threadIdx.x;
     if (tid == 0) {
-        const uint32_t seq = wait_seq_d[0] + 1u;
-        sh_seq = seq;
 #if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t seq = __hip_atomic_load(wait_seq_d + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        sh_seq = seq;
         while (__hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {}
         if (__hip_atomic_fetch_add(wait_seq_d + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
             gridDim.x - 1u) {
-            wait_seq_d[1] = 0u;
-            wait_seq_d[0] = seq;
+            __hip_atomic_store(wait_seq_d + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(wait_seq_d + 0, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
 #else
+        const uint32_t seq = wait_seq_d[0] + 1u;
+        sh_seq = seq;
         while (*reinterpret_cast<const volatile uint32_t*>(my_flag) < seq) {}
         __threadfence();
         if (atomicAdd(wait_seq_d + 1, 1u) == gridDim.x - 1u) {

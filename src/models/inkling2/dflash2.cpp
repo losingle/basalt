@@ -603,6 +603,7 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
                     dflash2_nvfp4p_split_k(L.wo, kE, kDf2Q, d0_wo_tp2[l], tmp_hi, nullptr);
                     ok = cudaSetDevice(dev1) == cudaSuccess;
                     copy_p(tmp_hi, pL.wo, wo_b);
+                    if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
                     if (ok && cudaSetDevice(dev0) == cudaSuccess) {
                         dflash2_nvfp4p_split_k(L.down, kE, geo.n_ff, d0_down_tp2[l], tmp_hi, nullptr);
                         ok = cudaSetDevice(dev1) == cudaSuccess;
@@ -660,6 +661,24 @@ model::Result Dflash2Weights::init_peer(int dev0, int dev1) {
         allocs_.insert(allocs_.end(), d0_allocs.begin(), d0_allocs.end());
         tp2_layers_ = true;
         peer_layer_ = std::move(p_layers);
+        peer_embedding_ = embedding;
+        if (embedding) {
+            hipPointerAttribute_t attr{};
+            if (hipPointerGetAttributes(&attr, embedding) == hipSuccess && attr.hostPointer != nullptr) {
+                void* p_emb = nullptr;
+                int p_prev = 0;
+                (void) cudaGetDevice(&p_prev);
+                if (cudaSetDevice(dev1) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&p_emb, attr.hostPointer, 0) == cudaSuccess && p_emb != nullptr) {
+                    peer_embedding_ = static_cast<const uint16_t*>(p_emb);
+                } else {
+                    (void) cudaGetLastError();
+                }
+                (void) cudaSetDevice(p_prev);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         peer_mask_ = pmask;
         peer_embed_norm_ = penorm;
         peer_norm_ = pnorm;
@@ -1413,8 +1432,8 @@ void Dflash2Hook::stage_peer_tp2(int n, void* peer_stream, bool block_win, int64
     const int ff2 = d.n_ff / 2;
     const bool sys_wb = df2_sys_wb_enabled();
 
-    dflash2_block_inputs_batch(w.embedding, peer_meta_d_, w.peer_embed_norm_, w.target_eps, w.peer_mask_, kDf2Block, 1,
-                               ps.x, peer_stream);
+    dflash2_block_inputs_batch(w.peer_embedding_ ? w.peer_embedding_ : w.embedding, peer_meta_d_, w.peer_embed_norm_,
+                               w.target_eps, w.peer_mask_, kDf2Block, 1, ps.x, peer_stream);
     wg::norm_pack(ps.x, w.peer_layer_[0].attn_norm, d.rms_eps, kE, kDf2Block, ps.act_a, ps.xn, peer_stream);
 
     for (int l = 0; l < d.n_layers; ++l) {
