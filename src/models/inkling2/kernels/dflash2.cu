@@ -753,7 +753,6 @@ conv_gemm_pack_kernel(const uint8_t* __restrict__ w_conv, const float* __restric
     constexpr int kChunksPerSlice = 6;   // 6 * 64 = 384 values/slice; 6 * 6 = 36 chunks = 2304
     constexpr int kCols = NT * 8;
     constexpr int kGrps = (NT > 2) ? 2 : 1;
-    constexpr int kHalfOut = (NT == 1) ? 1 : 2;
 
     __shared__ float pre_sh[2][kCols][16];
     __shared__ int sh_last;
@@ -901,18 +900,17 @@ conv_gemm_pack_kernel(const uint8_t* __restrict__ w_conv, const float* __restric
     }
 
     // Store partial [gt][warp][slice][col][16]
+    // Keep hi==1 unpredicated at compile time so LLVM never sinks hi==0 above the final WMMA (Wave32 needs all lanes).
     const int64_t gt_warp_base = ((int64_t) gt * 4 + warp) * (kKS * 32 * 16);
-    if (hi < kHalfOut) {
 #pragma unroll
-        for (int cg = 0; cg < kGrps; ++cg) {
+    for (int cg = 0; cg < kGrps; ++cg) {
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const int col = cg * 16 + hi * 8 + q;
-                if (col < T_i) {
-                    const int64_t idx = gt_warp_base + ((int64_t) slice * 32 + col) * 16 + l16;
-                    __hip_atomic_store(df2_gptr(reinterpret_cast<uint32_t*>(partial + idx)),
-                                       __float_as_uint(wC[cg][q]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                }
+        for (int q = 0; q < 8; ++q) {
+            const int col = cg * 16 + hi * 8 + q;
+            if (col < T_i) {
+                const int64_t idx = gt_warp_base + ((int64_t) slice * 32 + col) * 16 + l16;
+                __hip_atomic_store(df2_gptr(reinterpret_cast<uint32_t*>(partial + idx)),
+                                   __float_as_uint(wC[cg][q]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
     }
@@ -928,7 +926,7 @@ conv_gemm_pack_kernel(const uint8_t* __restrict__ w_conv, const float* __restric
     }
     df2_lds_barrier();
     if (!sh_last) return;
-    if (tid == 0) *df2_gptr(tickets + gt) = 0;
+    if (tid == 0) __hip_atomic_store(df2_gptr(tickets + gt), 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 
     const float sc = (FP4 && w_scale) ? *df2_gptr(w_scale) : 1.0f;
     for (int col = hi; col < T_i; col += 2) {
@@ -1378,7 +1376,15 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
                          : q80_dot(static_cast<const uint8_t*>(head_q8) + (size_t) id * kQ8Row, xh_sh, kHeadNb, lane);
             }
             if (lane == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+                auto* dst = reinterpret_cast<uint32_t*>(scr_r + c);
+                __hip_atomic_store(dst + 0, static_cast<uint32_t>(id), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(dst + 1, __float_as_uint(ex), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(dst + 2, __float_as_uint(cand64_unary[c]), __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+#else
                 scr_r[c] = make_float4(__int_as_float(id), ex, cand64_unary[c], 0.f);
+#endif
             }
         }
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
@@ -1397,12 +1403,26 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
         }
         __syncthreads();
         if (!sh_last) return;
-        if (tid == 0) done_cnt[r] = 0u;
+        if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            __hip_atomic_store(done_cnt + r, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+            done_cnt[r] = 0u;
+#endif
+        }
         if (tid < kDf2Rescore) {
+#if defined(__HIP_PLATFORM_AMD__)
+            const auto* src_w = reinterpret_cast<const uint32_t*>(scr_r + tid);
+            cand64_id[tid] = static_cast<int>(__hip_atomic_load(src_w + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            cand64_v[tid] = __uint_as_float(__hip_atomic_load(src_w + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            cand64_unary[tid] =
+                __uint_as_float(__hip_atomic_load(src_w + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+#else
             const float4 v = scr_r[tid];
             cand64_id[tid] = __float_as_int(v.x);
             cand64_v[tid] = v.y;
             cand64_unary[tid] = v.z;
+#endif
         }
         if (need_lse && warp == 15) {
             const float2* lr = part_lse + (int64_t) r * chunks;

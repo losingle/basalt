@@ -423,6 +423,8 @@ std::vector<uint8_t> make_q8_0(const std::vector<float>& w, int rows, int K) {
 void test_conv_gemm_pack() {
     namespace wg = basalt::kernels::wgemm;
     namespace nv = basalt::kernels::nvfp4p;
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
     constexpr int64_t kConvPadRows = ((kDf2Dyn + 127) / 128) * 128;   // 640
     const int nb = E / 32;
     auto w_f = randn((size_t) kDf2Dyn * E, 0.25f);
@@ -431,8 +433,8 @@ void test_conv_gemm_pack() {
     uint8_t* w_q8p_d = zeros<uint8_t>((size_t) kDf2Dyn * nb * 34);
     uint8_t* w_fp4p_d = zeros<uint8_t>(nv::bytes(kConvPadRows, E));
     float* w_fp4_sc_d = zeros<float>(1);
-    wg::q8_planes(w_q8_d, kDf2Dyn, E, w_q8p_d, nullptr);
-    nv::from_q8(w_q8_d, kConvPadRows, E, w_fp4p_d, w_fp4_sc_d, nullptr, kDf2Dyn);
+    wg::q8_planes(w_q8_d, kDf2Dyn, E, w_q8p_d, st);
+    nv::from_q8(w_q8_d, kConvPadRows, E, w_fp4p_d, w_fp4_sc_d, st, kDf2Dyn);
 
     auto base_h = randn(4 * E, 0.4f);
     float* base_d = dev(base_h);
@@ -468,13 +470,16 @@ void test_conv_gemm_pack() {
         uint16_t* act_ref_d = zeros<uint16_t>((size_t) T * E);
         uint16_t* act_got_d = zeros<uint16_t>((size_t) T * E);
 
-        // (1) FP4 = false (Q8)
+        // (1) FP4 = false (Q8) — run 3x to verify tickets reset across repeated calls
         ref_q8.m[0].y = dyn_ref_d;
         ref_q8.m[0].ld_y = kDf2Dyn;
-        wg::gemm(ref_q8, act_in_d, T, ws, nullptr);
-        dflash2_conv2_pack(xn_d, dyn_ref_d, kDf2Dyn, base_d, kDf2Block, count, act_ref_d, nullptr, nullptr);
-        dflash2_conv_gemm_pack(w_q8p_d, nullptr, false, act_in_d, xn_d, base_d, kDf2Block, count, dyn_got_d, kDf2Dyn,
-                               act_got_d, partial_d, tickets_d, nullptr);
+        wg::gemm(ref_q8, act_in_d, T, ws, st);
+        dflash2_conv2_pack(xn_d, dyn_ref_d, kDf2Dyn, base_d, kDf2Block, count, act_ref_d, nullptr, st);
+        for (int it = 0; it < 3; ++it) {
+            dflash2_conv_gemm_pack(w_q8p_d, nullptr, false, act_in_d, xn_d, base_d, kDf2Block, count, dyn_got_d,
+                                   kDf2Dyn, act_got_d, partial_d, tickets_d, st);
+        }
+        cudaStreamSynchronize(st);
 
         const auto dr0 = host(dyn_ref_d, (size_t) T * kDf2Dyn);
         const auto dg0 = host(dyn_got_d, (size_t) T * kDf2Dyn);
@@ -506,10 +511,13 @@ void test_conv_gemm_pack() {
         cudaMemset(act_got_d, 0, (size_t) T * E * 2);
         ref_fp4.m[0].y = dyn_ref_d;
         ref_fp4.m[0].ld_y = kConvPadRows;
-        wg::gemm(ref_fp4, act_in_d, T, ws, nullptr);
-        dflash2_conv2_pack(xn_d, dyn_ref_d, kConvPadRows, base_d, kDf2Block, count, act_ref_d, nullptr, nullptr);
-        dflash2_conv_gemm_pack(w_fp4p_d, w_fp4_sc_d, true, act_in_d, xn_d, base_d, kDf2Block, count, dyn_got_d, kDf2Dyn,
-                               act_got_d, partial_d, tickets_d, nullptr);
+        wg::gemm(ref_fp4, act_in_d, T, ws, st);
+        dflash2_conv2_pack(xn_d, dyn_ref_d, kConvPadRows, base_d, kDf2Block, count, act_ref_d, nullptr, st);
+        for (int it = 0; it < 3; ++it) {
+            dflash2_conv_gemm_pack(w_fp4p_d, w_fp4_sc_d, true, act_in_d, xn_d, base_d, kDf2Block, count, dyn_got_d,
+                                   kDf2Dyn, act_got_d, partial_d, tickets_d, st);
+        }
+        cudaStreamSynchronize(st);
 
         const auto dr1 = host(dyn_ref_d, (size_t) T * kConvPadRows);
         const auto dg1 = host(dyn_got_d, (size_t) T * kDf2Dyn);
@@ -539,9 +547,12 @@ void test_conv_gemm_pack() {
 
     cudaFree(w_q8_d); cudaFree(w_q8p_d); cudaFree(w_fp4p_d); cudaFree(w_fp4_sc_d);
     cudaFree(base_d); cudaFree(partial_d); cudaFree(tickets_d);
+    cudaStreamDestroy(st);
 }
 
 void test_top16_rescore_splits() {
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
     const int n_vocab = 65536;   // 16 chunks of 4096 -> 1024 candidates feeding 64-rescore
     const int nb = E / 32;
     const float cap = 30.0f;
@@ -555,7 +566,8 @@ void test_top16_rescore_splits() {
         float* h_d = dev(h_f);
         const size_t q81_b = basalt::kernels::native_q8_1_bytes(E, rows);
         uint8_t* hq_d = zeros<uint8_t>(q81_b);
-        basalt::kernels::native_quantize_q8_1(h_d, hq_d, E, rows, nullptr);
+        basalt::kernels::native_quantize_q8_1(h_d, hq_d, E, rows, st);
+        cudaStreamSynchronize(st);
         const auto hq_h = host(hq_d, q81_b);
 
         float* logits_d = dev(logits_h);
@@ -574,7 +586,8 @@ void test_top16_rescore_splits() {
         std::vector<float> tail_h, tail0_h;
         bool rep_ok = true;
         for (int it = 0; it < 4; ++it) {
-            dflash2_top16(logits_d, head_q8_d, false, hq_d, rows, n_vocab, cap, scr_d, cand_d, tail_d, nullptr);
+            dflash2_top16(logits_d, head_q8_d, false, hq_d, rows, n_vocab, cap, scr_d, cand_d, tail_d, st);
+            cudaStreamSynchronize(st);
             cand_h = host(cand_d, (size_t) rows * 2 * kDf2TopK);
             tail_h = host(tail_d, (size_t) rows * 2);
             if (it == 0) {
@@ -655,11 +668,14 @@ void test_top16_rescore_splits() {
         cudaFree(cand_d); cudaFree(tail_d);
     }
     cudaFree(head_q8_d);
+    cudaStreamDestroy(st);
 }
 
 void test_gqa_window_attn_bf16() {
     namespace bk = basalt::kernels;
     namespace wg = basalt::kernels::wgemm;
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
     const int T = kDf2Block, n_head = kDf2Heads, n_kv = kDf2KvHeads, hd = kDf2HeadDim;
     for (int pos : {32, 900}) {
         const int cap = pos < 64 ? 64 : 1088;
@@ -679,11 +695,12 @@ void test_gqa_window_attn_bf16() {
         int32_t* pos_d = dev(std::vector<int32_t>{pos});
 
         // 1. gqa_window_attn (splits_override=0)
-        bk::gqa_window_attn(q_d, kc_d, vc_d, n_head, n_kv, hd, pos, T, pos + T, win, cap, scr_d, cap, out_d, nullptr,
+        bk::gqa_window_attn(q_d, kc_d, vc_d, n_head, n_kv, hd, pos, T, pos + T, win, cap, scr_d, cap, out_d, st,
                             false, nullptr);
-        wg::pack(out_d, kDf2Q, kDf2Q, T, bf_ref_d, nullptr);
-        bk::gqa_window_attn(q_d, kc_d, vc_d, n_head, n_kv, hd, pos, T, pos + T, win, cap, scr_d, cap, nullptr, nullptr,
+        wg::pack(out_d, kDf2Q, kDf2Q, T, bf_ref_d, st);
+        bk::gqa_window_attn(q_d, kc_d, vc_d, n_head, n_kv, hd, pos, T, pos + T, win, cap, scr_d, cap, nullptr, st,
                             false, bf_got_d);
+        cudaStreamSynchronize(st);
         const bool ok_w = (host(bf_got_d, (size_t) T * kDf2Q) == host(bf_ref_d, (size_t) T * kDf2Q));
         char label[96];
         std::snprintf(label, sizeof(label), "gqa_window_attn out_bf16 pos=%d bitwise", pos);
@@ -695,10 +712,11 @@ void test_gqa_window_attn_bf16() {
         cudaMemset(bf_ref_d, 0, (size_t) T * kDf2Q * 2);
         cudaMemset(bf_got_d, 0, (size_t) T * kDf2Q * 2);
         bk::gqa_window_attn_dev(q_d, kc_d, vc_d, n_head, n_kv, hd, pos_d, T, win, cap, scr_d, cap, sp_ov, nullptr,
-                                out_d, nullptr, false, nullptr, nullptr, nullptr);
-        wg::pack(out_d, kDf2Q, kDf2Q, T, bf_ref_d, nullptr);
+                                out_d, st, false, nullptr, nullptr, nullptr);
+        wg::pack(out_d, kDf2Q, kDf2Q, T, bf_ref_d, st);
         bk::gqa_window_attn_dev(q_d, kc_d, vc_d, n_head, n_kv, hd, pos_d, T, win, cap, scr_d, cap, sp_ov, nullptr,
-                                nullptr, nullptr, false, nullptr, nullptr, bf_got_d);
+                                nullptr, st, false, nullptr, nullptr, bf_got_d);
+        cudaStreamSynchronize(st);
         const bool ok_d = (host(bf_got_d, (size_t) T * kDf2Q) == host(bf_ref_d, (size_t) T * kDf2Q));
         std::snprintf(label, sizeof(label), "gqa_window_attn_dev out_bf16 pos=%d bitwise", pos);
         std::printf("  %-44s %s\n", label, ok_d ? "PASS" : "FAIL");
@@ -707,6 +725,7 @@ void test_gqa_window_attn_bf16() {
         cudaFree(q_d); cudaFree(out_d); cudaFree(kc_d); cudaFree(vc_d);
         cudaFree(bf_ref_d); cudaFree(bf_got_d); cudaFree(scr_d); cudaFree(pos_d);
     }
+    cudaStreamDestroy(st);
 }
 
 }  // namespace
